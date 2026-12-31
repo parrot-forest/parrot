@@ -2,6 +2,8 @@
 
 在仓库根目录执行 `npm ci --prefix documents/tools --ignore-scripts`。编辑对应 Markdown 后运行 `npm run build --prefix documents/tools`，提交生成的 index.html 和源文件。浏览器只加载本地文件，导航、目录和搜索不需要 Node 服务。`npm test --prefix documents/tools` 使用本机 Chrome 验证页面。图标来自 [Lucide](https://lucide.dev/)，见 [许可](LUCIDE-LICENSE)。
 
+运行 `npm run test:api --prefix documents/tools` 校验库存绑定的提交、源码文件和行号范围，并在 Chrome 里检查各级代表 API 的完整路径、风险标签和源码链接。源码变动后先按下方步骤重建库存。该命令与 `npm test --prefix documents/tools` 分别检查接口分级和页面交互。
+
 ## 刷新公开路径
 
 选择源码干净、带锁文件的工作树，使用 Rust 1.98.1 和专用目标目录。下列命令只在生成 rustdoc JSON 时开启不稳定输出。脚本核对 schema 60、版本与库数量。首次运行需准备 Cargo 依赖。

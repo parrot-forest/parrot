@@ -12,9 +12,13 @@ const labels=['稳定入口','锁版可用','实验 / 慎用','不要新用']
 function level([path,kind,file,line,sig,desc,deprecated]){
   if(deprecated||path.includes('::test_support')||file.includes('/compatibility')||
     (path.startsWith('parrot_orchestration_scheme_api::')&&!path.includes('::wire')))return 3
-  if(/^parrot(_api)?::stable::/.test(path)&&!/(::new|::into_dyn|::install_termination_recipient)$/.test(path)&&kind!=='use')return 0
-  if(/^parrot_(orchestration_core|agent_provider_api|orchestration_scheme_api::wire)::/.test(path)||
-    /^parrot_orchestration_runtime::(NodeExecutor|MemoryNode|NodeRegistry|CancellationHandle|NodeError|RuntimeError|RunRequest|RunResult|RunStatus|CheckpointStore|TimerStore|EventStore|AtomicDurableStore|IdempotencyStore|OutboxStore|LeaseStore)(::|$)/.test(path)||
+  if(/^parrot(_api)?::stable::/.test(path)&&!/(::new|::into_dyn|::install_termination_recipient)$/.test(path)&&!path.endsWith('::*'))return 0
+  if(/^parrot_orchestration_core::(FlowDefinition|FlowId|FlowVersion|NodeSpec|NodeTypeId|TransitionSpec|TransitionCondition|ExecutionProfile|OrchestrationValue|MediaValue|MediaReference|SchemaDescriptor|SchemaRef|SchemaRegistry|EventEnvelope|EventKind|OrchestrationEvent|CapabilitySet|CapabilityPolicy|BudgetSnapshot|ResourceCost|NodeRetryPolicy|SideEffectClass|JoinPolicy|LoopPolicy)(::|$)/.test(path)||
+     /^parrot_agent_provider_api::(Provider|ProviderCapabilities|ModelRequest|ModelResponse|ProviderEvent|ProviderError|ProviderId|RequestId|Usage|FinishReason)(::|$)/.test(path)||
+     /^parrot_orchestration_scheme_api::wire(::|$)/.test(path))return 0
+  if(/^parrot_(orchestration_core|agent_provider_api)::/.test(path)||
+    /^parrot_orchestration_runtime::(NodeExecutor|MemoryNode|NodeRegistry|CancellationHandle|NodeError|RuntimeError|RunRequest|RunResult|RunStatus|RunCommand|OrchestrationApplication|EventBus|ExecutionDispatcher|CheckpointStore|TimerStore|EventStore|AtomicEventStore|AtomicDurableStore|IdempotencyStore|OutboxStore|LeaseStore|CasStore)(::|$)/.test(path)||
+    /^parrot_orchestration_(parrot_adapter::(ActorNodeAdapter|ActorNodeBinding|ActorNodeRequest|ActorNodeResponse|ActorCallMode|DeliveryReceipt|DeliveryReceiptStatus|DeliveryReceiptProvider|StreamSink)|agent_adapter::(AgentActivity|AgentActivityStatus|AgentActivityError|AgentWorker))(::|$)/.test(path)||
     /^parrot_(decision_core::(RuleSet|DecisionTable|Rule|Predicate|DecisionResult|ConflictStrategy)|workflow_core::(WorkflowDefinition|ActivitySpec|TimerSpec|SubflowSpec|WaitEventSpec|HumanTaskSpec)|node::sharding::ShardHostPolicy|config::ParrotConfig)(::|$)/.test(path))return 1
   return 2
 }
@@ -57,7 +61,7 @@ function search(){
    if(sig)item.append(element('pre',sig))
    if(doc)item.append(element('p',doc))
    const note=deprecated?'源码已标注弃用，请查替代表。':[
-    '首选应用门面。核对创建、接纳和关闭边界。',
+    '兼容导向的公开契约。升级时核对字段、枚举及功能开关。',
     '锁定依赖与契约版本，升级前回归验证。',
     '在应用边界隔离。此路径未单独确认兼容性，使用前复核目标环境。',
     '仅供旧工程迁移或测试，避免用于新业务。'][level]
@@ -83,6 +87,12 @@ function show(){
  $('#group').textContent=page.dataset.group+'   /   '+String(index+1).padStart(2,'0')
  $('#md').href=page.dataset.source
  $('article').replaceChildren(page.content.cloneNode(true))
+ for(const table of all('article table')){
+   const headers=Array.from(table.tHead?.rows[0]?.cells||[],cell=>cell.textContent.trim())
+   if(!headers.length||headers.some(label=>!label))continue
+   table.classList.add('labeled')
+   for(const cell of table.querySelectorAll('tbody td'))cell.dataset.label=headers[cell.cellIndex]
+ }
  if(current==='api')search()
  $('#outline').replaceChildren()
  const heads=all('article h2,article h3')

@@ -20376,7 +20376,7 @@ cargo <span class="hljs-built_in">test</span> --locked --manifest-path interop/s
 </tr>
 </tbody></table></div>
 <h2>容量与演进</h2>
-<p>单个宿主的活跃实体数决定驻留压力。Directory 对已释放资源保留历史代次，目录容量还要计算曾经接触过的键。监督扇出、哈希环虚拟节点数和持久分区数是三个不同的量。当前 <a href="#sharding">ShardHostPolicy</a> 支持启动时安装。自动 TTL 钝化、受管分区迁移和多权威组在线切换按<a href="../docs/PARROT_DISTRIBUTED_IMPLEMENTATION_PLAN.md">独立实施计划</a>验收。不能直接把布局草案写进安装配置。</p>
+<p>单个宿主的活跃实体数决定驻留压力。Directory 对已释放资源保留历史代次，目录容量还要计算曾经接触过的键。监督扇出、哈希环虚拟节点数和持久分区数是三个不同的量。<a href="#sharding">分片安装策略</a>可选择逻辑分区放置和按族空闲钝化。当前仍按实体申请写权。暂存输入的持久恢复、受管分区迁移和多权威组在线切换按<a href="../docs/PARROT_DISTRIBUTED_IMPLEMENTATION_PLAN.md">独立实施计划</a>验收。布局版本改变持久键映射时必须先做迁移计划，不能直接热改。</p>
 <p><a href="../docs/SHARD_POSTGRES_FENCE.md">写入围栏</a> · <a href="../docs/DURABLE_DIRECTORY.md">持久目录</a> · <a href="#durable">编排存储</a></p>
 </template>
 <template id="page-extensions" data-title="扩展与部署" data-group="架构设计" data-source="architecture/extensions.md"><h1>扩展与部署</h1>
@@ -20541,6 +20541,43 @@ Actor、Durable、Scheme、MCP 等应用适配器</code></pre></div><p>Core 不�
 </tr>
 </tbody></table></div>
 <p>当前页面的库存提交由构建脚本写入，并与生成库存时的源码提交绑定。这里的稳定入口指当前版本的兼容导向门面。Cargo 的 <code>0.1.3</code> 要求通常允许后续 0.1 补丁，精确锁定可用 <code>=0.1.3</code>。0.2 可能破坏兼容。版本号不能证明功能已发布到注册表，也无法代替同版跨平台验证。源码基线、发布件、特性开关与消费者锁文件需要分别核对。</p>
+<h2>怎么判断一个具体接口</h2>
+<p>先确认依赖的完整路径。相同名称在旧模块和新门面中可能承担不同的兼容责任。源码标记的弃用、测试专用和迁移接口优先归入“不要新用”。</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>需要的能力</th>
+<th>推荐入口</th>
+<th>适用边界</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>创建 Actor 和传播等待期限</td>
+<td><a href="../crates/parrot/src/stable.rs"><code>parrot::stable</code></a> 与 <a href="../crates/parrot-api/src/stable.rs"><code>parrot_api::stable::RequestDeadline</code></a></td>
+<td>门面中的公开类型与常规调用属于稳定入口。依赖引擎内部的安装方法仍需单独评估</td>
+</tr>
+<tr>
+<td>在业务库定义图和数据</td>
+<td><a href="../crates/parrot-orchestration/parrot-orchestration-core/src/lib.rs"><code>FlowDefinition</code>、<code>NodeSpec</code>、<code>OrchestrationValue</code>、<code>SchemaDescriptor</code></a></td>
+<td>中立值和图契约是稳定入口。执行器、事件总线和检查点存储 trait 采用锁版策略</td>
+</tr>
+<tr>
+<td>实现模型供应商或公司网关</td>
+<td><a href="../crates/parrot-agent/parrot-agent-provider-api/src/lib.rs"><code>Provider</code>、<code>ModelRequest</code>、<code>ModelResponse</code>、<code>ProviderEvent</code></a></td>
+<td>接口和消息契约是稳定入口。用量计量锁版使用，实际网络连接与扣费恢复需独立验收</td>
+</tr>
+<tr>
+<td>传输 Scheme 消息</td>
+<td><a href="../crates/parrot-orchestration/parrot-orchestration-scheme-api/src/lib.rs"><code>parrot_orchestration_scheme_api::wire</code></a></td>
+<td>v2 帧和头字段是稳定入口。宿主能力和 VM 生命周期由适配层实现。禁止用旧 <code>SchemeDatum</code> 代替原生 Datum</td>
+</tr>
+<tr>
+<td>接入远程 Actor</td>
+<td><a href="#adapters"><code>ActorNodeAdapter</code></a> 与 <a href="#remote"><code>RemoteActorRef</code></a></td>
+<td>适配契约锁版使用。逐跳期限和跨机接管属于实验能力，部署前核对每一跳和失败路径</td>
+</tr>
+</tbody></table></div>
+<p>稳定入口只涵盖列出的接口职责。新版本仍可能增加枚举分支、收紧校验或增加可选字段。升级时用固定的请求、错误与恢复样本重跑目标特性组合。</p>
 <h2>依赖路线</h2>
 <div class="table"><table>
 <thead>
@@ -20934,9 +20971,9 @@ source.<span class="hljs-title function_ invoke__">connect</span>(&amp;NodeAddr:
 <td>校验返回类型。超时后按操作号查结果</td>
 </tr>
 <tr>
-<td>只要求接纳</td>
-<td>tell</td>
-<td>接纳后处理失败需独立事件或业务通知</td>
+<td>只要求发送接纳</td>
+<td><code>tell</code> 或 <code>deliver_with_hop_budget</code></td>
+<td>发送成功不能证明目标已执行。需要处理结果时另取回执</td>
 </tr>
 <tr>
 <td>要求远端确认</td>
@@ -20950,6 +20987,116 @@ source.<span class="hljs-title function_ invoke__">connect</span>(&amp;NodeAddr:
 </tr>
 </tbody></table></div>
 <p>Wire 1.0 的帧版本、路由和业务消息版本各自演进。<code>Frame::try_route_hint</code> 对过长输入返回错误。两端用相同编码、type key 和固定向量测试。连接恢复后重新核验对端能力与授权。按 <a href="../docs/WIRE_INTEROP_CONTRACT.md">Wire 契约</a> 检查方向、帧长和协议限制。</p>
+<h2>调用端期限</h2>
+<p>使用 <code>RequestDeadline::after</code> 建立单调时钟截止点，同一请求的重试沿用原截止点。超出本机时钟范围的时长立即到期。只有显式 <code>RequestDeadline::unbounded()</code> 才关闭期限。</p>
+<p><code>RemoteActorRef</code> 的 Ask、诊断 Ask、Tell 和 <code>deliver_with_ack</code> 从创建 future 开始扣时。首次轮询前已到期会在编码前拒绝。Ask 的预算包含等待回复和解码，普通 Tell 只等待发送接纳，完成回执还要等远端回复。已发出的请求可能在调用方超时后提交。写操作要保留操作号，超时后先查账。</p>
+<p>该期限只约束调用端。普通 Wire 1.0 帧不提供跨主机强制停止保证。需要远端取消时必须核对对端协议与授权。详见<a href="../crates/parrot-remote/src/ref_.rs">远程引用测试</a>。</p>
+<h2>显式逐跳预算</h2>
+<p><strong>实验慎用</strong>。Rust 的普通 Ask 可通过 <code>RemoteActorRef::ask_with_hop_budget</code> 要求每跳协商。沿用本页的 <code>remote</code> 引用，<code>message</code> 应是两端已注册的可远程传输消息。</p>
+<div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-keyword">use</span> std::time::Duration;
+
+<span class="hljs-keyword">let</span> <span class="hljs-variable">reply</span> = remote.<span class="hljs-title function_ invoke__">ask_with_hop_budget</span>(<span class="hljs-type">Box</span>::<span class="hljs-title function_ invoke__">new</span>(message), Duration::<span class="hljs-title function_ invoke__">from_secs</span>(<span class="hljs-number">3</span>)).<span class="hljs-keyword">await</span>?;</code></pre></div><p>连接双方通过 TLV 26 协商。中继等待写队列后重新计算剩余整毫秒，目标查找完成后将剩余时间交给 Actor。下一跳不支持时拒绝发送。小于 1 毫秒或超过 <code>u32</code> 毫秒范围的预算无法表示。旧的 Ask 方法继续沿用调用方期限。</p>
+<p>带完成回执的 Tell 使用独立的 TLV 27，同时要求每跳支持 <code>TELL_COMPLETION</code>。以下调用等待处理完成，收不到回执时按操作号先查账。</p>
+<div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>remote.<span class="hljs-title function_ invoke__">deliver_with_ack_and_hop_budget</span>(<span class="hljs-type">Box</span>::<span class="hljs-title function_ invoke__">new</span>(message), Duration::<span class="hljs-title function_ invoke__">from_secs</span>(<span class="hljs-number">3</span>)).<span class="hljs-keyword">await</span>?;</code></pre></div><h3>单向通知</h3>
+<p>对于允许丢弃过期消息的通知，使用独立的 TLV 28。下例在创建 future 时开始计时。</p>
+<div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-keyword">let</span> <span class="hljs-variable">pending</span> = remote.<span class="hljs-title function_ invoke__">deliver_with_hop_budget</span>(<span class="hljs-type">Box</span>::<span class="hljs-title function_ invoke__">new</span>(message), Duration::<span class="hljs-title function_ invoke__">from_secs</span>(<span class="hljs-number">3</span>));
+pending.<span class="hljs-keyword">await</span>?;</code></pre></div><p>首跳缺少能力会返回错误。中继缺少下一跳能力时，有接纳回执的路径会拒绝，无回执的路径会丢弃。这时发送方可能已经收到成功。对于扣款、写库存等操作，应保留操作号并查询持久回执。</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>路径</th>
+<th>期限如何生效</th>
+<th>成功能证明什么</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>普通直连</td>
+<td>在分配序号前扣除发送队列等待。过期帧推进排序并归还额度</td>
+<td>发送方已接纳</td>
+</tr>
+<tr>
+<td>有序会话</td>
+<td>会话建立、刷新和再次尝试共用一个截止点。接收端等待和目标查找继续扣时</td>
+<td>取决于会话。即使确认接收队列已接纳，也可能在业务执行前过期</td>
+</tr>
+<tr>
+<td>完成回执</td>
+<td>使用上节的 TLV 27，等待处理器返回</td>
+<td>收到了远端处理成功的确认。持久化仍由业务约定</td>
+</tr>
+</tbody></table></div>
+<p>三种逐跳预算均不覆盖批量、持久消息或控制帧。相对预算不能精确扣除网络在途时间，已开始的操作可能继续执行。见<a href="../docs/WIRE_INTEROP_CONTRACT.md#relative-one-way-tell-budget">协议细节</a>及<a href="../crates/parrot-remote/tests/ask_budget.rs">三节点内存场景</a>。</p>
+<h3>重启与有序会话</h3>
+<p>计划内停机前，先停止新发送并等待需要的业务回执，再执行 <code>remote.close_ordered_session(Duration::from_secs(3)).await?</code>。该操作会取消未完成的会话投递。接收节点需要重启恢复时，在两次启动中使用相同节点名、独占的持久目录和相同的 <code>realm</code>。</p>
+<div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-keyword">let</span> <span class="hljs-variable">cfg</span> = cfg.<span class="hljs-title function_ invoke__">with_ordered_receiver_state</span>(parrot_config::OrderedReceiverState {
+    directory: state_dir.<span class="hljs-title function_ invoke__">into</span>(),
+    realm: <span class="hljs-string">&quot;orders&quot;</span>.<span class="hljs-title function_ invoke__">into</span>(),
+});</code></pre></div><p>仅凭同名节点上线无法证明旧会话已退役。缺少持久身份且没有完成退役时，新接收者可能被拒绝。此时保留原操作号并核对接收端记录，避免盲目重试。</p>
+<p>TCP 直连示例要先执行 <code>source.connect</code>，再调用 <code>source.remote_ref</code>。首次连接前缺少路由会返回 <code>UnknownNode</code>。同名目标进程重启后可显式连接新地址，原引用会使用新连接的协商结果。复验命令为 <code>cargo test --locked -p parrot-remote --test ask_budget</code>，包含三节点内存路由和独立 TCP 目标进程。测试仅在本机回环使用开发配置。</p>
 <h2>实际验证</h2>
 <div class="listing"><div>sh<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
 <svg aria-hidden="true"
@@ -20970,7 +21117,7 @@ source.<span class="hljs-title function_ invoke__">connect</span>(&amp;NodeAddr:
 </button></div><pre><code>cargo <span class="hljs-built_in">test</span> --locked -p parrot-orchestration-parrot-adapter --features remote --<span class="hljs-built_in">test</span> remote</code></pre></div><p><a href="../crates/parrot-orchestration/parrot-orchestration-parrot-adapter/tests/remote.rs">远程测试</a> 展示内存、TCP、QUIC 和临时 CA 下的 mTLS 流程。临时证书用例无法证明目标环境 CA 管理与轮换策略。</p>
 </template>
 <template id="page-sharding" data-title="分片、目录与写权" data-group="API 使用指南" data-source="api/sharding.md"><h1>分片、目录与写权</h1>
-<p><strong>锁版可用</strong> 的入口是 <code>ShardHostPolicy</code> 的安装校验。生产迁移和故障接管需要宿主、Directory 与外部存储一起验证。</p>
+<p><strong>锁版可用</strong> 的入口是 <code>ShardHostPolicy</code> 的安装校验。<strong>实验慎用</strong> 的入口包括 <code>PartitionLayout</code> 和自动空闲钝化。生产迁移、按分区的权威组切换和故障接管仍需要宿主、Directory 与外部存储一起验证。</p>
 <h2>首选 Scheme 配置</h2>
 <p>打开 <code>parrot-node/scheme</code>。已有 <code>ShardConfig</code>、<code>ShardFactory</code> 与运行中的 <code>RunningNode</code> 时，按以下顺序安装。</p>
 <div class="listing"><div>scheme<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
@@ -21020,7 +21167,74 @@ source.<span class="hljs-title function_ invoke__">connect</span>(&amp;NodeAddr:
 <span class="hljs-keyword">let</span> <span class="hljs-variable">policy</span> = ShardHostPolicy::<span class="hljs-title function_ invoke__">from_scheme</span>(text, &amp;config)?;
 <span class="hljs-keyword">let</span> <span class="hljs-variable">router</span> = node.<span class="hljs-title function_ invoke__">install_shards_with_policy</span>(config, factory, policy).<span class="hljs-keyword">await</span>?;
 <span class="hljs-built_in">assert_eq!</span>(router.<span class="hljs-title function_ invoke__">host_policy</span>(), policy);
-<span class="hljs-keyword">let</span> <span class="hljs-variable">path</span> = router.<span class="hljs-title function_ invoke__">path</span>(<span class="hljs-string">&quot;item-42&quot;</span>)?;</code></pre></div><p>只读关联表用 <code>from_sexp</code>，宿主已有 Datum 用 <code>from_scheme_datum</code>。Rust 直接构造或用 Serde 读 TOML、JSON 后调用 <code>validate(&amp;config)</code>。静态配置见 <a href="../crates/parrot-node/examples/shard-policy.sexp">shard-policy.sexp</a>。未知字段、归一化重名和无效范围都应在安装前失败。</p>
+<span class="hljs-keyword">let</span> <span class="hljs-variable">path</span> = router.<span class="hljs-title function_ invoke__">path</span>(<span class="hljs-string">&quot;item-42&quot;</span>)?;</code></pre></div><h2>版本化逻辑分区</h2>
+<p>Direct 是默认值，保持历史的 <code>key -&gt; physical ring</code> 规则。需要稳定逻辑桶时显式设置
+<code>PartitionLayout</code>。布局包含 <code>layout_id</code>、单调 <code>revision</code>、<code>partition_count</code>、<code>hash_seed</code>、
+<code>key_codec</code> 和可选的 <code>authority_group_map</code>。相同布局和键在 Rust、Scheme、TOML、JSON
+消费者中必须得到相同的分区编号。布局安装后不可热改，改变持久键映射必须走迁移。</p>
+<div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-keyword">use</span> parrot_node::sharding::{PartitionKeyCodec, PartitionLayout, PartitionMode, ShardConfig};
+
+<span class="hljs-keyword">let</span> <span class="hljs-variable">layout</span> = PartitionLayout {
+    layout_id: <span class="hljs-string">&quot;orders&quot;</span>.<span class="hljs-title function_ invoke__">into</span>(),
+    revision: <span class="hljs-number">2</span>,
+    mode: PartitionMode::Partitioned,
+    partition_count: <span class="hljs-number">256</span>,
+    hash_seed: <span class="hljs-number">17</span>,
+    key_codec: PartitionKeyCodec::LengthPrefixed,
+    authority_group_map: <span class="hljs-built_in">vec!</span>[<span class="hljs-string">&quot;directory-a&quot;</span>.<span class="hljs-title function_ invoke__">into</span>(); <span class="hljs-number">256</span>],
+    ..PartitionLayout::<span class="hljs-title function_ invoke__">default</span>()
+};
+<span class="hljs-keyword">let</span> <span class="hljs-variable">config</span> = ShardConfig::<span class="hljs-title function_ invoke__">new</span>(<span class="hljs-string">&quot;orders&quot;</span>, members, <span class="hljs-string">&quot;directory-a&quot;</span>, routes);
+<span class="hljs-keyword">let</span> <span class="hljs-variable">router</span> = node
+    .<span class="hljs-title function_ invoke__">install_partitioned_shards_with_policy</span>(config, layout, factory, policy)
+    .<span class="hljs-keyword">await</span>?;
+<span class="hljs-keyword">let</span> <span class="hljs-variable">partition</span> = router.<span class="hljs-title function_ invoke__">partition_for</span>(<span class="hljs-string">&quot;customer-42&quot;</span>)?;
+<span class="hljs-built_in">assert_eq!</span>(router.<span class="hljs-title function_ invoke__">partition_layout</span>().partition_count, <span class="hljs-number">256</span>);</code></pre></div><p>Serde 可直接读取同一结构的 TOML 或 JSON。启用 <code>parrot-node/scheme</code> 后，使用
+<code>PartitionLayout::from_sexp</code>、<code>from_scheme</code> 或 <code>from_scheme_datum</code> 读取原生 alist。
+当前实现先算分区，再用分区令牌选宿主。每个实体仍单独占用一条 Directory 记录。安装时只接受空组映射或所有分区都指向已配置的组。设置不同组会在发布路由前失败。所有宿主须自行核对布局版本与参数。</p>
+<h2>按族开启空闲钝化</h2>
+<p>默认关闭。启用 <code>parrot-node/scheme</code> 后，可用静态关联表构造策略。可计算的 Scheme 表达式用 <code>from_scheme</code>，已有原生 Datum 用 <code>from_scheme_datum</code>。以下调用替换上一例的安装调用，同一个族只能安装一次。</p>
+<div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-keyword">use</span> parrot_node::sharding::ShardLifecyclePolicy;
+
+<span class="hljs-keyword">let</span> <span class="hljs-variable">idle</span> = ShardLifecyclePolicy::<span class="hljs-title function_ invoke__">from_sexp</span>(
+    <span class="hljs-string">&quot;((idle-ttl-ms 600000) (scan-interval-ms 1000) (max-passivations-per-scan 16))&quot;</span>
+)?;
+<span class="hljs-keyword">let</span> <span class="hljs-variable">router</span> = node.<span class="hljs-title function_ invoke__">install_shards_with_options</span>(config, layout, factory, policy, idle).<span class="hljs-keyword">await</span>?;
+<span class="hljs-built_in">assert_eq!</span>(router.<span class="hljs-title function_ invoke__">lifecycle_policy</span>(), idle);</code></pre></div><p>示例在最后一次业务处理结束十分钟后允许回收，每秒检查一次，每批至多 16 个。TTL 允许 1 到 604800000 毫秒，扫描间隔允许 10 到 60000 毫秒，批量允许 1 到 1024。省略 TTL 或传 Scheme <code>#f</code> 可以关闭。Rust、TOML、JSON 使用下划线字段，并调用 <code>validate()</code>。</p>
+<p>回收期间，同键新请求保留在途额度和已经启用的字节计量，等旧代释放且工作线程对应的 Actor 退出后按序派发。停止失败会拒绝暂存请求，应查明原因后显式重试退役。慢停止会延后同族的下一批扫描及控制操作。已提交到 Directory 的值可以重新载入。业务内存状态需在应用侧持久化，暂存消息没有进程崩溃恢复保证。详见<a href="../docs/SHARD_ROUTER.md#optional-idle-retirement">分片宿主说明</a>。</p>
+<p>只读关联表用 <code>from_sexp</code>，宿主已有 Datum 用 <code>from_scheme_datum</code>。Rust 直接构造或用 Serde 读 TOML、JSON 后调用 <code>validate(&amp;config)</code>。静态配置见 <a href="../crates/parrot-node/examples/shard-policy.sexp">shard-policy.sexp</a>。未知字段、归一化重名和无效范围都应在安装前失败。</p>
 <h2>容量核对</h2>
 <p><code>max_entities</code> 默认 1024，<code>max_inflight</code> 默认 256，各自范围 1 至 4096。<code>max_members</code> 上限 64。示例允许 8 组，每组 128 个 worker，最多覆盖 1024 个实体。<code>vnodes_per_member</code> 调整哈希环采样密度，不能拿来配置业务分区数量。更改哈希设置前排空整族并保持所有宿主一致。</p>
 <h2>操作与恢复</h2>
@@ -21394,6 +21608,56 @@ source.<span class="hljs-title function_ invoke__">connect</span>(&amp;NodeAddr:
 </template>
 <template id="page-fsm" data-title="FSM 独立状态机" data-group="API 使用指南" data-source="api/fsm.md"><h1>FSM 独立状态机</h1>
 <p><strong>锁版可用</strong> 的起点是 <code>parrot-fsm</code> 的确定性状态定义。单机状态机可以独立于 Decision 和编排使用。每个实例保留当前状态、时间和上下文，事件决定下一次转移。</p>
+<h2>限制 Scheme 嵌套执行</h2>
+<p><strong>实验慎用</strong>。在第一次调用 L1 DSL 或 SPI 前设置进程级策略，重复安装会返回错误。以下示例使用默认线程数，把排队上限调为 8 个任务。</p>
+<div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-keyword">use</span> parrot_fsm_scheme::SchemeExecutionPolicy;
+
+SchemeExecutionPolicy { queue_capacity: <span class="hljs-number">8</span>, ..<span class="hljs-built_in">Default</span>::<span class="hljs-title function_ invoke__">default</span>() }.<span class="hljs-title function_ invoke__">install</span>()?;
+<span class="hljs-built_in">assert_eq!</span>(SchemeExecutionPolicy::<span class="hljs-title function_ invoke__">current</span>().queue_capacity, <span class="hljs-number">8</span>);</code></pre></div><p>普通 Rust 调用直接执行。来自同步 <code>(parrot fsm)</code> 回调的嵌套求值使用工作池，默认 2 个线程、32 个队列名额、5 秒期限。队列满立即拒绝，排队到期跳过，工作线程不能同步等待同一池。已经启动的纯计算仍受 VM 指令限制，调用方超时不能强制中止它。</p>
+<p>进程内纯 DSL 和 SPI 按模板与源码复用编译结果，每次重新创建 VM 并传入当次上下文。默认最多保留 256 项、16 MiB 源码。按 <code>SchemeExecutionPolicy::cache_usage()</code> 查看命中、淘汰和源码字节。把 <code>cache_capacity</code> 或 <code>cache_source_bytes</code> 设为零可以禁止缓存。见<a href="../interop/fsm-scheme/tests/cache_policy.rs">预算回归测试</a>。</p>
+<h2>异步调用和取消</h2>
+<p><strong>实验慎用</strong>。<code>SchemeFsmHost::new</code> 默认允许 32 个并发异步求值。使用 <code>SchemeFsmHost::with_async_capacity(context, 8)</code> 可改为 8 个，每个挂起的 VM 只有一个待处理命令槽。旧入口 <code>eval_program_async</code> 使用 30 秒总期限。新代码用 <code>eval_program_until</code> 并传入调用链已有的绝对期限。每次原生操作还受令牌自身 30 秒的上限约束。</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>返回值</th>
+<th>处理方式</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>Busy</code></td>
+<td>本次未获得宿主额度。向上游传递背压。</td>
+</tr>
+<tr>
+<td><code>Deadline</code></td>
+<td>期限耗尽，仍在排队的异步操作不再开始。此前同步定义和注册操作不回滚。</td>
+</tr>
+<tr>
+<td><code>OutcomeUnknown</code></td>
+<td>操作可能已提交。按实例号或事件号查询结果，禁止盲目重放写入。</td>
+</tr>
+<tr>
+<td><code>Evaluation</code></td>
+<td>检查解析、VM 或处理器错误，单独核对之前已完成的动作。</td>
+</tr>
+</tbody></table></div>
+<p>丢弃 future 会取消排队工作。已经开始的阻塞操作继续占用宿主额度，直到工作线程退出。使用低层 <code>build_parrot_fsm_async_library</code> 自行驱动消息的宿主仍需自行限制队列、检查令牌和处理迟到结果。参见<a href="../interop/fsm-scheme/tests/async_deadline.rs">排队取消和延迟回执测试</a>。</p>
 <h2>运行订单示例</h2>
 <div class="listing"><div>sh<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
 <svg aria-hidden="true"
@@ -21825,7 +22089,32 @@ python3 scripts/check_r5_release_gates.py --root .</code></pre></div><p>归档�
 <li>C 调用者先核对 <code>parrot_orch_abi_version</code>，建立 host 和 run，按 create、start、observe、complete 或 cancel 操作。返回缓冲用 <code>parrot_orch_buffer_free</code>，先释放 run 再释放 host。具体指针与所有权按 <a href="../crates/parrot-orchestration/parrot-orchestration-scheme-ffi/src/lib.rs">FFI 实现</a> 核对。</li>
 </ul>
 <p><strong>不要新用</strong> compatibility 下的 SchemeDatum 和 InlineSchemeHost。JSON 只作显式投影。不要按请求创建 OS 线程与 Tokio Runtime。同步阻塞宿主需要隔离，协作式切片无法抢占任意阻塞操作。</p>
-<p>Scheme actor 的 <code>actor-spawn</code> 也不是开放式代码执行入口。生产宿主应通过 <code>ActorControls::grant_spawn</code> 预先绑定脚本、路径、能力和父级权限，调用时必须匹配已批准的脚本字节。每个授权只允许一次活动实例，重复创建和并发竞争返回明确错误，owner 撤销时会停止受管子 actor。没有显式 control host、脚本不匹配或目标不属于当前 owner 时，控制命令保持拒绝。阻塞调用隔离、缓存预算和多租户撤权仍属于分布式 D08 的未完成验收范围。</p>
+<p>生产宿主通过 <code>ActorControls::grant_spawn</code> 预先绑定脚本、路径、能力和父级权限，调用时必须匹配已批准的脚本字节。每个授权只允许一次活动实例，重复创建和并发竞争返回明确错误，owner 撤销时会停止受管子 actor。没有显式 control host、脚本不匹配或目标不属于当前 owner 时，控制命令保持拒绝。</p>
+<h2>限制宿主资源</h2>
+<p><strong>实验慎用</strong>。每个租户的每代授权单独构建 Host。以下配置最多保留 32 个编译结果，所代表的源码合计不超过 1 MiB。</p>
+<div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-keyword">use</span> parrot_scheme::{HostOptions, Registry};
+
+<span class="hljs-keyword">let</span> <span class="hljs-variable">options</span> = HostOptions { cache_capacity: <span class="hljs-number">32</span>, ..<span class="hljs-built_in">Default</span>::<span class="hljs-title function_ invoke__">default</span>() };
+<span class="hljs-keyword">let</span> <span class="hljs-variable">host</span> = Registry::<span class="hljs-title function_ invoke__">new</span>().for_tenant_with_cache_budget(<span class="hljs-string">&quot;tenant-a&quot;</span>, options, <span class="hljs-number">1</span> &lt;&lt; <span class="hljs-number">20</span>)?;
+<span class="hljs-keyword">let</span> <span class="hljs-variable">usage</span> = host.<span class="hljs-title function_ invoke__">compiled_cache_usage</span>();
+<span class="hljs-built_in">assert_eq!</span>(usage.max_source_bytes, <span class="hljs-number">1</span> &lt;&lt; <span class="hljs-number">20</span>);</code></pre></div><p>默认共享模板模式每个宿主保留至多 256 项、16 MiB。按程序名、源码、附加库名和库源码的 UTF-8 字节计量。条目数或字节预算为零时禁用保留。超过缓存预算的合法程序可执行但不留存。单次编译还受 <code>limits.source_bytes</code> 限制，超限直接拒绝。观察 <code>usage.stats.evictions</code> 和 <code>usage.source_bytes</code> 调整配额。原生编译对象的实际堆占用需要独立测量。</p>
+<p>远程求值用 <code>ParrotEvalService::with_cache_budget(config, bytes)</code>，从请求进入开始计时。同步阻塞操作用 <code>Registry::blocking_function</code>，等待工作线程期间到期的回调不会启动。已经运行的回调占用配额直到退出，不能强制中止。收到 <code>OutcomeUnknown</code> 要先查账。撤权并等待本代任务退出用 <code>Host::cancel_and_wait</code>。本机验证见<a href="../interop/scheme/tests/resource_limits.rs">资源边界测试</a>，跨主机撤权仍待验证。</p>
 <p><a href="../integration/parrot-scheme-rust-orchestration/README.md">独立消费者</a> · <a href="../interop/scheme/examples/README.md">原生示例</a> · <a href="../crates/parrot-orchestration/parrot-orchestration-scheme-api/src/wire.rs">帧实现</a></p>
 </template>
 <template id="page-interop" data-title="跨语言接入与诊断" data-group="API 使用指南" data-source="api/interop.md"><h1>跨语言接入与诊断</h1>

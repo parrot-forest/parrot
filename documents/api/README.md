@@ -15,6 +15,20 @@
 
 当前页面的库存提交由构建脚本写入，并与生成库存时的源码提交绑定。这里的稳定入口指当前版本的兼容导向门面。Cargo 的 `0.1.3` 要求通常允许后续 0.1 补丁，精确锁定可用 `=0.1.3`。0.2 可能破坏兼容。版本号不能证明功能已发布到注册表，也无法代替同版跨平台验证。源码基线、发布件、特性开关与消费者锁文件需要分别核对。
 
+## 怎么判断一个具体接口
+
+先确认依赖的完整路径。相同名称在旧模块和新门面中可能承担不同的兼容责任。源码标记的弃用、测试专用和迁移接口优先归入“不要新用”。
+
+| 需要的能力 | 推荐入口 | 适用边界 |
+|---|---|---|
+| 创建 Actor 和传播等待期限 | [`parrot::stable`](../../crates/parrot/src/stable.rs) 与 [`parrot_api::stable::RequestDeadline`](../../crates/parrot-api/src/stable.rs) | 门面中的公开类型与常规调用属于稳定入口。依赖引擎内部的安装方法仍需单独评估 |
+| 在业务库定义图和数据 | [`FlowDefinition`、`NodeSpec`、`OrchestrationValue`、`SchemaDescriptor`](../../crates/parrot-orchestration/parrot-orchestration-core/src/lib.rs) | 中立值和图契约是稳定入口。执行器、事件总线和检查点存储 trait 采用锁版策略 |
+| 实现模型供应商或公司网关 | [`Provider`、`ModelRequest`、`ModelResponse`、`ProviderEvent`](../../crates/parrot-agent/parrot-agent-provider-api/src/lib.rs) | 接口和消息契约是稳定入口。用量计量锁版使用，实际网络连接与扣费恢复需独立验收 |
+| 传输 Scheme 消息 | [`parrot_orchestration_scheme_api::wire`](../../crates/parrot-orchestration/parrot-orchestration-scheme-api/src/lib.rs) | v2 帧和头字段是稳定入口。宿主能力和 VM 生命周期由适配层实现。禁止用旧 `SchemeDatum` 代替原生 Datum |
+| 接入远程 Actor | [`ActorNodeAdapter`](adapters.md) 与 [`RemoteActorRef`](remote.md) | 适配契约锁版使用。逐跳期限和跨机接管属于实验能力，部署前核对每一跳和失败路径 |
+
+稳定入口只涵盖列出的接口职责。新版本仍可能增加枚举分支、收紧校验或增加可选字段。升级时用固定的请求、错误与恢复样本重跑目标特性组合。
+
 ## 依赖路线
 
 | 应用 | 可以直接使用的契约 | 需要隔离的部分 |

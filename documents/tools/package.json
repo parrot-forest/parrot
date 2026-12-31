@@ -5,7 +5,8 @@
   "scripts": {
     "build": "node build.mjs",
     "inventory": "node inventory.mjs",
-    "test": "node check.mjs"
+    "test": "node check.mjs",
+    "test:api": "node check-api.mjs"
   },
   "devDependencies": {
     "marked": "15.0.12",
