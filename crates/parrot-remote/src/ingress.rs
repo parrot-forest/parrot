@@ -238,6 +238,16 @@ struct RelaySlot {
     back: FrameSender,
     target: FrameSender,
     created: std::time::Instant,
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl RelaySlot {
+    fn expired(&self, ttl: std::time::Duration) -> bool {
+        self.created.elapsed() >= ttl
+            || self
+                .deadline
+                .is_some_and(|at| tokio::time::Instant::now() >= at)
+    }
 }
 
 enum RelayReply {
@@ -275,6 +285,7 @@ impl RelayTable {
             &back,
             target,
             budget_source(None, &back),
+            None,
         )
     }
 
@@ -285,9 +296,11 @@ impl RelayTable {
         back: &FrameSender,
         target: &FrameSender,
         source: &str,
+        deadline: Option<tokio::time::Instant>,
     ) -> bool {
         let mut slots = self.slots.lock().unwrap();
         if self.closed.load(Ordering::Acquire)
+            || deadline.is_some_and(|at| tokio::time::Instant::now() >= at)
             || slots.pending.len() >= self.capacity
             || slots.pending.contains_key(&forward_cid)
             || back.is_closed()
@@ -309,6 +322,7 @@ impl RelayTable {
                 back: back.clone(),
                 target: target.clone(),
                 created: std::time::Instant::now(),
+                deadline,
             },
         );
         true
@@ -318,7 +332,7 @@ impl RelayTable {
     /// still owes its caller the timeout that the expiry worker would send.
     pub fn take(&self, forward_cid: u64) -> Option<(u64, FrameSender)> {
         let slot = self.slots.lock().unwrap().remove(&forward_cid)?;
-        if slot.created.elapsed() < self.ttl {
+        if !slot.expired(self.ttl) {
             return Some((slot.orig_cid, slot.back));
         }
         slot.back.send_reply(Frame::reply_err(
@@ -342,10 +356,11 @@ impl RelayTable {
             return RelayReply::WrongSource;
         }
         let slot = slots.remove(&cid).expect("slot checked under lock");
+        let expired = slot.expired(self.ttl);
         RelayReply::Matched {
             original_cid: slot.orig_cid,
             back: slot.back,
-            expired: slot.created.elapsed() >= self.ttl,
+            expired,
         }
     }
 
@@ -393,7 +408,7 @@ impl RelayTable {
         let ids: Vec<_> = slots
             .pending
             .iter()
-            .filter(|(_, slot)| slot.created.elapsed() >= self.ttl)
+            .filter(|(_, slot)| slot.expired(self.ttl))
             .map(|(cid, _)| *cid)
             .collect();
         ids.into_iter()
@@ -1090,6 +1105,7 @@ impl Ingress {
             return;
         }
         if frame.validate_payload_flags().is_err()
+            || (frame.header.flags & crate::frame::flags::ASK_BUDGET != 0 && !back.ask_budget)
             || (frame.header.flags & crate::frame::flags::DIRECT_SERIAL != 0
                 && (!back.direct_serial || self.is_remote_target(&frame.path)))
             || (frame.header.flags & crate::frame::flags::ACTOR_ORIGIN != 0
@@ -2011,14 +2027,17 @@ impl Ingress {
         Some(target)
     }
 
-    fn admit_request(self: &Arc<Self>, frame: Frame, back: &FrameSender) {
+    fn admit_request(self: &Arc<Self>, mut frame: Frame, back: &FrameSender) {
+        let encoded_len = frame.payload.len();
+        let Ok(deadline) = crate::ask_budget::take(&mut frame) else {
+            back.close();
+            return;
+        };
         let open = self.ask_open.lock().unwrap();
         if back.is_closed() {
             return;
         }
-        let bytes = frame
-            .payload
-            .len()
+        let bytes = encoded_len
             .checked_add(frame.path.len())
             .and_then(|n| n.checked_add(frame.type_key.len()));
         let permits = if *open {
@@ -2062,7 +2081,7 @@ impl Ingress {
                 let path = frame.path.clone();
                 let cleanup = Cleanup::default();
                 if unwind::run(&cleanup, || {
-                    Box::pin(this.handle_request(frame, &back, &local_delivery))
+                    Box::pin(this.handle_request(frame, &back, &local_delivery, deadline))
                 })
                 .await
                 .is_err()
@@ -2123,8 +2142,13 @@ impl Ingress {
 
     #[cfg(test)]
     async fn on_request(self: &Arc<Self>, frame: Frame, back: &FrameSender) {
-        self.handle_request(frame, back, &std::sync::atomic::AtomicBool::new(false))
-            .await;
+        self.handle_request(
+            frame,
+            back,
+            &std::sync::atomic::AtomicBool::new(false),
+            None,
+        )
+        .await;
     }
 
     async fn handle_request(
@@ -2132,6 +2156,7 @@ impl Ingress {
         mut frame: Frame,
         back: &FrameSender,
         local_delivery: &std::sync::atomic::AtomicBool,
+        budget: Option<tokio::time::Instant>,
     ) {
         if frame.type_key == crate::ordered::ADMIT_KEY {
             self.on_ordered_tell(frame, back).await;
@@ -2162,7 +2187,7 @@ impl Ingress {
             parrot_api::trace::scope(context, async {
                 if tokio::time::timeout_at(
                     deadline,
-                    self.on_request_scoped(frame, back, local_delivery, Some(deadline)),
+                    self.on_request_scoped(frame, back, local_delivery, Some(deadline), None),
                 )
                 .await
                 .is_err()
@@ -2176,10 +2201,27 @@ impl Ingress {
                 }
             })
             .await;
+        } else if let Some(at) = budget {
+            let cid = frame.header.correlation_id;
+            let path = frame.path.clone();
+            let request = parrot_api::trace::scope(
+                context,
+                self.on_request_scoped(frame, back, local_delivery, None, budget),
+            );
+            if tokio::time::Instant::now() >= at
+                || tokio::time::timeout_at(at, request).await.is_err()
+            {
+                back.send_reply(Frame::reply_err(
+                    cid,
+                    &path,
+                    ErrCode::Timeout,
+                    "ASK hop budget exhausted; execution may have occurred",
+                ));
+            }
         } else {
             parrot_api::trace::scope(
                 context,
-                self.on_request_scoped(frame, back, local_delivery, None),
+                self.on_request_scoped(frame, back, local_delivery, None, None),
             )
             .await;
         }
@@ -2191,6 +2233,7 @@ impl Ingress {
         back: &FrameSender,
         local_delivery: &std::sync::atomic::AtomicBool,
         shadow_deadline: Option<tokio::time::Instant>,
+        budget: Option<tokio::time::Instant>,
     ) {
         if frame.type_key == crate::roles::directory::membership::KEY {
             self.on_directory_membership(frame, back).await;
@@ -2294,7 +2337,8 @@ impl Ingress {
         // Node identity precedes local lookup and codec dispatch. A router
         // can forward opaque payloads and cannot capture a remote namesake.
         if self.is_remote_target(&frame.path) {
-            self.try_relay_request(&frame, back, cid).await;
+            self.relay_request_with_budget(&frame, back, cid, budget)
+                .await;
             return;
         }
         // 剥 reply_to 前缀（DEV_01 §3.1 约定）
@@ -2504,7 +2548,9 @@ impl Ingress {
                     return;
                 }
                 if bound
-                    || self.try_relay_request(&frame, back, cid).await
+                    || self
+                        .relay_request_with_budget(&frame, back, cid, budget)
+                        .await
                         == Some(ErrCode::ActorNotFound)
                 {
                     let _ = back
@@ -2726,6 +2772,19 @@ impl Ingress {
                         '_,
                         parrot_api::types::ActorResult<parrot_api::types::BoxedMessage>,
                     >
+            } else if let Some(at) = budget {
+                let left = at.saturating_duration_since(tokio::time::Instant::now());
+                if left.is_zero() {
+                    return Box::pin(async { Err(parrot_api::errors::ActorError::Timeout) });
+                }
+                let mut options = parrot_api::message::MessageOptions {
+                    timeout: Some(left),
+                    ..Default::default()
+                };
+                if frame.header.flags & crate::frame::flags::URGENT != 0 {
+                    options.priority = parrot_api::message::MessagePriority::HIGH;
+                }
+                target.send_with_options(decoded.take(), options)
             } else if frame.header.flags & crate::frame::flags::URGENT != 0 {
                 target.send_with_options(
                     decoded.take(),
@@ -2819,6 +2878,15 @@ impl Ingress {
                 ErrCode::ProtocolViolation,
                 "inbound request cleanup panicked",
             );
+        }
+        if budget.is_some_and(|at| tokio::time::Instant::now() >= at) {
+            back.send_reply(Frame::reply_err(
+                cid,
+                &frame.path,
+                ErrCode::Timeout,
+                "ASK reply exceeded hop budget",
+            ));
+            return;
         }
         let _ = back.send(response).await;
     }
@@ -3161,6 +3229,17 @@ impl Ingress {
         back: &FrameSender,
         orig_cid: u64,
     ) -> Option<ErrCode> {
+        self.relay_request_with_budget(frame, back, orig_cid, None)
+            .await
+    }
+
+    async fn relay_request_with_budget(
+        &self,
+        frame: &Frame,
+        back: &FrameSender,
+        orig_cid: u64,
+        budget: Option<tokio::time::Instant>,
+    ) -> Option<ErrCode> {
         // ① 非 parrot://{node}/ 路径 → 常规 ActorNotFound（不是路由问题）
         let Some(target) = target_node(&frame.path) else {
             return Some(ErrCode::ActorNotFound);
@@ -3214,6 +3293,15 @@ impl Ingress {
                 .await;
             return Some(ErrCode::RouteUnreachable);
         };
+        if budget.is_some() && !sender.ask_budget {
+            back.send_reply(Frame::reply_err(
+                orig_cid,
+                &frame.path,
+                ErrCode::NotRemotable,
+                "next hop does not support ASK budgets",
+            ));
+            return Some(ErrCode::NotRemotable);
+        }
         if crate::ordered::requires_sender_sessions(frame) && !sender.supports_sender_sessions() {
             back.send_reply(Frame::reply_err(
                 orig_cid,
@@ -3317,7 +3405,7 @@ impl Ingress {
         } else {
             sender.trace_request(fwd)
         };
-        let fwd = match traced {
+        let mut fwd = match traced {
             Ok(frame) => frame,
             Err(error) => {
                 back.send_reply(Frame::reply_err(
@@ -3329,6 +3417,17 @@ impl Ingress {
                 return Some(ErrCode::ProtocolViolation);
             }
         };
+        if let Some(at) = budget {
+            if crate::ask_budget::append(&mut fwd, at).is_err() {
+                back.send_reply(Frame::reply_err(
+                    orig_cid,
+                    &frame.path,
+                    ErrCode::Timeout,
+                    "ASK hop budget exhausted before relay",
+                ));
+                return Some(ErrCode::Timeout);
+            }
+        }
         // Reserve before registering, then publish without an intervening await:
         // fast replies and cancellation cannot race map insertion.
         let permit = match tokio::time::timeout(self.relay_table.ttl, sender.reserve(&fwd)).await {
@@ -3362,14 +3461,26 @@ impl Ingress {
                 return Some(ErrCode::ConnectionLost);
             }
         };
+        if budget.is_some_and(|at| !crate::ask_budget::refresh(&mut fwd, at)) {
+            back.send_reply(Frame::reply_err(
+                orig_cid,
+                &frame.path,
+                ErrCode::Timeout,
+                "ASK hop budget exhausted waiting for relay",
+            ));
+            return Some(ErrCode::Timeout);
+        }
         if !self.relay_table.insert_for(
             forward_cid,
             orig_cid,
             back,
             &sender,
             budget_source(origin, back),
+            budget,
         ) {
-            let code = if self.relay_table.closed.load(Ordering::Acquire) {
+            let code = if budget.is_some_and(|at| tokio::time::Instant::now() >= at) {
+                ErrCode::Timeout
+            } else if self.relay_table.closed.load(Ordering::Acquire) {
                 ErrCode::Stopped
             } else if sender.is_closed() || back.is_closed() {
                 ErrCode::ConnectionLost
@@ -4600,6 +4711,66 @@ mod tests {
         }
         fn on_hint(&self, _: &str, _: &str) {}
     }
+    #[tokio::test(start_paused = true)]
+    async fn ask_budget_relay_charges_writer_wait_and_rejects_old_links() {
+        for (supported, wait_ms) in [(true, 25), (true, 100), (false, 0)] {
+            let ingress = Ingress::new(Arc::new(TestLookup), Arc::new(CallbackRegistry::default()));
+            let (tx, mut downstream) = tokio::sync::mpsc::channel(1);
+            let mut target = FrameSender::new(tx, "gateway");
+            target.ask_budget = supported;
+            target.send_frame_sync(Frame::heartbeat()).unwrap();
+            *ingress.relay_slot() = Some(Arc::new(AliasRouter(target.clone())));
+            let (tx, mut upstream) = tokio::sync::mpsc::channel(4);
+            let source = FrameSender::new(tx, "source");
+            let frame = Frame::ask(
+                8,
+                "parrot://gateway/actual",
+                "business",
+                Bytes::from_static(b"work"),
+                None,
+            );
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+            let mut pending = std::pin::pin!(ingress.relay_request_with_budget(
+                &frame,
+                &source,
+                8,
+                Some(deadline)
+            ));
+            if supported {
+                assert!(futures::poll!(pending.as_mut()).is_pending());
+                tokio::time::advance(Duration::from_millis(wait_ms)).await;
+            }
+            downstream.try_recv().unwrap();
+            let result = pending.await;
+            if supported && wait_ms < 100 {
+                assert_eq!(result, None);
+                let mut forwarded = downstream.try_recv().unwrap();
+                assert_eq!(
+                    crate::ask_budget::take(&mut forwarded).unwrap(),
+                    Some(deadline)
+                );
+                assert_eq!(forwarded.payload, frame.payload);
+                ingress.on_reply(Frame::reply(900, "", "reply", Bytes::new()), &target);
+                assert_eq!(upstream.try_recv().unwrap().header.correlation_id, 8);
+            } else {
+                let expected = if supported {
+                    ErrCode::Timeout
+                } else {
+                    ErrCode::NotRemotable
+                };
+                assert_eq!(result, Some(expected));
+                assert_eq!(
+                    decode_err_payload(&upstream.try_recv().unwrap().payload)
+                        .unwrap()
+                        .0,
+                    expected
+                );
+                assert!(downstream.try_recv().is_err());
+            }
+            assert!(ingress.relay_table.is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn relay_waiting_for_capacity_cannot_publish_after_ingress_close() {
         let ingress = Ingress::new(Arc::new(TestLookup), Arc::new(CallbackRegistry::default()));
@@ -5634,7 +5805,7 @@ mod tests {
         let back = FrameSender::new(tx, "shared-relay");
         let (tx, _dest_rx) = tokio::sync::mpsc::channel(8);
         let dest = FrameSender::new(tx, "dest");
-        let insert = |cid, source| table.insert_for(cid, cid + 100, &back, &dest, source);
+        let insert = |cid, source| table.insert_for(cid, cid + 100, &back, &dest, source, None);
 
         assert!(insert(1, "a"));
         assert!(!insert(1, "b"));
@@ -5679,6 +5850,37 @@ mod tests {
         assert!(!insert(10, "b"));
         assert!(table.is_empty());
         assert!(table.slots.lock().unwrap().sources.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ask_budget_late_reply_and_sweep_release_source_quota() {
+        let ingress = Ingress::new(Arc::new(TestLookup), Arc::new(CallbackRegistry::default()));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(3);
+        let source = FrameSender::new(tx, "source");
+        let (tx, _target_rx) = tokio::sync::mpsc::channel(3);
+        let target = FrameSender::new(tx, "gateway");
+        let table = &ingress.relay_table;
+        let deadline = Some(tokio::time::Instant::now() + Duration::from_millis(30));
+        for i in 1..=3 {
+            assert!(table.insert_for(i, 100 + i, &source, &target, "source", deadline));
+        }
+        tokio::time::advance(Duration::from_millis(30)).await;
+        assert!(ingress.relay_reply(&Frame::reply(1, "", "reply", Bytes::new()), &target));
+        assert!(table.take(2).is_none());
+        for cid in [101, 102] {
+            let frame = rx.try_recv().unwrap();
+            assert_eq!(frame.header.correlation_id, cid);
+            assert_eq!(
+                decode_err_payload(&frame.payload).unwrap().0,
+                ErrCode::Timeout
+            );
+        }
+        let expired = table.expire();
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].0, 103);
+        assert!(table.is_empty());
+        assert!(table.slots.lock().unwrap().sources.is_empty());
+        assert!(!table.insert_for(4, 104, &source, &target, "source", deadline));
     }
 
     #[test]

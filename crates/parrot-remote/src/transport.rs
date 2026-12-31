@@ -56,6 +56,7 @@ pub struct FrameSender {
     pub(crate) send_actor_origin: bool,
     pub(crate) receive_actor_origin: bool,
     pub(crate) direct_serial: bool,
+    pub(crate) ask_budget: bool,
     pub(crate) membership_record_digest: bool,
     pub(crate) tell_window: Option<Arc<tell_window::Window>>,
     pub(crate) component_receipts: bool,
@@ -135,6 +136,7 @@ impl FrameSender {
             send_actor_origin: false,
             receive_actor_origin: false,
             direct_serial: false,
+            ask_budget: false,
             membership_record_digest: false,
             tell_window: None,
             component_receipts: false,
@@ -391,6 +393,12 @@ impl FrameSender {
             return Err(RemoteError::Transport(
                 "TELL window was not negotiated".into(),
             ));
+        }
+        if frame.header.flags & crate::frame::flags::ASK_BUDGET != 0 && !self.ask_budget {
+            return Err(FrameError::UnsupportedFlags {
+                flags: frame.header.flags,
+            }
+            .into());
         }
         if frame.header.flags & crate::frame::flags::DIRECT_SERIAL != 0 && !self.direct_serial {
             return Err(FrameError::UnsupportedFlags {
@@ -989,6 +997,7 @@ where
                 }
                 if owner.is_some() {
                     crate::handshake::offer_direct_serial(&mut body);
+                    crate::handshake::offer_ask_budget(&mut body);
                 }
                 if mtls && owner.is_some() {
                     crate::handshake::offer_component_receipts(&mut body);
@@ -1130,6 +1139,9 @@ where
                 {
                     crate::handshake::offer_membership_record_digest(&mut body);
                 }
+                if extensions.ask_budget && owner.is_some() {
+                    crate::handshake::offer_ask_budget(&mut body);
+                }
                 if extensions.direct_serial && owner.is_some() {
                     crate::handshake::offer_direct_serial(&mut body);
                 }
@@ -1217,6 +1229,7 @@ where
             mtls && extensions.actor_origin,
             receive_origin,
             extensions.direct_serial && owner.is_some(),
+            extensions.ask_budget && owner.is_some(),
             local_window.zip(extensions.tell_window),
             extensions.component_receipts && mtls && owner.is_some(),
             extensions.instance_shadow && mtls && owner.is_some(),
@@ -1237,6 +1250,7 @@ where
         send_origin,
         receive_origin,
         direct_serial,
+        ask_budget,
         tell_window,
         component_receipts,
         instance_shadow,
@@ -1299,6 +1313,7 @@ where
     back_sender.send_actor_origin = send_origin;
     back_sender.receive_actor_origin = receive_origin;
     back_sender.direct_serial = direct_serial;
+    back_sender.ask_budget = ask_budget;
     back_sender.membership_record_digest = membership_record_digest;
     back_sender.tell_window =
         tell_window.map(|(local, peer)| Arc::new(tell_window::Window::new(local, peer)));

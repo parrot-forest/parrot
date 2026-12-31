@@ -15,6 +15,7 @@ mod actor_path;
 pub mod admin;
 pub mod admin_pending;
 pub mod admin_v2;
+mod ask_budget;
 pub mod cache;
 pub mod capture;
 pub mod codec;

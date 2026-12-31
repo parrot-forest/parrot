@@ -43,6 +43,8 @@ pub mod tlv_tag {
     pub const MEMBERSHIP_RECORD_DIGEST: u8 = 24;
     /// Optional forward-compatible TLV advertising Parrot S-Expr 1.0 (`+datum`) support.
     pub const DATUM_CODEC: u8 = 25;
+    /// Relative ASK budget in whole milliseconds, version 1.
+    pub const ASK_BUDGET: u8 = 26;
 }
 
 /// The durable group and its immutable transport roster. Each digest is
@@ -365,7 +367,7 @@ struct TlvField<'a> {
 
 // Storage is independent of untrusted TLV count;
 // unknown fields are validated and skipped without copying their payloads.
-type TlvFields<'a> = [TlvField<'a>; tlv_tag::MEMBERSHIP_RECORD_DIGEST as usize + 1];
+type TlvFields<'a> = [TlvField<'a>; tlv_tag::ASK_BUDGET as usize + 1];
 
 fn read_tlv(payload: &[u8]) -> Result<TlvFields<'_>, HandshakeError> {
     let mut out = TlvFields::default();
@@ -414,6 +416,10 @@ pub(crate) fn request_actor_origin(buf: &mut BytesMut) {
 
 fn actor_origin(tlvs: &TlvFields<'_>) -> Result<bool, HandshakeError> {
     version_one(tlvs, tlv_tag::ACTOR_ORIGIN)
+}
+
+pub(crate) fn offer_ask_budget(buf: &mut BytesMut) {
+    buf.put_slice(&[tlv_tag::ASK_BUDGET, 1, 0, 1]);
 }
 
 pub(crate) fn offer_direct_serial(buf: &mut BytesMut) {
@@ -473,6 +479,7 @@ pub(crate) struct Extensions {
     pub component_receipts: bool,
     pub actor_origin: bool,
     pub direct_serial: bool,
+    pub ask_budget: bool,
     pub replicas: Option<DirectoryReplicas>,
     pub prefix_routes: bool,
     pub large_prefix_view: bool,
@@ -493,6 +500,7 @@ impl Extensions {
             path_target_journal: version_one(tlvs, tlv_tag::PATH_TARGET_JOURNAL)?,
             actor_origin: actor_origin(tlvs)?,
             direct_serial: version_one(tlvs, tlv_tag::DIRECT_SERIAL)?,
+            ask_budget: version_one(tlvs, tlv_tag::ASK_BUDGET)?,
             replicas: DirectoryReplicas::decode(tlvs, common.topology_role, &common.node_id)?,
             prefix_routes: version_one(tlvs, tlv_tag::PREFIX_ROUTES)?,
             membership_record_digest: version_one(tlvs, tlv_tag::MEMBERSHIP_RECORD_DIGEST)?,
@@ -784,6 +792,37 @@ mod tests {
         put_tlv(&mut buf, 99, b"future").unwrap();
         let decoded = HandshakeBody::decode_tlv(&buf).unwrap();
         assert_eq!(decoded, b);
+    }
+
+    #[test]
+    fn ask_budget_hello_and_ack_require_a_single_version_one_offer() {
+        for ack in [false, true] {
+            let mut body = BytesMut::new();
+            sample().encode_tlv(&mut body).unwrap();
+            if ack {
+                body.extend_from_slice(&[tlv_tag::CHOSEN_CODEC, 3, 0, b'b', b'i', b'n']);
+            }
+            let read = |bytes: &[u8]| {
+                if ack {
+                    HandshakeAckBody::decode_extensions(bytes).map(|v| v.1.ask_budget)
+                } else {
+                    HandshakeBody::decode_extensions(bytes).map(|v| v.1.ask_budget)
+                }
+            };
+            assert_eq!(read(&body), Ok(false));
+            offer_ask_budget(&mut body);
+            assert_eq!(read(&body), Ok(true));
+            *body.last_mut().unwrap() = 2;
+            assert_eq!(
+                read(&body),
+                Err(HandshakeError::InvalidValue(tlv_tag::ASK_BUDGET))
+            );
+            offer_ask_budget(&mut body);
+            assert_eq!(
+                read(&body),
+                Err(HandshakeError::DuplicateTag(tlv_tag::ASK_BUDGET))
+            );
+        }
     }
 
     #[test]

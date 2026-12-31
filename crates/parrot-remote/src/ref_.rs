@@ -772,11 +772,31 @@ impl RemoteActorRef {
         result
     }
 
+    /// Require relative budget support at every ASK hop. Each node subtracts
+    /// its own processing time before forwarding. Network transit cannot be
+    /// measured by this protocol. Expiry does not undo any accepted work.
+    pub fn ask_with_hop_budget(
+        &self,
+        msg: BoxedMessage,
+        timeout: Duration,
+    ) -> BoxedFuture<'_, ActorResult<BoxedMessage>> {
+        self.ask_from(
+            msg,
+            MessageOptions {
+                timeout: Some(timeout),
+                ..Default::default()
+            },
+            tokio::time::Instant::now(),
+            true,
+        )
+    }
+
     fn ask_from<'a>(
         &'a self,
         msg: BoxedMessage,
         options: MessageOptions,
         started: tokio::time::Instant,
+        require_budget: bool,
     ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
         let mut input = OutboundInput(Some(msg));
         Box::pin(parrot_api::trace::capture(async move {
@@ -802,6 +822,9 @@ impl RemoteActorRef {
                     })?;
                 self.check_peer(&sender)?;
                 check_deadline(deadline)?;
+                if require_budget && !sender.ask_budget {
+                    return Err(ErrCode::NotRemotable.to_actor_error("ASK budget not negotiated".into()));
+                }
                 let cid = self.inner.callbacks.next_cid();
                 let (rx, pending) = self.inner
                     .callbacks
@@ -821,9 +844,17 @@ impl RemoteActorRef {
                 if urgent {
                     frame.header.flags |= crate::frame::flags::URGENT;
                 }
-                let frame = sender.trace_request(frame).map_err(|e| e.to_actor_error())?;
+                let mut frame = sender.trace_request(frame).map_err(|e| e.to_actor_error())?;
+                let budget = deadline.filter(|_| require_budget);
+                if let Some(at) = budget {
+                    crate::ask_budget::append(&mut frame, at)
+                        .map_err(|e| e.to_errcode().to_actor_error(e.to_string()))?;
+                }
                 let permit = sender.reserve(&frame).await.map_err(|e| e.to_actor_error())?;
                 check_deadline(deadline)?;
+                if budget.is_some_and(|at| !crate::ask_budget::refresh(&mut frame, at)) {
+                    return Err(ActorError::Timeout);
+                }
                 permit.send(frame);
                 pending.mark_queued();
                 let reply = tokio::select! {
@@ -897,7 +928,7 @@ impl ActorRef for RemoteActorRef {
         let mut input = OutboundInput(Some(msg));
         Box::pin(parrot_api::trace::capture(async move {
             actor
-                .ask_from(input.0.take().unwrap(), options, started)
+                .ask_from(input.0.take().unwrap(), options, started, false)
                 .await
         }))
     }
@@ -925,7 +956,7 @@ impl ActorRef for RemoteActorRef {
         msg: BoxedMessage,
         options: MessageOptions,
     ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
-        self.ask_from(msg, options, tokio::time::Instant::now())
+        self.ask_from(msg, options, tokio::time::Instant::now(), false)
     }
 
     fn deliver<'a>(&'a self, msg: BoxedMessage) -> BoxedFuture<'a, ActorResult<()>> {
@@ -1327,6 +1358,18 @@ mod tests {
             },
             decode: |_| Ok(Box::new(SlowEncoding) as BoxedMessage),
         }
+    }
+
+    #[tokio::test]
+    async fn ask_budget_unsupported_first_hop_rejects_without_publication() {
+        let (inner, mut rx) = test_inner_with_sender();
+        let reference = RemoteActorRef::new("/x", "n1", inner.clone());
+        let result = reference
+            .ask_with_hop_budget(Box::new(CompletionPayload(7)), Duration::from_secs(1))
+            .await;
+        assert!(result.is_err());
+        assert!(rx.try_recv().is_err());
+        assert!(inner.callbacks.is_empty());
     }
 
     #[tokio::test]
