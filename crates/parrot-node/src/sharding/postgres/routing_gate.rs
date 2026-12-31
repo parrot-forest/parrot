@@ -6,7 +6,7 @@
 //! functions, persist the source watermark, and only then activate a target.
 
 use super::super::{error, ActorResult};
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgPool, PgTransaction, Row};
 use uuid::Uuid;
 
 /// Stable identity shared by all route versions of one logical migration unit.
@@ -226,10 +226,61 @@ impl PostgresRoutingGate {
             .transpose()
     }
 
-    /// Recheck a route while the caller's transaction holds the database
-    /// locks. This is the write admission boundary for a live route.
+    /// Recheck a route in a short, standalone database transaction.
+    ///
+    /// Use [`Self::require_route_tx`] when the route proof must protect a
+    /// business write in the caller's transaction. This pool method releases
+    /// its locks as soon as the function returns.
     pub async fn require_route(
         &self,
+        expected: i64,
+        layout: i64,
+        directory_group: &str,
+        owner_resource: &str,
+        ticket: Uuid,
+    ) -> ActorResult<()> {
+        let mut connection = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|sql_error| error(sql_error.to_string()))?;
+        self.require_route_on_connection(
+            &mut connection,
+            expected,
+            layout,
+            directory_group,
+            owner_resource,
+            ticket,
+        )
+        .await
+    }
+
+    /// Recheck a route while the caller's PostgreSQL transaction holds the
+    /// gate and Directory-ticket locks. Keep the returned transaction open
+    /// through the protected business write and its commit.
+    pub async fn require_route_tx(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        expected: i64,
+        layout: i64,
+        directory_group: &str,
+        owner_resource: &str,
+        ticket: Uuid,
+    ) -> ActorResult<()> {
+        self.require_route_on_connection(
+            tx,
+            expected,
+            layout,
+            directory_group,
+            owner_resource,
+            ticket,
+        )
+        .await
+    }
+
+    async fn require_route_on_connection(
+        &self,
+        connection: &mut PgConnection,
         expected: i64,
         layout: i64,
         directory_group: &str,
@@ -248,7 +299,7 @@ impl PostgresRoutingGate {
             .bind(directory_group)
             .bind(owner_resource)
             .bind(ticket.to_string())
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *connection)
             .await
             .map(|_| ())
             .map_err(|sql_error| error(sql_error.to_string()))
