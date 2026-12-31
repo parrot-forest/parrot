@@ -18,11 +18,15 @@ fn invalid() -> ActorError {
 }
 
 /// Maximum concurrent pulls, total encoded Core value bytes and per-value
-/// bytes. Does not replace transport frame limits.
+/// bytes for one negotiated connection direction. Does not replace transport
+/// frame limits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ActorStreamGrant {
+    /// Number of data pulls that may be in flight.
     pub frames: u32,
+    /// Total encoded value bytes that may be reserved at once.
     pub bytes: u32,
+    /// Maximum encoded value bytes reserved by one pull.
     pub frame_bytes: u32,
 }
 
@@ -78,6 +82,7 @@ type Pools = BTreeMap<(Token, Direction), Weak<Pool>>;
 
 /// Clone one window across all endpoints or clients sharing the same
 /// connection budget. Each physical link and direction gets its own pool.
+/// Local and per-connection flow-control policy for remote incremental streams.
 #[derive(Clone)]
 pub struct ActorStreamWindow {
     limits: ActorStreamGrant,
@@ -85,6 +90,8 @@ pub struct ActorStreamWindow {
 }
 
 impl ActorStreamWindow {
+    /// Create a bounded window. All values are non-zero and the frame limit
+    /// cannot exceed the aggregate byte limit.
     pub fn new(frames: u32, bytes: u32, frame_bytes: u32) -> ActorResult<Self> {
         let limits = ActorStreamGrant {
             frames,
@@ -100,6 +107,7 @@ impl ActorStreamWindow {
         })
     }
 
+    /// Return the local offer used during the next connection negotiation.
     pub fn limits(&self) -> ActorStreamGrant {
         self.limits
     }
@@ -176,6 +184,7 @@ type Reservations = Arc<Mutex<BTreeMap<Token, Pending>>>;
 
 /// Share one endpoint between concurrent handlers of a service. Recreate
 /// on restart. The server capacity also bounds unopened reservations.
+/// Authenticated endpoint that negotiates grants before opening producers.
 #[derive(Clone)]
 pub struct ActorStreamEndpoint {
     server: ActorStreamServer,
@@ -185,6 +194,7 @@ pub struct ActorStreamEndpoint {
 }
 
 impl ActorStreamEndpoint {
+    /// Bind a stream server to a connection-scoped grant table.
     pub fn new(server: ActorStreamServer, window: ActorStreamWindow) -> Self {
         Self {
             server,
