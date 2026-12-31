@@ -8,7 +8,9 @@
 //!   with opaque handles, exact rational Belief-State inference, and Monte Carlo simulation.
 
 pub mod codec;
+mod driver;
 pub mod dsl;
+pub use driver::SchemeAsyncError;
 mod execution;
 pub use execution::SchemeExecutionPolicy;
 pub mod host_lib;

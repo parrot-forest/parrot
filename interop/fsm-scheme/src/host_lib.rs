@@ -14,7 +14,7 @@ use parrot_scheme::{
     build_shared_template,
 };
 use parrot_scheme_rust::{
-    Error as VmError, ErrorKind, HostOutcome, HostReference, HostType, PendingToken, RunState, Vm,
+    Error as VmError, ErrorKind, HostOutcome, HostReference, HostType, PendingToken, Vm,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -310,21 +310,34 @@ pub fn build_parrot_fsm_async_library(
     host_ctx: FsmHostContext,
     tx: mpsc::UnboundedSender<PendingFsmWork>,
 ) -> parrot_scheme_rust::Result<NativeLibrary> {
-    build_library_inner(host_ctx, Some(tx))
+    build_library_inner(host_ctx, Some(WorkSender::External(tx)))
+}
+
+#[derive(Clone)]
+pub(super) enum WorkSender {
+    External(mpsc::UnboundedSender<PendingFsmWork>),
+    Driver(mpsc::Sender<PendingFsmWork>),
 }
 
 fn dispatch_op(
     ctx: &mut parrot_scheme_rust::NativeContext<'_>,
-    async_tx: &Option<mpsc::UnboundedSender<PendingFsmWork>>,
+    async_tx: &Option<WorkSender>,
     work: impl FnOnce() -> Result<Datum, String> + Send + 'static,
 ) -> parrot_scheme_rust::Result<HostOutcome> {
     if let Some(tx) = async_tx {
         let token = ctx.pending(std::time::Duration::from_secs(30), || Ok(()), || Ok(()))?;
-        tx.send(PendingFsmWork::Op {
+        let pending = PendingFsmWork::Op {
             token: token.clone(),
             task: Box::new(work),
-        })
-        .map_err(|_| VmError::new(ErrorKind::Host, "async FSM driver closed"))?;
+        };
+        match tx {
+            WorkSender::External(tx) => tx
+                .send(pending)
+                .map_err(|_| VmError::new(ErrorKind::Host, "async FSM driver closed"))?,
+            WorkSender::Driver(tx) => tx.try_send(pending).map_err(|_| {
+                VmError::new(ErrorKind::Resource, "async FSM driver busy or closed")
+            })?,
+        }
         Ok(HostOutcome::Pending(token))
     } else {
         let datum =
@@ -334,9 +347,9 @@ fn dispatch_op(
     }
 }
 
-fn build_library_inner(
+pub(super) fn build_library_inner(
     host_ctx: FsmHostContext,
-    async_tx: Option<mpsc::UnboundedSender<PendingFsmWork>>,
+    async_tx: Option<WorkSender>,
 ) -> parrot_scheme_rust::Result<NativeLibrary> {
     let mut fns = BTreeMap::<String, NativeFunction>::new();
 
@@ -949,11 +962,24 @@ fn build_library_inner(
 pub struct SchemeFsmHost {
     host_ctx: FsmHostContext,
     template: Arc<VmTemplate>,
-    limits: Limits,
+    pub(super) limits: Limits,
+    pub(super) async_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl SchemeFsmHost {
     pub fn new(host_ctx: FsmHostContext) -> Result<Self, FsmError> {
+        Self::with_async_capacity(host_ctx, 32)
+    }
+
+    pub fn with_async_capacity(
+        host_ctx: FsmHostContext,
+        capacity: usize,
+    ) -> Result<Self, FsmError> {
+        if !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&capacity) {
+            return Err(FsmError::InvalidArgument(
+                "invalid async FSM capacity".into(),
+            ));
+        }
         let mut security = EngineSecurityPolicy::trusted_host();
         security.allow_filesystem = false;
         let fsm_lib = build_parrot_fsm_library(host_ctx.clone())
@@ -963,6 +989,7 @@ impl SchemeFsmHost {
         Ok(Self {
             host_ctx,
             template,
+            async_slots: Arc::new(tokio::sync::Semaphore::new(capacity)),
             limits: Limits {
                 instructions: 1_000_000,
                 heap_bytes: 32 << 20,
@@ -990,57 +1017,18 @@ impl SchemeFsmHost {
             .map_err(|e| FsmError::Internal(format!("export program value: {:?}", e)))
     }
 
-    /// Asynchronously evaluate a Scheme host program with true `PendingToken` VM suspension
-    /// and Tokio worker-pool execution (TECH_DESIGN_11 §8.2.3).
+    /// Evaluate with a 30-second total deadline. Use eval_program_until for
+    /// typed admission and uncertain-outcome errors.
     pub async fn eval_program_async(&self, source: &str) -> Result<Datum, FsmError> {
-        let (tx, mut rx) = mpsc::unbounded_channel::<PendingFsmWork>();
-        let mut security = EngineSecurityPolicy::trusted_host();
-        security.allow_filesystem = false;
-        let fsm_lib = build_parrot_fsm_async_library(self.host_ctx.clone(), tx)
-            .map_err(|e| FsmError::Internal(format!("build async (parrot fsm) lib: {:?}", e)))?;
-        let tpl = build_shared_template(security, &[fsm_lib])
-            .map_err(|e| FsmError::Internal(format!("build async template: {}", e)))?;
-        let mut vm = Vm::from_template(&tpl, self.limits.clone())
-            .map_err(|e| FsmError::Internal(format!("VM from template: {:?}", e)))?;
-        vm.start_named("fsm-host.ss", source)
-            .map_err(|e| FsmError::InvalidArgument(format!("Scheme start failed: {:?}", e)))?;
-
-        loop {
-            match vm
-                .run_slice(512)
-                .map_err(|e| FsmError::InvalidArgument(format!("Scheme eval failed: {:?}", e)))?
-            {
-                RunState::Yielded => tokio::task::yield_now().await,
-                RunState::Waiting { .. } => {
-                    let Some(PendingFsmWork::Op { token, task }) = rx.recv().await else {
-                        return Err(FsmError::Internal(
-                            "async FSM channel closed while waiting".into(),
-                        ));
-                    };
-                    let outcome = tokio::task::spawn_blocking(task)
-                        .await
-                        .map_err(|e| FsmError::Internal(format!("join error: {}", e)))?;
-                    match outcome {
-                        Ok(datum) => {
-                            let _ = token.succeed(vec![datum]).map_err(|e| {
-                                FsmError::Internal(format!("complete pending: {:?}", e))
-                            })?;
-                        }
-                        Err(msg) => {
-                            let _ = token.fail(VmError::new(ErrorKind::Host, msg));
-                        }
-                    }
-                }
-                RunState::Complete(res) => {
-                    let Some(last) = res.objects.last() else {
-                        return Ok(Datum::Boolean(true));
-                    };
-                    return vm
-                        .export_value(last)
-                        .map_err(|e| FsmError::Internal(format!("export final value: {:?}", e)));
-                }
-            }
-        }
+        self.eval_program_until(
+            source,
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+        )
+        .await
+        .map_err(|error| match error {
+            crate::SchemeAsyncError::Evaluation(err) => err,
+            other => FsmError::Internal(other.to_string()),
+        })
     }
 }
 
