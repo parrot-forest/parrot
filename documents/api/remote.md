@@ -47,7 +47,13 @@ let reply = remote.ask_with_hop_budget(Box::new(message), Duration::from_secs(3)
 
 连接双方通过 TLV 26 协商。中继等待写队列后重新计算剩余整毫秒，目标查找完成后将剩余时间交给 Actor。下一跳不支持时拒绝发送。小于 1 毫秒或超过 `u32` 毫秒范围的预算无法表示。旧的 Ask 方法继续沿用调用方期限。
 
-该扩展暂不覆盖普通 Tell、批量、持久消息或控制帧。它不能精确扣除网络在途时间，已开始的操作可能继续执行。见[协议细节](../../docs/WIRE_INTEROP_CONTRACT.md#relative-ask-budget)及[三节点内存场景](../../crates/parrot-remote/tests/ask_budget.rs)。
+带完成回执的 Tell 使用独立的 TLV 27，同时要求每跳支持 `TELL_COMPLETION`。以下调用等待处理完成，收不到回执时按操作号先查账。
+
+```rust
+remote.deliver_with_ack_and_hop_budget(Box::new(message), Duration::from_secs(3)).await?;
+```
+
+这两种扩展暂不覆盖普通单向 Tell、批量、持久消息或控制帧。相对预算不能精确扣除网络在途时间，已开始的操作可能继续执行。见[协议细节](../../docs/WIRE_INTEROP_CONTRACT.md#relative-ask-budget)及[三节点内存场景](../../crates/parrot-remote/tests/ask_budget.rs)。
 
 TCP 直连示例要先执行 `source.connect`，再调用 `source.remote_ref`。首次连接前缺少路由会返回 `UnknownNode`。同名目标进程重启后可显式连接新地址，原引用会使用新连接的协商结果。复验命令为 `cargo test --locked -p parrot-remote --test ask_budget`，包含三节点内存路由和独立 TCP 目标进程。测试仅在本机回环使用开发配置。
 
