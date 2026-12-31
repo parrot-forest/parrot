@@ -41,8 +41,21 @@ pub struct ActorStreamProgress {
 pub enum ActorStreamRecoveryError {
     #[error(transparent)]
     Durable(#[from] DurableError),
+    #[error("stream replay gap from sequence {requested_from}, first retained sequence {available_from:?}")]
+    Gap {
+        requested_from: u64,
+        available_from: Option<u64>,
+    },
     #[error(transparent)]
     Sink(#[from] StreamSinkError),
+}
+
+fn event_sequence(key: &str, event: &OrchestrationEvent) -> Option<u64> {
+    event
+        .event_id
+        .strip_prefix(key)
+        .and_then(|suffix| suffix.strip_prefix('-'))
+        .and_then(|sequence| sequence.parse().ok())
 }
 
 fn stream_key(id: &ActorStreamId) -> String {
@@ -293,6 +306,22 @@ impl ActorStreamJournal {
             offset: usize::try_from(offset).map_err(|_| DurableError::Conflict)?,
         };
         let page = self.store.read_from(&key, Some(&position), count).await?;
+        let available_from = page
+            .events
+            .first()
+            .and_then(|event| event_sequence(&key, event));
+        if available_from.is_none() && count > 0 {
+            return Err(ActorStreamRecoveryError::Gap {
+                requested_from: offset,
+                available_from: None,
+            });
+        }
+        if available_from.is_some_and(|sequence| sequence > offset) {
+            return Err(ActorStreamRecoveryError::Gap {
+                requested_from: offset,
+                available_from,
+            });
+        }
         if page.events.len() != count
             || (page.next.is_none() && (count as u64) < source.next_sequence - offset)
             || (page.next.is_some()
@@ -499,6 +528,77 @@ mod tests {
             self.0.lock().await.push(chunk);
             Ok(())
         }
+    }
+
+    struct GapStore {
+        inner: MemoryAtomicDurableStore,
+    }
+
+    #[async_trait]
+    impl AtomicDurableStore for GapStore {
+        async fn commit(&self, request: DurableCommitRequest) -> Result<(), DurableError> {
+            self.inner.commit(request).await
+        }
+
+        async fn commit_with_validity(
+            &self,
+            request: DurableCommitRequest,
+            validity: Option<std::ops::Range<u64>>,
+        ) -> Result<(), DurableError> {
+            self.inner.commit_with_validity(request, validity).await
+        }
+    }
+
+    #[async_trait]
+    impl CheckpointStore for GapStore {
+        async fn load(&self, run_id: &str) -> Result<Option<RunCheckpoint>, DurableError> {
+            self.inner.load(run_id).await
+        }
+
+        async fn save(&self, checkpoint: RunCheckpoint) -> Result<(), DurableError> {
+            self.inner.save(checkpoint).await
+        }
+    }
+
+    #[async_trait]
+    impl EventStore for GapStore {
+        async fn append(&self, event: OrchestrationEvent) -> Result<(), DurableError> {
+            self.inner.append(event).await
+        }
+
+        async fn read(&self, run_id: &str) -> Result<Vec<OrchestrationEvent>, DurableError> {
+            let mut events = self.inner.read(run_id).await?;
+            if !events.is_empty() {
+                events.remove(0);
+            }
+            Ok(events)
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_reports_gap_after_retention_removed_prefix() {
+        let journal = ActorStreamJournal::new(Arc::new(GapStore {
+            inner: MemoryAtomicDurableStore::default(),
+        }));
+        let id = id();
+        journal.begin(&id, u64::MAX).await.unwrap();
+        journal
+            .append(&id, 0, Value::Integer(1), false)
+            .await
+            .unwrap();
+        journal
+            .append(&id, 1, Value::Integer(2), false)
+            .await
+            .unwrap();
+        assert!(matches!(
+            journal
+                .replay(&id, "consumer", Arc::new(Sink::default()), 2)
+                .await,
+            Err(ActorStreamRecoveryError::Gap {
+                requested_from: 0,
+                available_from: Some(1)
+            })
+        ));
     }
 
     #[derive(Default)]
