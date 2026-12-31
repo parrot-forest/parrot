@@ -16,6 +16,7 @@ use std::{
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
+mod spawn;
 
 type Target = Arc<dyn ActorRef>;
 type Timers = Arc<Mutex<BTreeMap<String, Timer>>>;
@@ -41,8 +42,9 @@ impl Drop for Permit {
 
 /// Bind only direct generation-specific references. Allocate a separate host
 /// for each owner generation. The notification recipient handles native
-/// termination events. Creation of actors from Scheme source is unsupported.
+/// termination events. Spawn requires an exact host-supplied source grant.
 pub struct ActorControls {
+    children: BTreeMap<String, spawn::Child>,
     owner: String,
     watcher: Option<Target>,
     targets: BTreeMap<String, (Target, Mask)>,
@@ -58,6 +60,7 @@ impl ActorControls {
             return Err(Error::InvalidKey);
         }
         Ok(Self {
+            children: BTreeMap::new(),
             owner,
             watcher: None,
             targets: BTreeMap::new(),
@@ -88,7 +91,7 @@ impl ActorControls {
         if target.mailbox_id().is_none() {
             return Err(Error::Unsupported);
         }
-        if self.targets.contains_key(&name) {
+        if self.targets.contains_key(&name) || self.children.contains_key(&name) {
             return Err(Error::Duplicate);
         }
         self.targets.insert(name, (Arc::from(target), mask));
@@ -96,6 +99,9 @@ impl ActorControls {
     }
 
     fn target(&self, name: &str, mask: Mask) -> Result<Target> {
+        if let Some(child) = self.children.get(name) {
+            return child.target(mask);
+        }
         let (actor, rights) = self.targets.get(name).ok_or(Error::Denied)?;
         if !rights.contains(mask) {
             return Err(Error::Denied);
@@ -109,7 +115,7 @@ impl ActorControls {
 
     /// Revoke this owner and wait for pending tasks. Messages already in a
     /// recipient's mailbox remain admitted. The runtime belongs to the caller.
-    pub async fn shutdown(&self) {
+    pub async fn shutdown(&self) -> Result<()> {
         self.stop.cancel();
         let timers: Vec<_> = self
             .timers
@@ -121,6 +127,13 @@ impl ActorControls {
         for token in timers {
             token.finished.cancelled().await;
         }
+        let mut result = Ok(());
+        for child in self.children.values() {
+            if let Err(e) = child.shutdown().await {
+                result = Err(e);
+            }
+        }
+        result
     }
 
     fn schedule(
@@ -193,6 +206,9 @@ impl Drop for ActorControls {
     }
 }
 impl ActorHostBackend for ActorControls {
+    fn owns_local_path(&self, path: &str) -> bool {
+        self.children.contains_key(path)
+    }
     fn handle_command(
         &self,
         actor_path: &str,
@@ -207,6 +223,34 @@ impl ActorHostBackend for ActorControls {
                 return Err(Error::Revoked);
             }
             match command {
+                ActorCommand::Spawn { name, source } => self.spawn(&name, &source).await,
+                ActorCommand::Ask {
+                    target,
+                    body,
+                    timeout,
+                } => {
+                    let actor = self.target(&target, Mask::ASK)?;
+                    let msg = datum_to_envelope(DEFAULT_DATUM_TYPE_KEY, &body)?;
+                    let response = actor
+                        .send_with_timeout(Box::new(msg), Some(timeout))
+                        .await
+                        .map_err(Error::Actor)?;
+                    crate::envelope_to_datum(response.downcast_ref().ok_or(Error::InvalidValue)?)
+                }
+                ActorCommand::Tell { target, body } => {
+                    let actor = self.target(&target, Mask::TELL)?;
+                    let msg = datum_to_envelope(DEFAULT_DATUM_TYPE_KEY, &body)?;
+                    actor.deliver(Box::new(msg)).await.map_err(Error::Actor)?;
+                    Ok(Datum::Boolean(true))
+                }
+                ActorCommand::Lookup { path } => {
+                    let actor = self.target(&path, Mask::LOOKUP)?;
+                    Ok(if actor.is_alive().await {
+                        Datum::String(path)
+                    } else {
+                        Datum::Boolean(false)
+                    })
+                }
                 ActorCommand::Stop { target } => {
                     self.target(&target, Mask::SPAWN_STOP)?
                         .stop()

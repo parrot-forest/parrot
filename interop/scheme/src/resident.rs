@@ -1018,6 +1018,23 @@ impl ActorHostBackend for ParrotSystemBackend {
         let actor_path = actor_path.to_string();
         Box::pin(async move {
             let remote = self.remote();
+            let managed_path = match &command {
+                ActorCommand::Lookup { path } => Some(path),
+                ActorCommand::Ask { target, .. } | ActorCommand::Tell { target, .. } => {
+                    Some(target)
+                }
+                _ => None,
+            };
+            if let Some(path) = managed_path.filter(|path| !path.starts_with("parrot://")) {
+                let control = self
+                    .control
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(host) = control.filter(|host| host.owns_local_path(path)) {
+                    return host.handle_command(&actor_path, command).await;
+                }
+            }
             match &command {
                 crate::ActorCommand::Spawn { .. }
                 | crate::ActorCommand::Stop { .. }

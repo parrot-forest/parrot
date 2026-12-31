@@ -175,9 +175,111 @@ async fn direct_references_deliver_cancel_watch_and_isolate_replacements() {
     .unwrap();
     assert!(new_messages.try_recv().is_err());
     call(once(60000)).await.unwrap();
-    controls.shutdown().await;
+    controls.shutdown().await.unwrap();
     assert_eq!(controls.pending_timers(), 0);
     assert!(matches!(call(once(1)).await, Err(Error::Revoked)));
     assert!(replacement.is_alive().await);
+    AsyncEngineRuntime::shutdown(engine.as_ref()).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn approved_script_is_instantiated_once_and_retires_with_its_owner() {
+    use parrot_scheme::{SchemeActor, SchemeActorConfig};
+    const SOURCE: &str = "(import (rnrs) (parrot actor)) (define (handle-message x) (+ x 1))";
+    let engine = ThreadActorSystem::shared(Default::default());
+    let mut control = ActorControls::new("/parent", 2).unwrap();
+    for name in ["child", "race"] {
+        control
+            .grant_spawn(
+                name,
+                SOURCE,
+                engine.clone(),
+                SchemeActorConfig {
+                    path: format!("/user/{name}"),
+                    capabilities: Mask::MESSAGE_READ,
+                    ..Default::default()
+                },
+                ParrotSystemBackend::new(),
+                Mask::ASK.union(Mask::LOOKUP),
+            )
+            .unwrap();
+    }
+    let control = Arc::new(control);
+    let backend = ParrotSystemBackend::new();
+    backend.set_control_host(Some(control.clone()));
+    let spawn = |name: &str, source: &str| Spawn {
+        name: name.into(),
+        source: source.into(),
+    };
+    assert!(matches!(
+        backend
+            .handle_command("/parent", spawn("child", "(+ 1 1)"))
+            .await,
+        Err(Error::Denied)
+    ));
+    assert!(matches!(
+        backend
+            .handle_command("/wrong", spawn("child", SOURCE))
+            .await,
+        Err(Error::Denied)
+    ));
+    assert!(
+        AsyncEngineRuntime::get_actor(engine.as_ref(), "/user/child")
+            .await
+            .is_none()
+    );
+    let mut vm = SchemeActor::start(
+        SchemeActorConfig {
+            path: "/parent".into(),
+            ..Default::default()
+        },
+        backend.clone(),
+        "parent.ss",
+        r#"(import (rnrs) (parrot actor))
+        (define (handle-message script)
+          (let ((child (actor-spawn "child" script)))
+            (actor-ask child 41 2000)))"#,
+    )
+    .await
+    .unwrap();
+    let output = vm.deliver(Datum::String(SOURCE.into())).await.unwrap();
+    assert_eq!(output, parrot_scheme::datum_i64(42));
+    assert!(matches!(
+        backend
+            .handle_command("/parent", spawn("child", SOURCE))
+            .await,
+        Err(Error::Duplicate)
+    ));
+    assert!(matches!(
+        backend
+            .handle_command(
+                "/parent",
+                Stop {
+                    target: "/user/child".into()
+                }
+            )
+            .await,
+        Err(Error::Denied)
+    ));
+    let (a, b) = tokio::join!(
+        backend.handle_command("/parent", spawn("race", SOURCE)),
+        backend.handle_command("/parent", spawn("race", SOURCE))
+    );
+    assert!(matches!(
+        (a, b),
+        (Ok(_), Err(Error::Busy | Error::Duplicate)) | (Err(Error::Busy | Error::Duplicate), Ok(_))
+    ));
+    let child = AsyncEngineRuntime::get_actor(engine.as_ref(), "/user/child")
+        .await
+        .unwrap();
+    assert!(child.is_alive().await);
+    vm.stop().await;
+    control.shutdown().await.unwrap();
+    assert!(!child.is_alive().await);
+    assert!(
+        AsyncEngineRuntime::get_actor(engine.as_ref(), "/user/race")
+            .await
+            .is_none()
+    );
     AsyncEngineRuntime::shutdown(engine.as_ref()).await.unwrap();
 }

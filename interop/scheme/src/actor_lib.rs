@@ -129,6 +129,12 @@ pub enum ActorCommand {
 
 /// Pluggable backend for resident `SchemeActor` & full `(parrot actor)` execution.
 pub trait ActorHostBackend: Send + Sync + 'static {
+    /// Reserve direct local paths so a denied or inactive managed instance
+    /// cannot accidentally fall back to a different registered handler.
+    fn owns_local_path(&self, _path: &str) -> bool {
+        false
+    }
+
     fn handle_command(
         &self,
         actor_path: &str,
