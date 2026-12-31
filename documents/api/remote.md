@@ -27,6 +27,14 @@ let remote = source.remote_ref("parrot://target.test/target")?;
 
 Wire 1.0 的帧版本、路由和业务消息版本各自演进。`Frame::try_route_hint` 对过长输入返回错误。两端用相同编码、type key 和固定向量测试。连接恢复后重新核验对端能力与授权。按 [Wire 契约](../../docs/WIRE_INTEROP_CONTRACT.md) 检查方向、帧长和协议限制。
 
+## 调用端期限
+
+使用 `RequestDeadline::after` 建立单调时钟截止点，同一请求的重试沿用原截止点。超出本机时钟范围的时长立即到期。只有显式 `RequestDeadline::unbounded()` 才关闭期限。
+
+`RemoteActorRef` 的 Ask、诊断 Ask、Tell 和 `deliver_with_ack` 从创建 future 开始扣时。首次轮询前已到期会在编码前拒绝。Ask 的预算包含等待回复和解码，普通 Tell 只等待发送接纳，完成回执还要等远端回复。已发出的请求可能在调用方超时后提交。写操作要保留操作号，超时后先查账。
+
+该期限只约束调用端。普通 Wire 1.0 帧不提供跨主机强制停止保证。需要远端取消时必须核对对端协议与授权。详见[远程引用测试](../../crates/parrot-remote/src/ref_.rs)。
+
 ## 实际验证
 
 ```sh
