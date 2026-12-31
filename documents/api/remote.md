@@ -35,6 +35,20 @@ Wire 1.0 的帧版本、路由和业务消息版本各自演进。`Frame::try_ro
 
 该期限只约束调用端。普通 Wire 1.0 帧不提供跨主机强制停止保证。需要远端取消时必须核对对端协议与授权。详见[远程引用测试](../../crates/parrot-remote/src/ref_.rs)。
 
+## 显式逐跳预算
+
+**实验慎用**。Rust 的普通 Ask 可通过 `RemoteActorRef::ask_with_hop_budget` 要求每跳协商。沿用本页的 `remote` 引用，`message` 应是两端已注册的可远程传输消息。
+
+```rust
+use std::time::Duration;
+
+let reply = remote.ask_with_hop_budget(Box::new(message), Duration::from_secs(3)).await?;
+```
+
+连接双方通过 TLV 26 协商。中继等待写队列后重新计算剩余整毫秒，目标查找完成后将剩余时间交给 Actor。下一跳不支持时拒绝发送。小于 1 毫秒或超过 `u32` 毫秒范围的预算无法表示。旧的 Ask 方法继续沿用调用方期限。
+
+该扩展暂不覆盖普通 Tell、批量、持久消息或控制帧。它不能精确扣除网络在途时间，已开始的操作可能继续执行。见[协议细节](../../docs/WIRE_INTEROP_CONTRACT.md#relative-ask-budget)及[三节点内存场景](../../crates/parrot-remote/tests/ask_budget.rs)。
+
 ## 实际验证
 
 ```sh
