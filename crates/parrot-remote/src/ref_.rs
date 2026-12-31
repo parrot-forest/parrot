@@ -151,6 +151,7 @@ impl std::fmt::Debug for RemoteActorRef {
 }
 
 struct ReceiptExpectation<'a> {
+    hop_budget: bool,
     dispatch_cid: Option<u64>,
     path_stream: Option<&'a crate::mirror_control::path_journal::PathStream>,
     required: u32,
@@ -493,6 +494,25 @@ impl RemoteActorRef {
         msg: BoxedMessage,
         timeout: Duration,
     ) -> impl std::future::Future<Output = ActorResult<()>> + Send + '_ {
+        self.deliver_completion(msg, timeout, false)
+    }
+
+    /// Require both completion receipts and relative budget negotiation on
+    /// every hop. A missing receipt cannot establish that no work occurred.
+    pub fn deliver_with_ack_and_hop_budget(
+        &self,
+        msg: BoxedMessage,
+        timeout: Duration,
+    ) -> impl std::future::Future<Output = ActorResult<()>> + Send + '_ {
+        self.deliver_completion(msg, timeout, true)
+    }
+
+    fn deliver_completion(
+        &self,
+        msg: BoxedMessage,
+        timeout: Duration,
+        hop_budget: bool,
+    ) -> impl std::future::Future<Output = ActorResult<()>> + Send + '_ {
         let mut input = OutboundInput(Some(msg));
         let started = tokio::time::Instant::now();
         parrot_api::trace::capture(async move {
@@ -506,7 +526,8 @@ impl RemoteActorRef {
                     })?;
                 check_deadline(Some(deadline))?;
                 let (key, payload) = self.encode_outgoing(input.value())?;
-                self.deliver_encoded_before(&key, payload, deadline).await
+                self.deliver_completion_before(&key, payload, deadline, hop_budget)
+                    .await
             }
             .await;
             input.finish(result)
@@ -520,11 +541,23 @@ impl RemoteActorRef {
         payload: bytes::Bytes,
         deadline: tokio::time::Instant,
     ) -> ActorResult<()> {
+        self.deliver_completion_before(key, payload, deadline, false)
+            .await
+    }
+
+    async fn deliver_completion_before(
+        &self,
+        key: &str,
+        payload: bytes::Bytes,
+        deadline: tokio::time::Instant,
+        hop_budget: bool,
+    ) -> ActorResult<()> {
         self.deliver_receipted_before(
             key,
             payload,
             deadline,
             ReceiptExpectation {
+                hop_budget,
                 dispatch_cid: None,
                 path_stream: None,
                 required: crate::handshake::caps::TELL_COMPLETION,
@@ -588,6 +621,7 @@ impl RemoteActorRef {
             encoded.freeze(),
             deadline,
             ReceiptExpectation {
+                hop_budget: false,
                 dispatch_cid: dispatch.map(|(cid, _)| cid),
                 path_stream: dispatch.and_then(|(_, stream)| stream),
                 required: crate::handshake::caps::TELL_COMPLETION
@@ -626,6 +660,7 @@ impl RemoteActorRef {
             payload,
             deadline,
             ReceiptExpectation {
+                hop_budget: false,
                 dispatch_cid: None,
                 path_stream: None,
                 required: crate::handshake::caps::TELL_COMPLETION
@@ -685,6 +720,11 @@ impl RemoteActorRef {
                     "peer does not support completion TELL".into(),
                 ));
             }
+            if receipt.hop_budget && !sender.completion_budget {
+                return Err(
+                    ErrCode::NotRemotable.to_actor_error("completion budget not negotiated".into())
+                );
+            }
             let cid = receipt
                 .dispatch_cid
                 .unwrap_or_else(|| self.inner.callbacks.next_cid());
@@ -719,13 +759,20 @@ impl RemoteActorRef {
                     frame.header.flags |= crate::frame::flags::PATH_TARGET_JOURNAL;
                 }
             }
-            let frame = sender
+            let mut frame = sender
                 .trace_request(frame)
                 .map_err(|e| e.to_actor_error())?;
+            if receipt.hop_budget {
+                crate::ask_budget::append(&mut frame, deadline)
+                    .map_err(|e| e.to_errcode().to_actor_error(e.to_string()))?;
+            }
             let reserved = sender.reserve(&frame).await;
             sending.finish(reserved.is_ok());
             let permit = reserved.map_err(|e| e.to_actor_error())?;
             check_deadline(Some(deadline))?;
+            if receipt.hop_budget && !crate::ask_budget::refresh(&mut frame, deadline) {
+                return Err(ActorError::Timeout);
+            }
             permit.send(frame);
             pending.mark_queued();
             let waiting = Phase::new(span.clone(), "completion.reply_wait");

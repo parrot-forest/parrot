@@ -1105,7 +1105,8 @@ impl Ingress {
             return;
         }
         if frame.validate_payload_flags().is_err()
-            || (frame.header.flags & crate::frame::flags::ASK_BUDGET != 0 && !back.ask_budget)
+            || (frame.header.flags & crate::frame::flags::HOP_BUDGET != 0
+                && !back.supports_hop_budget(&frame))
             || (frame.header.flags & crate::frame::flags::DIRECT_SERIAL != 0
                 && (!back.direct_serial || self.is_remote_target(&frame.path)))
             || (frame.header.flags & crate::frame::flags::ACTOR_ORIGIN != 0
@@ -2215,7 +2216,7 @@ impl Ingress {
                     cid,
                     &path,
                     ErrCode::Timeout,
-                    "ASK hop budget exhausted; execution may have occurred",
+                    "request hop budget exhausted; execution may have occurred",
                 ));
             }
         } else {
@@ -2884,7 +2885,7 @@ impl Ingress {
                 cid,
                 &frame.path,
                 ErrCode::Timeout,
-                "ASK reply exceeded hop budget",
+                "reply exceeded hop budget",
             ));
             return;
         }
@@ -3293,12 +3294,12 @@ impl Ingress {
                 .await;
             return Some(ErrCode::RouteUnreachable);
         };
-        if budget.is_some() && !sender.ask_budget {
+        if budget.is_some() && !sender.supports_hop_budget(frame) {
             back.send_reply(Frame::reply_err(
                 orig_cid,
                 &frame.path,
                 ErrCode::NotRemotable,
-                "next hop does not support ASK budgets",
+                "next hop does not support the requested hop budget",
             ));
             return Some(ErrCode::NotRemotable);
         }
@@ -3423,7 +3424,7 @@ impl Ingress {
                     orig_cid,
                     &frame.path,
                     ErrCode::Timeout,
-                    "ASK hop budget exhausted before relay",
+                    "request hop budget exhausted before relay",
                 ));
                 return Some(ErrCode::Timeout);
             }
@@ -3466,7 +3467,7 @@ impl Ingress {
                 orig_cid,
                 &frame.path,
                 ErrCode::Timeout,
-                "ASK hop budget exhausted waiting for relay",
+                "request hop budget exhausted waiting for relay",
             ));
             return Some(ErrCode::Timeout);
         }

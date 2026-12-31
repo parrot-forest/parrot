@@ -104,8 +104,10 @@ async fn run_peer(dir: &std::path::Path) {
     .await
     .unwrap();
     target.shutdown().await.unwrap();
-    let remaining = rx.try_recv().unwrap().unwrap();
-    assert!(remaining > Duration::ZERO && remaining <= Duration::from_millis(2980));
+    for _ in 0..2 {
+        let remaining = rx.try_recv().unwrap().unwrap();
+        assert!(remaining > Duration::ZERO && remaining <= Duration::from_millis(2980));
+    }
     assert!(rx.try_recv().is_err(), "expired request reached the target");
 }
 
@@ -155,6 +157,14 @@ async fn ask_budget_tcp_process_reconnect() {
             .await
             .unwrap();
         assert_eq!(reply.downcast_ref::<Work>().unwrap().0, value);
+        reference
+            .deliver_with_ack_and_hop_budget(Box::new(Work(value)), Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert!(reference
+            .deliver_with_ack_and_hop_budget(Box::new(Work(0)), Duration::from_millis(5))
+            .await
+            .is_err());
         assert!(reference
             .ask_with_hop_budget(Box::new(Work(0)), Duration::from_millis(5))
             .await
@@ -212,6 +222,16 @@ async fn ask_budget_negotiates_through_hub_and_charges_destination_lookup() {
         received > Duration::ZERO && received <= ttl - Duration::from_millis(20),
         "{received:?}"
     );
+    reference
+        .deliver_with_ack_and_hop_budget(Box::new(Work(6)), ttl)
+        .await
+        .unwrap();
+    let remaining = rx.try_recv().unwrap().unwrap();
+    assert!(remaining > Duration::ZERO && remaining <= ttl - Duration::from_millis(20));
+    assert!(reference
+        .deliver_with_ack_and_hop_budget(Box::new(Work(7)), Duration::from_millis(5))
+        .await
+        .is_err());
     assert!(reference
         .ask_with_hop_budget(Box::new(Work(2)), Duration::from_millis(5))
         .await

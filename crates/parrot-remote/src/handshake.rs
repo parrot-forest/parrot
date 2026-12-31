@@ -45,6 +45,8 @@ pub mod tlv_tag {
     pub const DATUM_CODEC: u8 = 25;
     /// Relative ASK budget in whole milliseconds, version 1.
     pub const ASK_BUDGET: u8 = 26;
+    /// Relative completion TELL budget, independently negotiated from ASK.
+    pub const COMPLETION_BUDGET: u8 = 27;
 }
 
 /// The durable group and its immutable transport roster. Each digest is
@@ -367,7 +369,7 @@ struct TlvField<'a> {
 
 // Storage is independent of untrusted TLV count;
 // unknown fields are validated and skipped without copying their payloads.
-type TlvFields<'a> = [TlvField<'a>; tlv_tag::ASK_BUDGET as usize + 1];
+type TlvFields<'a> = [TlvField<'a>; tlv_tag::COMPLETION_BUDGET as usize + 1];
 
 fn read_tlv(payload: &[u8]) -> Result<TlvFields<'_>, HandshakeError> {
     let mut out = TlvFields::default();
@@ -416,6 +418,10 @@ pub(crate) fn request_actor_origin(buf: &mut BytesMut) {
 
 fn actor_origin(tlvs: &TlvFields<'_>) -> Result<bool, HandshakeError> {
     version_one(tlvs, tlv_tag::ACTOR_ORIGIN)
+}
+
+pub(crate) fn offer_completion_budget(buf: &mut BytesMut) {
+    buf.put_slice(&[tlv_tag::COMPLETION_BUDGET, 1, 0, 1]);
 }
 
 pub(crate) fn offer_ask_budget(buf: &mut BytesMut) {
@@ -480,6 +486,7 @@ pub(crate) struct Extensions {
     pub actor_origin: bool,
     pub direct_serial: bool,
     pub ask_budget: bool,
+    pub completion_budget: bool,
     pub replicas: Option<DirectoryReplicas>,
     pub prefix_routes: bool,
     pub large_prefix_view: bool,
@@ -501,6 +508,7 @@ impl Extensions {
             actor_origin: actor_origin(tlvs)?,
             direct_serial: version_one(tlvs, tlv_tag::DIRECT_SERIAL)?,
             ask_budget: version_one(tlvs, tlv_tag::ASK_BUDGET)?,
+            completion_budget: version_one(tlvs, tlv_tag::COMPLETION_BUDGET)?,
             replicas: DirectoryReplicas::decode(tlvs, common.topology_role, &common.node_id)?,
             prefix_routes: version_one(tlvs, tlv_tag::PREFIX_ROUTES)?,
             membership_record_digest: version_one(tlvs, tlv_tag::MEMBERSHIP_RECORD_DIGEST)?,
@@ -792,6 +800,37 @@ mod tests {
         put_tlv(&mut buf, 99, b"future").unwrap();
         let decoded = HandshakeBody::decode_tlv(&buf).unwrap();
         assert_eq!(decoded, b);
+    }
+
+    #[test]
+    fn completion_budget_is_independent_of_ask_and_requires_version_one() {
+        for ack in [false, true] {
+            let mut body = BytesMut::new();
+            sample().encode_tlv(&mut body).unwrap();
+            if ack {
+                put_tlv(&mut body, tlv_tag::CHOSEN_CODEC, b"bin").unwrap();
+            }
+            let read = |bytes: &[u8]| {
+                if ack {
+                    HandshakeAckBody::decode_extensions(bytes).map(|v| v.1)
+                } else {
+                    HandshakeBody::decode_extensions(bytes).map(|v| v.1)
+                }
+            };
+            offer_completion_budget(&mut body);
+            let extensions = read(&body).unwrap();
+            assert!(extensions.completion_budget && !extensions.ask_budget);
+            *body.last_mut().unwrap() = 2;
+            assert_eq!(
+                read(&body),
+                Err(HandshakeError::InvalidValue(tlv_tag::COMPLETION_BUDGET))
+            );
+            offer_completion_budget(&mut body);
+            assert_eq!(
+                read(&body),
+                Err(HandshakeError::DuplicateTag(tlv_tag::COMPLETION_BUDGET))
+            );
+        }
     }
 
     #[test]

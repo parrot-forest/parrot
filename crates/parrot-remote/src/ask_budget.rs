@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Opt-in ASK trailer. All routing and trace prefixes stay in their original positions.
+//! Opt-in ASK and completion TELL trailer. Routing and trace prefixes are unchanged.
 use crate::frame::{flags, frame_type, Frame, FrameError};
 use bytes::{BufMut, BytesMut};
 use std::time::Duration;
@@ -20,11 +20,17 @@ fn millis(frame: &Frame) -> Option<u32> {
 
 pub(crate) fn validate(frame: &Frame) -> Result<(), FrameError> {
     use crate::{component_instance, roles::directory};
-    if frame.header.frame_type != frame_type::ASK
-        || frame.header.correlation_id == 0
+    let completion = frame.header.flags & flags::TELL_ACK != 0;
+    let payload_size = match frame.header.frame_type {
+        frame_type::ASK if !completion => frame.borrowed_ask_payload()?.len(),
+        frame_type::TELL if completion => frame.split_trace_parent()?.1.len(),
+        _ => return Err(invalid(frame)),
+    };
+    if frame.header.correlation_id == 0
         || frame.header.seq != crate::frame::SEQ_NONE
         || frame.header.flags
-            & !(flags::ASK_BUDGET
+            & !(flags::HOP_BUDGET
+                | flags::TELL_ACK
                 | flags::URGENT
                 | flags::TRACE_CONTEXT
                 | flags::ACTOR_ORIGIN
@@ -47,7 +53,7 @@ pub(crate) fn validate(frame: &Frame) -> Result<(), FrameError> {
                 | directory::ownership::KEY
         )
         || millis(frame).is_none()
-        || frame.borrowed_ask_payload()?.len() < WIDTH
+        || payload_size < WIDTH
     {
         return Err(invalid(frame));
     }
@@ -55,13 +61,13 @@ pub(crate) fn validate(frame: &Frame) -> Result<(), FrameError> {
 }
 
 pub(crate) fn take(frame: &mut Frame) -> Result<Option<Instant>, FrameError> {
-    if frame.header.flags & flags::ASK_BUDGET == 0 {
+    if frame.header.flags & flags::HOP_BUDGET == 0 {
         return Ok(None);
     }
     validate(frame)?;
     let ms = millis(frame).ok_or_else(|| invalid(frame))?;
     frame.payload.truncate(frame.payload.len() - WIDTH);
-    frame.header.flags &= !flags::ASK_BUDGET;
+    frame.header.flags &= !flags::HOP_BUDGET;
     Ok(Some(Instant::now() + Duration::from_millis(u64::from(ms))))
 }
 
@@ -74,7 +80,7 @@ fn remaining(deadline: Instant) -> Option<u32> {
 
 // Reserve the trailer before asking the writer for its byte quota.
 pub(crate) fn append(frame: &mut Frame, deadline: Instant) -> Result<(), FrameError> {
-    if frame.header.flags & flags::ASK_BUDGET != 0 {
+    if frame.header.flags & flags::HOP_BUDGET != 0 {
         return Err(invalid(frame));
     }
     frame.validate_size(crate::frame::MAX_FRAME_LEN - WIDTH as u32)?;
@@ -82,13 +88,13 @@ pub(crate) fn append(frame: &mut Frame, deadline: Instant) -> Result<(), FrameEr
     payload.put_slice(&frame.payload);
     payload.put_u32_le(remaining(deadline).ok_or_else(|| invalid(frame))?);
     frame.payload = payload.freeze();
-    frame.header.flags |= flags::ASK_BUDGET;
+    frame.header.flags |= flags::HOP_BUDGET;
     validate(frame)
 }
 
 // Refresh the same four bytes after queue admission without increasing the reservation.
 pub(crate) fn refresh(frame: &mut Frame, deadline: Instant) -> bool {
-    if frame.header.flags & flags::ASK_BUDGET == 0 || frame.payload.len() < WIDTH {
+    if frame.header.flags & flags::HOP_BUDGET == 0 || frame.payload.len() < WIDTH {
         return false;
     }
     let mut data = BytesMut::from(std::mem::take(&mut frame.payload));
@@ -105,6 +111,31 @@ pub(crate) fn refresh(frame: &mut Frame, deadline: Instant) -> bool {
 mod tests {
     use super::*;
     use bytes::Bytes;
+
+    #[tokio::test]
+    async fn completion_budget_needs_both_receipts_and_specific_negotiation() {
+        use crate::{handshake::caps, transport::FrameSender};
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for receipts in [false, true] {
+            for negotiated in [false, true] {
+                let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+                let mut sender = FrameSender::capability_test_sender(
+                    tx,
+                    "target",
+                    if receipts { caps::TELL_COMPLETION } else { 0 },
+                );
+                sender.ask_budget = !negotiated;
+                sender.completion_budget = negotiated;
+                let mut frame = Frame::tell_with_ack(7, "/echo", "business", Bytes::new());
+                append(&mut frame, deadline).unwrap();
+                assert_eq!(sender.send(frame).await.is_ok(), receipts && negotiated);
+                assert_eq!(rx.try_recv().is_ok(), receipts && negotiated);
+            }
+        }
+        let mut durable =
+            Frame::tell_with_ack(7, "/echo", crate::durable::DURABLE_KEY, Bytes::new());
+        assert!(append(&mut durable, deadline).is_err());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn ask_budget_trailer_rejects_zero_truncation_and_non_business_frames() {

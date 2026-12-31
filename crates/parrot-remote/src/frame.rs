@@ -83,7 +83,8 @@ pub mod flags {
     pub const TELL_WINDOW: u16 = 1 << 10;
     pub const PATH_SHADOW_DRAIN: u16 = 1 << 11;
     pub const PATH_TARGET_JOURNAL: u16 = 1 << 12;
-    pub const ASK_BUDGET: u16 = 1 << 13;
+    pub const HOP_BUDGET: u16 = 1 << 13;
+    pub const ASK_BUDGET: u16 = HOP_BUDGET;
 }
 
 /// 端到端序列号哨兵：0 = 本帧不参与重排（旧实现/异构网关发的帧——
@@ -749,8 +750,8 @@ impl Frame {
             | flags::ACTOR_ORIGIN
             | flags::DIRECT_SERIAL
             | flags::TELL_WINDOW
-            | flags::ASK_BUDGET;
-        if self.header.flags & flags::ASK_BUDGET != 0 {
+            | flags::HOP_BUDGET;
+        if self.header.flags & flags::HOP_BUDGET != 0 {
             crate::ask_budget::validate(self)?;
         }
         if self.header.flags & flags::TELL_WINDOW != 0

@@ -57,6 +57,7 @@ pub struct FrameSender {
     pub(crate) receive_actor_origin: bool,
     pub(crate) direct_serial: bool,
     pub(crate) ask_budget: bool,
+    pub(crate) completion_budget: bool,
     pub(crate) membership_record_digest: bool,
     pub(crate) tell_window: Option<Arc<tell_window::Window>>,
     pub(crate) component_receipts: bool,
@@ -137,6 +138,7 @@ impl FrameSender {
             receive_actor_origin: false,
             direct_serial: false,
             ask_budget: false,
+            completion_budget: false,
             membership_record_digest: false,
             tell_window: None,
             component_receipts: false,
@@ -368,6 +370,17 @@ impl FrameSender {
         self.check_member_features(frame)
     }
 
+    pub(crate) fn supports_hop_budget(&self, frame: &Frame) -> bool {
+        match frame.header.frame_type {
+            frame_type::ASK => self.ask_budget,
+            frame_type::TELL => {
+                self.completion_budget
+                    && self.negotiated_capabilities & crate::handshake::caps::TELL_COMPLETION != 0
+            }
+            _ => false,
+        }
+    }
+
     fn check_member_features(&self, frame: &Frame) -> Result<(), RemoteError> {
         use crate::handshake::caps;
 
@@ -394,7 +407,9 @@ impl FrameSender {
                 "TELL window was not negotiated".into(),
             ));
         }
-        if frame.header.flags & crate::frame::flags::ASK_BUDGET != 0 && !self.ask_budget {
+        if frame.header.flags & crate::frame::flags::HOP_BUDGET != 0
+            && !self.supports_hop_budget(frame)
+        {
             return Err(FrameError::UnsupportedFlags {
                 flags: frame.header.flags,
             }
@@ -998,6 +1013,9 @@ where
                 if owner.is_some() {
                     crate::handshake::offer_direct_serial(&mut body);
                     crate::handshake::offer_ask_budget(&mut body);
+                    if local_handshake.capabilities & crate::handshake::caps::TELL_COMPLETION != 0 {
+                        crate::handshake::offer_completion_budget(&mut body);
+                    }
                 }
                 if mtls && owner.is_some() {
                     crate::handshake::offer_component_receipts(&mut body);
@@ -1139,6 +1157,12 @@ where
                 {
                     crate::handshake::offer_membership_record_digest(&mut body);
                 }
+                if extensions.completion_budget
+                    && owner.is_some()
+                    && local_handshake.capabilities & crate::handshake::caps::TELL_COMPLETION != 0
+                {
+                    crate::handshake::offer_completion_budget(&mut body);
+                }
                 if extensions.ask_budget && owner.is_some() {
                     crate::handshake::offer_ask_budget(&mut body);
                 }
@@ -1230,6 +1254,7 @@ where
             receive_origin,
             extensions.direct_serial && owner.is_some(),
             extensions.ask_budget && owner.is_some(),
+            extensions.completion_budget && owner.is_some(),
             local_window.zip(extensions.tell_window),
             extensions.component_receipts && mtls && owner.is_some(),
             extensions.instance_shadow && mtls && owner.is_some(),
@@ -1251,6 +1276,7 @@ where
         receive_origin,
         direct_serial,
         ask_budget,
+        completion_budget,
         tell_window,
         component_receipts,
         instance_shadow,
@@ -1314,6 +1340,7 @@ where
     back_sender.receive_actor_origin = receive_origin;
     back_sender.direct_serial = direct_serial;
     back_sender.ask_budget = ask_budget;
+    back_sender.completion_budget = completion_budget;
     back_sender.membership_record_digest = membership_record_digest;
     back_sender.tell_window =
         tell_window.map(|(local, peer)| Arc::new(tell_window::Window::new(local, peer)));
