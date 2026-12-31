@@ -265,6 +265,32 @@ mod tests {
     }
 
     #[test]
+    fn cross_language_key_vectors_are_fixed_for_each_codec() {
+        let keys = ["customer-1", "customer-2", "sensor-42", "a_0", "z-99"];
+        let expected = [
+            (PartitionKeyCodec::Utf8, [24, 17, 23, 28, 29]),
+            (PartitionKeyCodec::LengthPrefixed, [11, 27, 24, 5, 30]),
+        ];
+        for (codec, partitions) in expected {
+            let layout = PartitionLayout {
+                layout_id: "orders".into(),
+                revision: 7,
+                mode: PartitionMode::Partitioned,
+                partition_count: 32,
+                hash_algorithm: PartitionHashAlgorithm::Sha256,
+                hash_seed: 42,
+                key_codec: codec,
+                authority_group_map: Vec::new(),
+            };
+            let actual = keys
+                .iter()
+                .map(|key| layout.partition_for(key).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(actual, partitions);
+        }
+    }
+
+    #[test]
     fn malformed_layout_is_rejected_without_partial_state() {
         let mut layout = PartitionLayout::partitioned("orders", 4);
         layout.authority_group_map = vec!["directory".into()];
