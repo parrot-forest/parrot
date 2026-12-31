@@ -532,6 +532,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     fn layouts() -> (PartitionLayout, PartitionLayout) {
         let source = PartitionLayout::partitioned("orders", 4);
@@ -632,6 +633,50 @@ mod tests {
 
         store.save(&plan).await.unwrap();
         assert!(!lock_path.exists());
+        assert_eq!(store.load("orders").await.unwrap(), Some(plan));
+    }
+
+    #[tokio::test]
+    async fn file_store_serializes_across_processes() {
+        const CHILD_ENV: &str = "PARROT_MIGRATION_LOCK_CHILD";
+        const ROOT_ENV: &str = "PARROT_MIGRATION_LOCK_ROOT";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let root = std::env::var_os(ROOT_ENV).expect("lock test root");
+            let store = FileShardMigrationStore::new(root)
+                .with_lock_policy(Duration::from_secs(2), Duration::from_secs(5));
+            let _lock = store.acquire_lock("orders").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            return;
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sharding::migration::tests::file_store_serializes_across_processes",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .env(ROOT_ENV, root.path())
+            .spawn()
+            .unwrap();
+        let lock_path = FileShardMigrationStore::new(root.path())
+            .lock_path("orders")
+            .unwrap();
+        let started = std::time::Instant::now();
+        while read_migration_lock(&lock_path).is_none() {
+            assert!(started.elapsed() < Duration::from_secs(2));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let (source, target) = layouts();
+        let plan = ShardMigrationPlan::new("orders", source, target).unwrap();
+        let store = FileShardMigrationStore::new(root.path())
+            .with_lock_policy(Duration::from_secs(2), Duration::from_secs(5));
+        let write_started = std::time::Instant::now();
+        store.save(&plan).await.unwrap();
+        assert!(write_started.elapsed() >= Duration::from_millis(150));
+        assert!(child.wait_with_output().unwrap().status.success());
         assert_eq!(store.load("orders").await.unwrap(), Some(plan));
     }
 }
