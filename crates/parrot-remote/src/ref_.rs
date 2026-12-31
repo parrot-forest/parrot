@@ -357,6 +357,7 @@ impl RemoteActorRef {
     ) -> BoxedFuture<'a, ActorResult<()>> {
         let mut input = OutboundInput(Some(msg));
         let actor = parrot_api::sender::ActorSender::current();
+        let started = tokio::time::Instant::now();
         Box::pin(parrot_api::trace::capture(async move {
             let result = async {
                 let input = &mut input;
@@ -364,9 +365,9 @@ impl RemoteActorRef {
                 if actor.as_ref().is_some_and(|sender| sender.is_retired()) {
                     return Err(ActorError::Stopped);
                 }
-                let started = tokio::time::Instant::now();
+                let deadline = request_deadline(started, options.timeout)?;
                 let (key, payload) = self.encode_outgoing(input.value())?;
-                let timeout = remaining_budget(started, options.timeout)?;
+                check_deadline(deadline)?;
                 let delivery = async {
                     let sender =
                         self.inner
@@ -379,6 +380,7 @@ impl RemoteActorRef {
                                 ))
                             })?;
                     self.check_peer(&sender)?;
+                    check_deadline(deadline)?;
                     let mut frame = self
                         .inner
                         .outgoing(Frame::tell_with_seq(&self.path, &key, payload, 0));
@@ -437,8 +439,10 @@ impl RemoteActorRef {
                     }
                     // Relayed Wire 1 TELL bypasses the direct receiver's
                     // reorder stream at every hop. Keep that stream contiguous.
+                    check_deadline(deadline)?;
                     if direct {
                         let mut sequences = self.inner.seq_counters.lock().unwrap();
+                        check_deadline(deadline)?;
                         let serial =
                             sequences
                                 .next_wire(peer, sender.direct_serial)
@@ -465,8 +469,8 @@ impl RemoteActorRef {
                     permit.send(frame);
                     Ok(())
                 };
-                match timeout {
-                    Some(duration) => tokio::time::timeout(duration, delivery)
+                match deadline {
+                    Some(at) => tokio::time::timeout_at(at, delivery)
                         .await
                         .map_err(|_| ActorError::Timeout)?,
                     None => delivery.await,
@@ -490,15 +494,17 @@ impl RemoteActorRef {
         timeout: Duration,
     ) -> impl std::future::Future<Output = ActorResult<()>> + Send + '_ {
         let mut input = OutboundInput(Some(msg));
+        let started = tokio::time::Instant::now();
         parrot_api::trace::capture(async move {
             let result = async {
                 let input = &mut input;
-                let deadline = tokio::time::Instant::now()
+                let deadline = started
                     .checked_add(timeout)
                     .filter(|_| !timeout.is_zero())
                     .ok_or_else(|| {
                         ActorError::InternalError("invalid completion deadline".into())
                     })?;
+                check_deadline(Some(deadline))?;
                 let (key, payload) = self.encode_outgoing(input.value())?;
                 self.deliver_encoded_before(&key, payload, deadline).await
             }
@@ -672,6 +678,7 @@ impl RemoteActorRef {
                 ErrCode::ConnectionLost.to_actor_error("completion link unavailable".into())
             })?;
             self.check_peer(&sender)?;
+            check_deadline(Some(deadline))?;
             if sender.peer_capabilities() & receipt.required != receipt.required {
                 return Err(self.reply_error(
                     ErrCode::ProtocolViolation,
@@ -715,12 +722,12 @@ impl RemoteActorRef {
             let frame = sender
                 .trace_request(frame)
                 .map_err(|e| e.to_actor_error())?;
-            let sent = sender.send(frame).await;
-            if sent.is_ok() {
-                pending.mark_queued();
-            }
-            sending.finish(sent.is_ok());
-            sent.map_err(|e| e.to_actor_error())?;
+            let reserved = sender.reserve(&frame).await;
+            sending.finish(reserved.is_ok());
+            let permit = reserved.map_err(|e| e.to_actor_error())?;
+            check_deadline(Some(deadline))?;
+            permit.send(frame);
+            pending.mark_queued();
             let waiting = Phase::new(span.clone(), "completion.reply_wait");
             let reply = tokio::select! {
                 biased;
@@ -728,6 +735,7 @@ impl RemoteActorRef {
                 _ = sender.closed() => Err(ErrCode::ConnectionLost.to_actor_error("connection lost".into())),
             };
             waiting.finish(reply.is_ok());
+            check_deadline(Some(deadline))?;
             match reply? {
                 ReplyPayload::Ok(bytes, key)
                     if (bytes.as_ref() == receipt.payload
@@ -762,6 +770,86 @@ impl RemoteActorRef {
             });
         total.finish(result.is_ok());
         result
+    }
+
+    fn ask_from<'a>(
+        &'a self,
+        msg: BoxedMessage,
+        options: MessageOptions,
+        started: tokio::time::Instant,
+    ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
+        let mut input = OutboundInput(Some(msg));
+        Box::pin(parrot_api::trace::capture(async move {
+            let result = async {
+                let input = &mut input;
+            options.validate_single_attempt()?;
+            let deadline = request_deadline(started, options.timeout)?;
+            let urgent = options.priority.value() >= 70;
+            let (key, payload) = self.encode_outgoing(input.value())?;
+            // Encoding is synchronous. Once it returns, an exhausted budget
+            // must fail before callback allocation or transport admission.
+            check_deadline(deadline)?;
+            let request = async {
+                let sender = self
+                    .inner
+                    .ensure_sender(&self.node_id)
+                    .await
+                    .ok_or_else(|| {
+                        ActorError::InternalError(format!(
+                            "remote link to {} unavailable",
+                            self.node_id
+                        ))
+                    })?;
+                self.check_peer(&sender)?;
+                check_deadline(deadline)?;
+                let cid = self.inner.callbacks.next_cid();
+                let (rx, pending) = self.inner
+                    .callbacks
+                    .register_forward_on(cid, self.node_id.clone(), &sender, self.source_drain.as_ref().map(|gate| (gate, false)))
+                    .map_err(|e| e.to_actor_error())?;
+                let reply_to = format!("parrot://{}/_remote/reply", self.inner.self_node);
+                let raw = self.preserve_reply_errors.then(|| pending.capture_status());
+                let (key, payload) = pending.track_instance(self, &sender, &key, payload)
+                    .map_err(|e| e.to_actor_error())?;
+                let mut frame = self.inner.outgoing(Frame::ask(
+                    cid,
+                    &self.path,
+                    key,
+                    payload,
+                    Some(&reply_to),
+                ));
+                if urgent {
+                    frame.header.flags |= crate::frame::flags::URGENT;
+                }
+                let frame = sender.trace_request(frame).map_err(|e| e.to_actor_error())?;
+                let permit = sender.reserve(&frame).await.map_err(|e| e.to_actor_error())?;
+                check_deadline(deadline)?;
+                permit.send(frame);
+                pending.mark_queued();
+                let reply = tokio::select! {
+                    biased;
+                    reply = rx => reply.map_err(|_| ErrCode::ConnectionLost.to_actor_error("connection lost".into()))?,
+                    _ = sender.closed() => return Err(ErrCode::ConnectionLost.to_actor_error("connection lost".into())),
+                };
+                if let Some(status) = raw.as_ref().and_then(|value| value.get()) {
+                    return Err(ActorError::Other(status.clone().into()));
+                }
+                let decoded = self.reply_to_result(reply);
+                check_deadline(deadline)?;
+                decoded
+            };
+            match deadline {
+                None => request.await,
+                Some(at) => tokio::time::timeout_at(at, request).await.unwrap_or_else(|_| {
+                    Err(ActorError::TimeoutDetail(format!(
+                        "remote ask {} after {:?}",
+                        self.path, at.duration_since(started)
+                    )))
+                }),
+            }
+            }.await;
+            input.finish(result)
+        }))
     }
 
     fn encode_outgoing(&self, msg: &BoxedMessage) -> Result<(String, bytes::Bytes), ActorError> {
@@ -804,11 +892,12 @@ impl ActorRef for RemoteActorRef {
         msg: BoxedMessage,
         options: MessageOptions,
     ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
+        let started = tokio::time::Instant::now();
         let actor = self.clone().for_forwarding();
         let mut input = OutboundInput(Some(msg));
         Box::pin(parrot_api::trace::capture(async move {
             actor
-                .send_with_options(input.0.take().unwrap(), options)
+                .ask_from(input.0.take().unwrap(), options, started)
                 .await
         }))
     }
@@ -836,74 +925,7 @@ impl ActorRef for RemoteActorRef {
         msg: BoxedMessage,
         options: MessageOptions,
     ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
-        let mut input = OutboundInput(Some(msg));
-        Box::pin(parrot_api::trace::capture(async move {
-            let result = async {
-                let input = &mut input;
-            options.validate_single_attempt()?;
-            let started = tokio::time::Instant::now();
-            let timeout = options.timeout;
-            let urgent = options.priority.value() >= 70;
-            let (key, payload) = self.encode_outgoing(input.value())?;
-            // Encoding is synchronous. Once it returns, an exhausted budget
-            // must fail before callback allocation or transport admission.
-            let timeout = remaining_budget(started, timeout)?;
-            let request = async {
-                let sender = self
-                    .inner
-                    .ensure_sender(&self.node_id)
-                    .await
-                    .ok_or_else(|| {
-                        ActorError::InternalError(format!(
-                            "remote link to {} unavailable",
-                            self.node_id
-                        ))
-                    })?;
-                self.check_peer(&sender)?;
-                let cid = self.inner.callbacks.next_cid();
-                let (rx, pending) = self.inner
-                    .callbacks
-                    .register_forward_on(cid, self.node_id.clone(), &sender, self.source_drain.as_ref().map(|gate| (gate, false)))
-                    .map_err(|e| e.to_actor_error())?;
-                let reply_to = format!("parrot://{}/_remote/reply", self.inner.self_node);
-                let raw = self.preserve_reply_errors.then(|| pending.capture_status());
-                let (key, payload) = pending.track_instance(self, &sender, &key, payload)
-                    .map_err(|e| e.to_actor_error())?;
-                let mut frame = self.inner.outgoing(Frame::ask(
-                    cid,
-                    &self.path,
-                    key,
-                    payload,
-                    Some(&reply_to),
-                ));
-                if urgent {
-                    frame.header.flags |= crate::frame::flags::URGENT;
-                }
-                let frame = sender.trace_request(frame).map_err(|e| e.to_actor_error())?;
-                sender.send(frame).await.map_err(|e| e.to_actor_error())?;
-                pending.mark_queued();
-                let reply = tokio::select! {
-                    biased;
-                    reply = rx => reply.map_err(|_| ErrCode::ConnectionLost.to_actor_error("connection lost".into()))?,
-                    _ = sender.closed() => return Err(ErrCode::ConnectionLost.to_actor_error("connection lost".into())),
-                };
-                if let Some(status) = raw.as_ref().and_then(|value| value.get()) {
-                    return Err(ActorError::Other(status.clone().into()));
-                }
-                self.reply_to_result(reply)
-            };
-            match timeout {
-                None => request.await,
-                Some(d) => tokio::time::timeout(d, request).await.unwrap_or_else(|_| {
-                    Err(ActorError::TimeoutDetail(format!(
-                        "remote ask {} after {:?}",
-                        self.path, d
-                    )))
-                }),
-            }
-            }.await;
-            input.finish(result)
-        }))
+        self.ask_from(msg, options, tokio::time::Instant::now())
     }
 
     fn deliver<'a>(&'a self, msg: BoxedMessage) -> BoxedFuture<'a, ActorResult<()>> {
@@ -955,18 +977,22 @@ impl ActorRef for RemoteActorRef {
     }
 }
 
-fn remaining_budget(
+fn request_deadline(
     started: tokio::time::Instant,
     timeout: Option<Duration>,
-) -> ActorResult<Option<Duration>> {
-    timeout
-        .map(|budget| {
-            budget
-                .checked_sub(started.elapsed())
-                .filter(|remaining| !remaining.is_zero())
-                .ok_or(ActorError::Timeout)
-        })
-        .transpose()
+) -> ActorResult<Option<tokio::time::Instant>> {
+    let deadline = timeout
+        .map(|budget| started.checked_add(budget).ok_or(ActorError::Timeout))
+        .transpose()?;
+    check_deadline(deadline)?;
+    Ok(deadline)
+}
+
+fn check_deadline(deadline: Option<tokio::time::Instant>) -> ActorResult<()> {
+    if deadline.is_some_and(|at| tokio::time::Instant::now() >= at) {
+        return Err(ActorError::Timeout);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1301,6 +1327,32 @@ mod tests {
             },
             decode: |_| Ok(Box::new(SlowEncoding) as BoxedMessage),
         }
+    }
+
+    #[tokio::test]
+    async fn unpolled_remote_requests_expire_before_encoding_or_admission() {
+        tokio::time::pause();
+        let (inner, mut rx) = test_inner_with_sender();
+        let reference = RemoteActorRef::new("/x", "n1", inner.clone());
+        let ttl = Duration::from_secs(1);
+        let options = MessageOptions {
+            timeout: Some(ttl),
+            ..Default::default()
+        };
+        // No codec. Attempted encoding would return a different error.
+        struct Unregistered;
+        let ask = reference.send_with_timeout(Box::new(Unregistered), Some(ttl));
+        let diagnostic = reference.send_diagnostic(Box::new(Unregistered), options.clone());
+        let tell = reference.deliver_with_options(Box::new(Unregistered), options);
+        let completion = reference.deliver_with_ack(Box::new(Unregistered), ttl);
+        tokio::time::advance(ttl).await;
+        assert!(matches!(ask.await, Err(ActorError::Timeout)));
+        assert!(matches!(diagnostic.await, Err(ActorError::Timeout)));
+        assert!(matches!(tell.await, Err(ActorError::Timeout)));
+        assert!(matches!(completion.await, Err(ActorError::Timeout)));
+        assert!(rx.try_recv().is_err());
+        assert!(inner.callbacks.is_empty());
+        assert_eq!(inner.seq_counters.lock().unwrap().len(), 0);
     }
 
     #[tokio::test]

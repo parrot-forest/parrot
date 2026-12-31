@@ -33,8 +33,11 @@ pub struct RequestDeadline(Option<Instant>);
 
 impl RequestDeadline {
     /// Create a deadline relative to the instant at which this method runs.
+    /// An unrepresentable duration expires immediately. Only `unbounded`
+    /// opts out of the caller deadline.
     pub fn after(duration: Duration) -> Self {
-        Self(Instant::now().checked_add(duration))
+        let now = Instant::now();
+        Self::at(now.checked_add(duration).unwrap_or(now))
     }
 
     /// Create an absolute monotonic deadline.
@@ -93,6 +96,13 @@ mod tests {
         let deadline = RequestDeadline::after(Duration::from_secs(1));
         assert!(!deadline.is_unbounded());
         assert!(deadline.remaining().is_some());
+        assert!(matches!(deadline.wait_policy(), WaitPolicy::Until(_)));
+    }
+
+    #[test]
+    fn overflow_cannot_disable_a_deadline() {
+        let deadline = RequestDeadline::after(Duration::MAX);
+        assert_eq!(deadline.remaining(), Some(Duration::ZERO));
         assert!(matches!(deadline.wait_policy(), WaitPolicy::Until(_)));
     }
 
