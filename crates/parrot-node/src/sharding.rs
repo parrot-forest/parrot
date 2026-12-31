@@ -512,31 +512,64 @@ impl ShardRouter {
             return Err(error("shard migration family does not match router"));
         }
         let current = self.partition_layout();
-        if current != plan.source {
-            return Err(error("shard migration source layout is stale"));
+        match plan.phase {
+            ShardMigrationPhase::Prepare => {
+                if current != plan.source {
+                    return Err(error("shard migration source layout is stale"));
+                }
+                plan.advance()?;
+            }
+            ShardMigrationPhase::Drain => {
+                if current != plan.source {
+                    return Err(error("shard migration source layout is stale"));
+                }
+                plan.advance()?;
+            }
+            ShardMigrationPhase::Transfer => {
+                if current != plan.source {
+                    return Err(error("shard migration source layout is stale"));
+                }
+                plan.advance()?;
+            }
+            ShardMigrationPhase::Acquire => {
+                if current == plan.source {
+                    let members = self
+                        .0
+                        .placement
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .members();
+                    let replacement = Placement::new(
+                        members,
+                        &self.0.remote,
+                        self.0.membership,
+                        self.0.policy,
+                        Arc::new(plan.target.clone()),
+                    )
+                    .await?;
+                    self.0
+                        .control(|tx| Command::Rebalance(replacement, tx), false)
+                        .await?;
+                } else if current != plan.target {
+                    return Err(error("shard migration has an unknown current layout"));
+                }
+                plan.advance()?;
+            }
+            ShardMigrationPhase::Commit => {
+                if current != plan.target {
+                    return Err(error("shard migration commit has no target layout"));
+                }
+                plan.advance()?;
+            }
+            ShardMigrationPhase::Complete => {
+                if current != plan.target {
+                    return Err(error("completed shard migration has no target layout"));
+                }
+            }
+            ShardMigrationPhase::Aborted => {
+                return Err(error("aborted shard migration cannot be applied"));
+            }
         }
-        plan.advance()?;
-        plan.advance()?;
-        let members = self
-            .0
-            .placement
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .members();
-        let replacement = Placement::new(
-            members,
-            &self.0.remote,
-            self.0.membership,
-            self.0.policy,
-            Arc::new(plan.target.clone()),
-        )
-        .await?;
-        self.0
-            .control(|tx| Command::Rebalance(replacement, tx), false)
-            .await?;
-        plan.advance()?;
-        plan.advance()?;
-        plan.advance()?;
         Ok(plan)
     }
     /// Installation policy, retained across membership and reachability updates.

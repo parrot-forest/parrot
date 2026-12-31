@@ -261,31 +261,43 @@ where
     }
 
     pub async fn apply(&self, plan: ShardMigrationPlan) -> ActorResult<ShardMigrationPlan> {
-        self.store.save(&plan).await?;
-        let completed = self.router.apply_layout_migration(plan).await?;
-        self.store.save(&completed).await?;
-        Ok(completed)
+        let mut current = plan;
+        current.validate()?;
+        loop {
+            self.store.save(&current).await?;
+            if current.phase.is_terminal() {
+                return Ok(current);
+            }
+            current = self.router.apply_layout_migration(current).await?;
+        }
     }
 
     pub async fn resume(&self) -> ActorResult<ShardMigrationPlan> {
         let family = self.router.name().to_owned();
-        let mut plan = self
+        let plan = self
             .store
             .load(&family)
             .await?
             .ok_or_else(|| error("no persisted shard migration plan"))?;
         let current = self.router.partition_layout();
         if current == plan.target {
-            plan.phase = ShardMigrationPhase::Complete;
-            self.store.save(&plan).await?;
-            return Ok(plan);
+            if matches!(
+                plan.phase,
+                ShardMigrationPhase::Prepare
+                    | ShardMigrationPhase::Drain
+                    | ShardMigrationPhase::Transfer
+            ) {
+                return Err(error(
+                    "persisted shard migration reached target before acquire",
+                ));
+            }
+            return self.apply(plan).await;
         }
         if current != plan.source {
             return Err(error(
                 "persisted shard migration has an unknown current layout",
             ));
         }
-        plan.reset_for_retry()?;
         self.apply(plan).await
     }
 }

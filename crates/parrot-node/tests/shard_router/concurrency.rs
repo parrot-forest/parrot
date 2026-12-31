@@ -1,7 +1,7 @@
 use super::*;
 use parrot_node::sharding::{
     FileShardMigrationStore, MemoryEntity, MemoryEntityFactory, PartitionLayout, ShardHostPolicy,
-    ShardMigrationController,
+    ShardMigrationController, ShardMigrationStore,
 };
 use parrot_remote::roles::directory::ownership::OwnershipCommand;
 
@@ -91,7 +91,7 @@ async fn layout_migration_is_versioned_and_rejects_stale_plans() {
                 parrot_node::sharding::ShardMigrationPhase::Complete
             );
             assert_eq!(router.partition_layout(), target);
-            let resumed = ShardMigrationController::new(router.clone(), store)
+            let resumed = ShardMigrationController::new(router.clone(), store.clone())
                 .resume()
                 .await
                 .unwrap();
@@ -103,6 +103,31 @@ async fn layout_migration_is_versioned_and_rejects_stale_plans() {
             let mut invalid = target;
             invalid.revision = 2;
             assert!(router.prepare_layout_migration(invalid).is_err());
+
+            // Simulate a controller crash after the target placement became
+            // visible but before the phase journal reached Commit. Resume
+            // must preserve the recorded phase and converge without a second
+            // rebalance.
+            let mut target_after_restart = router.partition_layout();
+            target_after_restart.revision += 1;
+            let second = controller
+                .prepare(target_after_restart.clone())
+                .await
+                .unwrap();
+            let mut interrupted = second.clone();
+            interrupted.phase = parrot_node::sharding::ShardMigrationPhase::Acquire;
+            store.save(&interrupted).await.unwrap();
+            let after_rebalance = router.apply_layout_migration(interrupted).await.unwrap();
+            assert_eq!(
+                after_rebalance.phase,
+                parrot_node::sharding::ShardMigrationPhase::Commit
+            );
+            assert_eq!(router.partition_layout(), target_after_restart);
+            let resumed_after_restart = controller.resume().await.unwrap();
+            assert_eq!(
+                resumed_after_restart.phase,
+                parrot_node::sharding::ShardMigrationPhase::Complete
+            );
             node.shutdown().await.unwrap();
             directory.close().await.unwrap();
         },
