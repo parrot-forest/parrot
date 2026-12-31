@@ -17,6 +17,19 @@ assert_eq!(SchemeExecutionPolicy::current().queue_capacity, 8);
 
 进程内纯 DSL 和 SPI 按模板与源码复用编译结果，每次重新创建 VM 并传入当次上下文。默认最多保留 256 项、16 MiB 源码。按 `SchemeExecutionPolicy::cache_usage()` 查看命中、淘汰和源码字节。把 `cache_capacity` 或 `cache_source_bytes` 设为零可以禁止缓存。见[预算回归测试](../../interop/fsm-scheme/tests/cache_policy.rs)。
 
+## 异步调用和取消
+
+**实验慎用**。`SchemeFsmHost::new` 默认允许 32 个并发异步求值。使用 `SchemeFsmHost::with_async_capacity(context, 8)` 可改为 8 个，每个挂起的 VM 只有一个待处理命令槽。旧入口 `eval_program_async` 使用 30 秒总期限。新代码用 `eval_program_until` 并传入调用链已有的绝对期限。每次原生操作还受令牌自身 30 秒的上限约束。
+
+| 返回值 | 处理方式 |
+|---|---|
+| `Busy` | 本次未获得宿主额度。向上游传递背压。 |
+| `Deadline` | 期限耗尽，仍在排队的异步操作不再开始。此前同步定义和注册操作不回滚。 |
+| `OutcomeUnknown` | 操作可能已提交。按实例号或事件号查询结果，禁止盲目重放写入。 |
+| `Evaluation` | 检查解析、VM 或处理器错误，单独核对之前已完成的动作。 |
+
+丢弃 future 会取消排队工作。已经开始的阻塞操作继续占用宿主额度，直到工作线程退出。使用低层 `build_parrot_fsm_async_library` 自行驱动消息的宿主仍需自行限制队列、检查令牌和处理迟到结果。参见[排队取消和延迟回执测试](../../interop/fsm-scheme/tests/async_deadline.rs)。
+
 ## 运行订单示例
 
 ```sh
