@@ -538,6 +538,8 @@ impl ReceiptSource {
 }
 
 pub struct ActorNodeAdapter {
+    #[cfg(feature = "remote")]
+    stream_hop_budget: bool,
     attempt_policy: Option<ActorAttemptPolicy>,
     actor: BoxedActorRef,
     timeout: Option<Duration>,
@@ -552,6 +554,8 @@ pub struct ActorNodeAdapter {
 impl Clone for ActorNodeAdapter {
     fn clone(&self) -> Self {
         Self {
+            #[cfg(feature = "remote")]
+            stream_hop_budget: self.stream_hop_budget,
             attempt_policy: self.attempt_policy.clone(),
             actor: self.actor.clone_boxed(),
             timeout: self.timeout,
@@ -568,6 +572,8 @@ impl Clone for ActorNodeAdapter {
 impl ActorNodeAdapter {
     pub fn new(actor: BoxedActorRef) -> Self {
         Self {
+            #[cfg(feature = "remote")]
+            stream_hop_budget: false,
             attempt_policy: None,
             actor,
             timeout: None,
@@ -900,6 +906,16 @@ impl ActorNodeAdapter {
         cancellation: &CancellationHandle,
     ) -> Result<NodeOutcome, NodeError> {
         let limit = CallDeadline::new(self, node, &context);
+        #[cfg(feature = "remote")]
+        if self.stream_hop_budget
+            && (self.mode != ActorCallMode::Stream
+                || self.incremental.is_none()
+                || !self.actor.as_any().is::<parrot_remote::RemoteActorRef>())
+        {
+            return Err(NodeError::NonRetryable(
+                "stream hop budget requires a remote incremental stream".into(),
+            ));
+        }
         if self.attempt_policy.is_some()
             && (self.mode == ActorCallMode::Stream
                 || self.tell_journal.is_some()

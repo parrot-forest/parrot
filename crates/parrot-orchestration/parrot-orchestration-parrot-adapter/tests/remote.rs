@@ -38,6 +38,7 @@ impl parrot::system::RemoteGateway for Gateway {
 
 #[derive(Clone)]
 struct Service {
+    budgets: Arc<std::sync::Mutex<Vec<Option<Duration>>>>,
     attempts: Option<attempt::Endpoint>,
     calls: Arc<AtomicUsize>,
     polls: Arc<AtomicUsize>,
@@ -53,6 +54,7 @@ impl std::fmt::Debug for Service {
 impl Service {
     fn new(calls: Arc<AtomicUsize>, polls: Arc<AtomicUsize>) -> Self {
         Self {
+            budgets: Default::default(),
             attempts: None,
             calls,
             polls,
@@ -108,6 +110,17 @@ impl LocalLookup for Service {
 }
 
 impl ActorRef for Service {
+    fn send_with_options<'a>(
+        &'a self,
+        message: BoxedMessage,
+        options: parrot_api::message::MessageOptions,
+    ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
+        if message.is::<ActorStreamCommand>() {
+            self.budgets.lock().unwrap().push(options.timeout);
+        }
+        self.send(message)
+    }
+
     fn send<'a>(&'a self, message: BoxedMessage) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
         Box::pin(async move {
             if let Some(endpoint) = &self.attempts {
@@ -302,6 +315,7 @@ fn context() -> NodeContext {
 async fn verify_incremental(
     remote: parrot_remote::RemoteActorRef,
     polls: Arc<AtomicUsize>,
+    budgets: Arc<std::sync::Mutex<Vec<Option<Duration>>>>,
     managed: Option<(
         parrot_orchestration_parrot_adapter::ManagedActorNode,
         ExecutionProfile,
@@ -326,10 +340,16 @@ async fn verify_incremental(
     let adapter: Box<dyn NodeExecutor> = match managed {
         Some((actor, profile)) => {
             spec.execution = profile;
-            Box::new(actor.with_incremental_stream(move |_| sink.clone()))
+            Box::new(
+                actor
+                    .with_incremental_stream(move |_| sink.clone())
+                    .require_stream_hop_budget(),
+            )
         }
         None => Box::new(
-            ActorNodeAdapter::new(Box::new(remote)).with_incremental_stream(move |_| sink.clone()),
+            ActorNodeAdapter::new(Box::new(remote))
+                .with_incremental_stream(move |_| sink.clone())
+                .require_stream_hop_budget(),
         ),
     };
     let operation = tokio::spawn(async move { adapter.execute(&spec, context()).await.unwrap() });
@@ -374,6 +394,67 @@ async fn verify_incremental(
     assert_eq!(summary["summary"], OrchestrationValue::text("payload"));
     assert_eq!(summary["last_sequence"], OrchestrationValue::Integer(3));
     assert_eq!(polls.load(Ordering::SeqCst), 4);
+    let observed = budgets.lock().unwrap();
+    assert_eq!(observed.len(), 4);
+    let times: Vec<_> = observed
+        .iter()
+        .map(|time| time.expect("missing hop budget"))
+        .collect();
+    assert!(times
+        .iter()
+        .all(|&time| time > Duration::ZERO && time <= Duration::from_secs(2)));
+    assert!(
+        times[2] + Duration::from_millis(15) <= times[1],
+        "{times:?}"
+    );
+}
+
+#[tokio::test]
+async fn required_stream_budget_rejects_local_ref_without_opening_sink() {
+    let service = Service::new(Default::default(), Default::default());
+    let adapter = ActorNodeAdapter::new(Box::new(service))
+        .with_incremental_stream(|_| panic!("invalid stream opened a sink"))
+        .require_stream_hop_budget();
+    assert!(matches!(adapter.clone().execute(&node(), context()).await,
+        Err(NodeError::NonRetryable(reason)) if reason.contains("remote incremental")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn stream_hop_budget_preserves_backpressure_through_relay() {
+    use parrot_remote::{
+        handshake::TopologyRole,
+        topology::{TopologyConfig, TopologyMode},
+    };
+    let config = |id| RemoteConfig::mem(id).with_insecure_development();
+    let unused = || Arc::new(Service::new(Default::default(), Default::default()));
+    let source = RemoteActorSystem::new(
+        config("pull-source").with_topology(TopologyConfig {
+            mode: TopologyMode::Hybrid,
+            ..Default::default()
+        }),
+        unused(),
+    )
+    .unwrap();
+    let hub =
+        RemoteActorSystem::new(config("pull-hub").with_role(TopologyRole::Hub), unused()).unwrap();
+    let service = Arc::new(Service::new(Default::default(), Default::default()));
+    let target = RemoteActorSystem::new(config("pull-target"), service.clone()).unwrap();
+    for system in [&source, &hub, &target] {
+        system.start().await.unwrap();
+    }
+    source.connect_mem_pair(&hub).await.unwrap();
+    target.connect_mem_pair(&hub).await.unwrap();
+    let reference = source.remote_ref("parrot://pull-target/target").unwrap();
+    verify_incremental(
+        reference,
+        service.polls.clone(),
+        service.budgets.clone(),
+        None,
+    )
+    .await;
+    for system in [&source, &target, &hub] {
+        system.shutdown().await.unwrap();
+    }
 }
 
 async fn run_remote_tell(kind: &str, sequence: usize) {
@@ -400,11 +481,9 @@ async fn run_remote_tell(kind: &str, sequence: usize) {
         Arc::new(Service::new(Default::default(), Default::default())),
     )
     .expect("source system");
-    let target = RemoteActorSystem::new(
-        target_config,
-        Arc::new(Service::new(calls.clone(), polls.clone())),
-    )
-    .expect("target system");
+    let service = Service::new(calls.clone(), polls.clone());
+    let budgets = service.budgets.clone();
+    let target = RemoteActorSystem::new(target_config, Arc::new(service)).expect("target system");
     source.start().await.expect("start source");
     target.start().await.expect("start target");
     match kind {
@@ -432,7 +511,7 @@ async fn run_remote_tell(kind: &str, sequence: usize) {
     let remote = source
         .remote_ref(&format!("parrot://{target_id}/target"))
         .expect("remote actor ref");
-    verify_incremental(remote.clone(), polls, None).await;
+    verify_incremental(remote.clone(), polls, budgets, None).await;
     let adapter = ActorNodeAdapter::remote_tell(remote);
     let outcome = adapter
         .execute(&node(), context())
@@ -460,10 +539,12 @@ async fn run_remote_tell_mtls(sequence: usize) {
         Arc::new(Service::new(Default::default(), Default::default())),
     )
     .expect("mTLS source system");
+    let service = Service::new(calls.clone(), polls.clone());
+    let budgets = service.budgets.clone();
     let target = RemoteActorSystem::new(
         RemoteConfig::tcp(&target_id, Some("127.0.0.1:0".parse().unwrap()))
             .with_mtls(pki.node(&target_id), Vec::<String>::new()),
-        Arc::new(Service::new(calls.clone(), polls.clone())),
+        Arc::new(service),
     )
     .expect("mTLS target system");
     source.start().await.expect("start mTLS source");
@@ -494,7 +575,13 @@ async fn run_remote_tell_mtls(sequence: usize) {
     let managed = handle
         .bind("tenant", "remote-test", "actor.remote", &remote.path())
         .unwrap();
-    verify_incremental(remote.clone(), polls, Some((managed, handle.profile()))).await;
+    verify_incremental(
+        remote.clone(),
+        polls,
+        budgets,
+        Some((managed, handle.profile())),
+    )
+    .await;
     systems
         .shutdown("remote-runtime", Duration::from_secs(1))
         .await

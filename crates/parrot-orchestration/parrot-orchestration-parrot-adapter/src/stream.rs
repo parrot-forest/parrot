@@ -408,6 +408,41 @@ fn stream_output(summary: OrchestrationValue, last: i64) -> OrchestrationValue {
 }
 
 impl ActorNodeAdapter {
+    /// Require negotiated ASK budgets on Open and each Next. The original
+    /// deadline includes time blocked by the sink. This option requires an
+    /// incremental stream and a RemoteActorRef. No legacy pull is attempted.
+    #[cfg(feature = "remote")]
+    pub fn require_stream_hop_budget(mut self) -> Self {
+        self.stream_hop_budget = true;
+        self
+    }
+
+    fn pull_stream(
+        &self,
+        command: ActorStreamCommand,
+        left: Duration,
+    ) -> parrot_api::types::BoxedFuture<
+        '_,
+        parrot_api::types::ActorResult<parrot_api::types::BoxedMessage>,
+    > {
+        #[cfg(feature = "remote")]
+        if self.stream_hop_budget {
+            let Some(remote) = self
+                .actor
+                .as_any()
+                .downcast_ref::<parrot_remote::RemoteActorRef>()
+            else {
+                return Box::pin(async {
+                    Err(ActorError::InternalError(
+                        "remote stream binding changed".into(),
+                    ))
+                });
+            };
+            return remote.ask_with_hop_budget(Box::new(command), left);
+        }
+        self.actor.send_with_timeout(Box::new(command), Some(left))
+    }
+
     /// Select credit-one streaming and a separate sink for each invocation.
     /// The target must support ActorStreamCommand. No aggregate fallback.
     pub fn with_incremental_stream(
@@ -468,11 +503,7 @@ impl ActorNodeAdapter {
                 if left.is_zero() {
                     return unknown("stream deadline elapsed".into());
                 }
-                let reply = match self
-                    .actor
-                    .send_with_timeout(Box::new(command), Some(left))
-                    .await
-                {
+                let reply = match self.pull_stream(command, left).await {
                     Ok(reply) => reply,
                     Err(error)
                         if sequence == 0

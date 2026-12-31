@@ -333,6 +333,13 @@ pub struct ManagedActorNode {
 }
 
 impl ManagedActorNode {
+    /// Require relative wire budgets on each remote stream pull.
+    #[cfg(feature = "remote")]
+    pub fn require_stream_hop_budget(mut self) -> Self {
+        self.adapter = self.adapter.require_stream_hop_budget();
+        self
+    }
+
     pub fn with_confirmed_cancellation(mut self, policy: ActorAttemptPolicy) -> Self {
         self.adapter = self.adapter.with_confirmed_cancellation(policy);
         self
