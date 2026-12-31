@@ -207,6 +207,46 @@ impl ShardEntity {
 /// instance is a real runtime child; no detached actor task is created.
 pub type ShardFactory = Arc<dyn Fn(ShardEntity) -> ActorResult<RuntimeActor> + Send + Sync>;
 
+/// A managed in-memory entity has the same durable ownership and lifecycle
+/// contract as an actor entity, but its business state is driven by a bounded
+/// task instead of a child in the Parrot actor registry. The callback is
+/// stateful and receives messages in the per-key order established by the
+/// shard host.
+pub trait MemoryEntity: Send {
+    fn receive<'a>(
+        &'a mut self,
+        message: BoxedMessage,
+    ) -> BoxedFuture<'a, ActorResult<BoxedMessage>>;
+
+    fn stop<'a>(&'a mut self) -> BoxedFuture<'a, ActorResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Constructor for a managed in-memory entity. The entity is created once per
+/// committed generation and dropped only after ordered retirement.
+pub type MemoryEntityFactory =
+    Arc<dyn Fn(ShardEntity) -> ActorResult<Box<dyn MemoryEntity>> + Send + Sync>;
+
+/// Entity implementation selected by an installation. Actor mode preserves
+/// the historical API. Memory mode avoids one runtime actor and registry entry
+/// per key while retaining the same ownership, fencing and routing semantics.
+#[derive(Clone)]
+pub enum ShardEntityFactory {
+    Actor(ShardFactory),
+    Memory(MemoryEntityFactory),
+}
+
+impl std::fmt::Debug for ShardEntityFactory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple(match self {
+            Self::Actor(_) => "Actor",
+            Self::Memory(_) => "Memory",
+        })
+        .finish()
+    }
+}
+
 /// Source of availability for the configured PostgreSQL-fenced shard hosts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShardMembership {
@@ -510,7 +550,7 @@ impl ShardRouter {
         thread: &Arc<ThreadActorSystem>,
         remote: Arc<RemoteActorSystem>,
         config: ShardConfig,
-        factory: owned::Owned<ShardFactory>,
+        factory: owned::Owned<ShardEntityFactory>,
         fencing: fence::Fencing,
         membership: ShardMembership,
         installation: capacity::Installation,
@@ -818,13 +858,23 @@ enum Entity {
     WaitingForSuccessor(u64),
     Active {
         record: OwnershipRecord,
-        actor: Owned<BoxedActorRef>,
+        target: ActiveTarget,
     },
     Retiring {
         record: OwnershipRecord,
-        actor: Option<Owned<BoxedActorRef>>,
+        target: Option<ActiveTarget>,
         request: String,
     },
+}
+enum ActiveTarget {
+    Actor(Owned<BoxedActorRef>),
+    Memory(Owned<Box<dyn MemoryEntity>>),
+}
+async fn stop_target(target: &mut ActiveTarget) -> ActorResult<()> {
+    match target {
+        ActiveTarget::Actor(actor) => stop_for_owned_cleanup(actor.get().as_ref()).await,
+        ActiveTarget::Memory(entity) => resolve(entity.get_mut().stop()).await,
+    }
 }
 struct EntityHost {
     lifecycle: Option<Arc<capacity::Lifecycle>>,
@@ -835,7 +885,7 @@ struct EntityHost {
     node: String,
     prefix: String,
     authority: OwnershipClusterClient,
-    factory: Owned<ShardFactory>,
+    factory: Owned<ShardEntityFactory>,
     entities: HashMap<String, Entity>,
     limit: usize,
     timeout: Duration,
@@ -975,7 +1025,7 @@ impl EntityHost {
         &mut self,
         key: &str,
         message: &mut Owned<BoxedMessage>,
-        ctx: &dyn ActorContext,
+        ctx: Option<&dyn ActorContext>,
     ) -> ActorResult<BoxedMessage> {
         if self.recycle.get().is_some() {
             return Err(error("shard generation superseded"));
@@ -1038,30 +1088,41 @@ impl EntityHost {
                     postgres::Activation::new(&self.fencing, &record.resource, key, ticket)
                 }),
             };
-            let mut actor = Owned::new(call(|| (self.factory.get())(entity))??);
-            if let Some(lifecycle) = &self.lifecycle {
-                actor = Owned::new(lifecycle.observe(actor.take()));
-            }
-            let spawner = ctx
-                .async_spawner()
-                .ok_or_else(|| error("shard child capability unavailable"))?;
-            let child = resolve(call(|| spawner.spawn(actor.take(), Box::new(()), None))?).await?;
-            self.entities.insert(
-                key.into(),
-                Entity::Active {
-                    record,
-                    actor: Owned::new(child),
-                },
-            );
+            let factory = self.factory.get().clone();
+            let target = match factory {
+                ShardEntityFactory::Actor(factory) => {
+                    let mut actor = Owned::new(call(|| (factory)(entity))??);
+                    if let Some(lifecycle) = &self.lifecycle {
+                        actor = Owned::new(lifecycle.observe(actor.take()));
+                    }
+                    let spawner = ctx
+                        .ok_or_else(|| error("shard child capability unavailable"))?
+                        .async_spawner()
+                        .ok_or_else(|| error("shard child capability unavailable"))?;
+                    let child =
+                        resolve(call(|| spawner.spawn(actor.take(), Box::new(()), None))?).await?;
+                    ActiveTarget::Actor(Owned::new(child))
+                }
+                ShardEntityFactory::Memory(factory) => {
+                    ActiveTarget::Memory(Owned::new(call(|| (factory)(entity))??))
+                }
+            };
+            self.entities
+                .insert(key.into(), Entity::Active { record, target });
         }
-        match self.entities.get(key) {
-            Some(Entity::Active { actor, .. }) => {
-                resolve(call(|| actor.get().send(message.take()))?).await
-            }
+        match self.entities.get_mut(key) {
+            Some(Entity::Active {
+                target: ActiveTarget::Actor(actor),
+                ..
+            }) => resolve(call(|| actor.get().send(message.take()))?).await,
+            Some(Entity::Active {
+                target: ActiveTarget::Memory(entity),
+                ..
+            }) => resolve(entity.get_mut().receive(message.take())).await,
             _ => Err(error("shard generation is retiring")),
         }
     }
-    async fn observe_generation(&self, key: &str) -> ActorResult<OwnershipRecord> {
+    async fn observe_generation(&mut self, key: &str) -> ActorResult<OwnershipRecord> {
         let resource = format!("{}{key}", self.prefix);
         let _authority = self
             .authority_slots
@@ -1096,8 +1157,8 @@ impl EntityHost {
         if successor.resource != record.resource || successor.generation <= record.generation {
             return Err(error("superseding shard generation not confirmed"));
         }
-        if let Some(Entity::Active { actor, .. }) = self.entities.get(key) {
-            stop_for_owned_cleanup(actor.get().as_ref()).await?;
+        if let Some(Entity::Active { target, .. }) = self.entities.get_mut(key) {
+            stop_target(target).await?;
         }
         // Only a worker which held this generation may retire its ticket.
         self.fencing.install(record, false, self.timeout).await?;
@@ -1166,22 +1227,23 @@ impl EntityHost {
         let retiring = match slot {
             Entity::Owned(record) => Entity::Retiring {
                 record,
-                actor: None,
+                target: None,
                 request: id(),
             },
-            Entity::Active { record, actor } => Entity::Retiring {
+            Entity::Active { record, target } => Entity::Retiring {
                 record,
-                actor: Some(actor),
+                target: Some(target),
                 request: id(),
             },
             slot => slot,
         };
         self.entities.insert(key.into(), retiring);
         if let Some(Entity::Retiring {
-            actor: Some(actor), ..
-        }) = self.entities.get(key)
+            target: Some(target),
+            ..
+        }) = self.entities.get_mut(key)
         {
-            stop_for_owned_cleanup(actor.get().as_ref()).await?;
+            stop_target(target).await?;
         }
         if let Some(Entity::Retiring {
             record, request, ..

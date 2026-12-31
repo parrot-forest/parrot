@@ -358,6 +358,48 @@ impl RunningNode {
         self.install_shards_with_options(config, layout, factory, policy, Default::default())
     }
 
+    /// Install a managed in-memory shard family. Memory entities use the same
+    /// Directory ownership, fencing, passivation and routing protocol as actor
+    /// entities, while avoiding one runtime child and registry entry per key.
+    pub fn install_memory_shards(
+        &self,
+        config: crate::sharding::ShardConfig,
+        factory: crate::sharding::MemoryEntityFactory,
+    ) -> parrot_api::types::BoxedFuture<'_, Result<crate::sharding::ShardRouter, NodeError>> {
+        let layout = crate::sharding::PartitionLayout::direct(config.name.clone());
+        self.install_memory_shards_with_options(
+            config,
+            layout,
+            factory,
+            Default::default(),
+            Default::default(),
+        )
+    }
+
+    /// Install a managed in-memory family with an explicit logical layout and
+    /// local policy. `Direct` remains the compatibility default.
+    pub fn install_memory_shards_with_options(
+        &self,
+        config: crate::sharding::ShardConfig,
+        layout: crate::sharding::PartitionLayout,
+        factory: crate::sharding::MemoryEntityFactory,
+        policy: crate::sharding::ShardHostPolicy,
+        lifecycle: crate::sharding::ShardLifecyclePolicy,
+    ) -> parrot_api::types::BoxedFuture<'_, Result<crate::sharding::ShardRouter, NodeError>> {
+        self.install_shard_host(
+            config,
+            crate::sharding::ShardEntityFactory::Memory(factory),
+            crate::sharding::fence::Fencing::Graceful,
+            crate::sharding::ShardMembership::DirectProbes,
+            crate::sharding::capacity::Installation {
+                layout,
+                lifecycle,
+                policy,
+                budget: self.shard_budget.clone(),
+            },
+        )
+    }
+
     /// Install a family with independent placement, capacity and idle retirement settings.
     pub fn install_shards_with_options(
         &self,
@@ -369,7 +411,7 @@ impl RunningNode {
     ) -> parrot_api::types::BoxedFuture<'_, Result<crate::sharding::ShardRouter, NodeError>> {
         self.install_shard_host(
             config,
-            factory,
+            crate::sharding::ShardEntityFactory::Actor(factory),
             crate::sharding::fence::Fencing::Graceful,
             crate::sharding::ShardMembership::DirectProbes,
             crate::sharding::capacity::Installation {
@@ -437,7 +479,7 @@ impl RunningNode {
         let layout = crate::sharding::PartitionLayout::direct(config.name.clone());
         self.install_shard_host(
             config,
-            factory,
+            crate::sharding::ShardEntityFactory::Actor(factory),
             fencing,
             membership,
             crate::sharding::capacity::Installation {
@@ -452,7 +494,7 @@ impl RunningNode {
     fn install_shard_host(
         &self,
         config: crate::sharding::ShardConfig,
-        factory: crate::sharding::ShardFactory,
+        factory: crate::sharding::ShardEntityFactory,
         fencing: crate::sharding::fence::Fencing,
         membership: crate::sharding::ShardMembership,
         installation: crate::sharding::capacity::Installation,

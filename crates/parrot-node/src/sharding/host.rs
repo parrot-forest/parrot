@@ -37,12 +37,17 @@ impl EntityCommand {
 }
 #[derive(Clone)]
 pub(super) struct Cell {
-    actor: Arc<Owned<BoxedActorRef>>,
+    target: CellTarget,
     sender: mpsc::Sender<Queued>,
     idle: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     recycle: Arc<OnceLock<OwnershipRecord>>,
     active: Arc<AtomicUsize>,
+}
+#[derive(Clone)]
+enum CellTarget {
+    Actor(Arc<Owned<BoxedActorRef>>),
+    Memory(Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>),
 }
 impl Cell {
     fn enqueue(&self, command: EntityCommand) {
@@ -81,7 +86,16 @@ impl Cell {
             response.finish(Ok(()))?;
         }
         if close || exit {
-            stop_for_owned_cleanup(self.actor.get().as_ref()).await?;
+            match &self.target {
+                CellTarget::Actor(actor) => {
+                    stop_for_owned_cleanup(actor.get().as_ref()).await?;
+                }
+                CellTarget::Memory(handle) => {
+                    if let Some(handle) = handle.lock().await.take() {
+                        handle.await.map_err(|_| ActorError::Stopped)?;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -99,7 +113,7 @@ pub(super) struct Host {
     pub(super) node: String,
     pub(super) prefix: String,
     pub(super) authority: OwnershipClusterClient,
-    pub(super) factory: Owned<ShardFactory>,
+    pub(super) factory: Owned<ShardEntityFactory>,
     pub(super) placement: Arc<RwLock<Placement>>,
     pub(super) entities: HashMap<String, Entry>,
     pub(super) limit: usize,
@@ -138,7 +152,9 @@ impl Host {
                 let idle = idle.ok_or_else(|| error("shard entity capacity exhausted"))?;
                 self.entities[&idle].cell.control(false, true).await?;
                 let removed = self.entities.remove(&idle).unwrap();
-                self.bucket_loads[removed.bucket] -= 1;
+                if self.bucket_loads[removed.bucket] > 0 {
+                    self.bucket_loads[removed.bucket] -= 1;
+                }
             }
             let (sender, receiver) = mpsc::channel(self.queue_capacity);
             let idle = Arc::new(AtomicBool::new(false));
@@ -154,6 +170,55 @@ impl Host {
                         replace: proof.holder.is_some(),
                     },
                 );
+            }
+            if matches!(self.factory.get(), ShardEntityFactory::Memory(_)) {
+                let handle = Arc::new(tokio::sync::Mutex::new(None));
+                let runner = MemoryRunner {
+                    idle_index: self.idle_index.clone(),
+                    key: key.into(),
+                    core: EntityHost {
+                        lifecycle: self.accounting.as_ref().map(|(b, name)| {
+                            Arc::new(capacity::Lifecycle::new(b.clone(), name.clone()))
+                        }),
+                        recycle: recycle.clone(),
+                        observed_pulse: None,
+                        placement: self.placement.clone(),
+                        fencing: self.fencing.clone(),
+                        node: self.node.clone(),
+                        prefix: self.prefix.clone(),
+                        authority: self.authority.clone(),
+                        factory: Owned::new(self.factory.get().clone()),
+                        entities,
+                        limit: 1,
+                        timeout: self.timeout,
+                        authority_slots: self.authority_slots.clone(),
+                        release_turn: self.release_turn.clone(),
+                    },
+                    receiver,
+                    idle: idle.clone(),
+                    exited: exited.clone(),
+                };
+                *handle.lock().await = Some(tokio::spawn(runner.run()));
+                if self.bucket_loads.is_empty() {
+                    self.bucket_loads.push(0);
+                }
+                self.entities.insert(
+                    key.into(),
+                    Entry {
+                        cell: Cell {
+                            target: CellTarget::Memory(handle),
+                            sender,
+                            idle,
+                            exited,
+                            recycle,
+                            active: Arc::new(AtomicUsize::new(0)),
+                        },
+                        retiring: false,
+                        deferred: None,
+                        bucket: 0,
+                    },
+                );
+                return Ok(self.entities.get_mut(key).expect("admitted memory cell"));
             }
             let actor = EntityWorker {
                 idle_index: self.idle_index.clone(),
@@ -218,7 +283,7 @@ impl Host {
             let mut created = receiver_reply.await.map_err(|_| ActorError::Stopped)?;
             let actor = Owned::new(created.take()?);
             let cell = Cell {
-                actor: Arc::new(actor),
+                target: CellTarget::Actor(Arc::new(actor)),
                 sender,
                 idle,
                 exited,
@@ -239,7 +304,10 @@ impl Host {
             }
             // The queue loop outlives this request; each item restores its own context.
             trace::scope(None, async {
-                resolve(call(|| cell.actor.get().deliver(Box::new(())))?).await
+                let CellTarget::Actor(actor) = &cell.target else {
+                    unreachable!("actor cell target")
+                };
+                resolve(call(|| actor.get().deliver(Box::new(())))?).await
             })
             .await?;
         }
@@ -377,6 +445,94 @@ impl Actor for Bucket {
         })
     }
 }
+
+/// Runs a managed in-memory entity on a bounded Tokio task. It deliberately
+/// does not implement `Actor`, so the entity consumes no runtime registry slot
+/// or child-supervisor slot. The host still owns its queue and generation.
+struct MemoryRunner {
+    idle_index: Option<Arc<IdleIndex>>,
+    key: String,
+    core: EntityHost,
+    receiver: mpsc::Receiver<Queued>,
+    idle: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
+}
+impl MemoryRunner {
+    async fn run(mut self) {
+        let mut last_idle = None;
+        while let Some(queued) = self.receiver.recv().await {
+            if let (Some(index), Some(item)) = (&self.idle_index, last_idle.take()) {
+                index.remove(&item);
+            }
+            let exit = trace::scope(queued.context, async {
+                match queued.command {
+                    EntityCommand::Work(mut work) => {
+                        if let Some(charge) = &work.charge {
+                            charge.dispatch();
+                        }
+                        if !matches!(
+                            self.core.entities.get(&self.key),
+                            Some(Entity::Active { .. } | Entity::Retiring { .. })
+                        ) {
+                            self.core.phase(Some(capacity::Phase::Activating));
+                        }
+                        let result = self.core.work(&self.key, &mut work.message, None).await;
+                        match self.core.entities.get(&self.key) {
+                            Some(Entity::Active { .. }) => {}
+                            Some(Entity::Retiring { .. }) => {
+                                self.core.phase(Some(capacity::Phase::Draining))
+                            }
+                            Some(_) => self.core.phase(Some(capacity::Phase::Unresolved)),
+                            None => self.core.phase(None),
+                        }
+                        self.idle.store(
+                            self.core.entities.is_empty()
+                                && self.core.recycle.get().is_none_or(|r| r.holder.is_none()),
+                            Ordering::Release,
+                        );
+                        work.complete(result);
+                        if let Some(index) = &self.idle_index {
+                            if matches!(
+                                self.core.entities.get(&self.key),
+                                Some(Entity::Active { .. })
+                            ) {
+                                last_idle = Some(index.completed(&self.key));
+                            }
+                        }
+                        false
+                    }
+                    EntityCommand::Retire(reply) => {
+                        self.core.phase(Some(capacity::Phase::Draining));
+                        let result = self.core.retire(&self.key).await;
+                        let exit = result.is_ok();
+                        if exit {
+                            self.core.phase(None);
+                            self.exited.store(true, Ordering::Release);
+                            self.idle.store(true, Ordering::Release);
+                        }
+                        reply.complete(result.map(|()| Box::new(()) as BoxedMessage));
+                        exit
+                    }
+                    EntityCommand::Exit(reply) => {
+                        if self.core.entities.is_empty() {
+                            self.exited.store(true, Ordering::Release);
+                            reply.complete(Ok(Box::new(())));
+                            true
+                        } else {
+                            reply.complete(Err(error("cannot evict an owned memory cell")));
+                            false
+                        }
+                    }
+                }
+            })
+            .await;
+            if exit {
+                break;
+            }
+        }
+    }
+}
+
 impl Actor for Host {
     type Config = Box<dyn Any + Send>;
     type Context = dyn ActorContext;
@@ -485,7 +641,10 @@ impl Actor for EntityWorker {
                             ) {
                                 self.core.phase(Some(capacity::Phase::Activating));
                             }
-                            let result = self.core.work(&self.key, &mut work.message, ctx).await;
+                            let result = self
+                                .core
+                                .work(&self.key, &mut work.message, Some(ctx))
+                                .await;
                             match self.core.entities.get(&self.key) {
                                 Some(Entity::Active { .. }) => {}
                                 Some(Entity::Retiring { .. }) => {

@@ -1,10 +1,9 @@
 use super::*;
-use parrot_node::sharding::ShardHostPolicy;
+use parrot_node::sharding::{MemoryEntity, MemoryEntityFactory, PartitionLayout, ShardHostPolicy};
 use parrot_remote::roles::directory::ownership::OwnershipCommand;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn partition_destination_matches_dispatch_and_drain() {
-    use parrot_node::sharding::PartitionLayout;
     use parrot_remote::sharding::HashRing;
     run_node_scenario(
         "concurrency::partition_destination_matches_dispatch_and_drain",
@@ -50,6 +49,107 @@ async fn partition_destination_matches_dispatch_and_drain() {
             assert_eq!(router.partition_layout(), layout);
             node.shutdown().await.unwrap();
             disposed(&events);
+            directory.close().await.unwrap();
+        },
+    )
+    .await;
+}
+
+struct ManagedCounter {
+    _entity: parrot_node::sharding::ShardEntity,
+    total: u64,
+    dropped: Arc<AtomicUsize>,
+}
+impl Drop for ManagedCounter {
+    fn drop(&mut self) {
+        self.dropped.fetch_add(1, Ordering::SeqCst);
+    }
+}
+impl MemoryEntity for ManagedCounter {
+    fn receive<'a>(
+        &'a mut self,
+        message: BoxedMessage,
+    ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
+        Box::pin(async move {
+            if message.is::<NInc>() {
+                let value = message.downcast::<NInc>().expect("checked message type");
+                self.total = self
+                    .total
+                    .checked_add(value.0)
+                    .ok_or_else(|| ActorError::MessageHandlingError("counter overflow".into()))?;
+                return Ok(Box::new(NTotal(self.total)) as BoxedMessage);
+            }
+            if message.is::<NGetTotal>() {
+                return Ok(Box::new(NTotal(self.total)) as BoxedMessage);
+            }
+            Err(ActorError::MessageHandlingError(
+                "managed counter: unhandled".into(),
+            ))
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn managed_memory_entities_are_serial_and_retire_without_actor_children() {
+    run_node_scenario(
+        "concurrency::managed_memory_entities_are_serial_and_retire_without_actor_children",
+        async {
+            let (_data, mut directory, node, routes) = isolated(30000).await;
+            let created = Arc::new(AtomicUsize::new(0));
+            let dropped = Arc::new(AtomicUsize::new(0));
+            let factory: MemoryEntityFactory = {
+                let created = created.clone();
+                let dropped = dropped.clone();
+                Arc::new(move |entity| {
+                    created.fetch_add(1, Ordering::SeqCst);
+                    Ok(Box::new(ManagedCounter {
+                        _entity: entity,
+                        total: 0,
+                        dropped: dropped.clone(),
+                    }))
+                })
+            };
+            let mut config = ShardConfig::new(
+                "managed-memory",
+                vec![NodeAddr::mem("capacity-host")],
+                "full-capacity",
+                routes,
+            );
+            config.max_entities = 8;
+            let router = node
+                .install_memory_shards_with_options(
+                    config,
+                    PartitionLayout::partitioned("managed-memory-layout", 8),
+                    factory,
+                    Default::default(),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+            let first = reference(&node, &router, "memory-key").await;
+            for value in [1, 2, 3, 4] {
+                let total = first
+                    .send_with_timeout(Box::new(NInc(value)), Some(WAIT))
+                    .await
+                    .unwrap()
+                    .downcast::<NTotal>()
+                    .unwrap();
+                assert_eq!(total.0, [1, 3, 6, 10][(value - 1) as usize]);
+            }
+            assert_eq!(created.load(Ordering::SeqCst), 1);
+            router.passivate("memory-key").await.unwrap();
+            assert_eq!(dropped.load(Ordering::SeqCst), 1);
+            let second = reference(&node, &router, "memory-key").await;
+            let total = second
+                .send_with_timeout(Box::new(NGetTotal), Some(WAIT))
+                .await
+                .unwrap()
+                .downcast::<NTotal>()
+                .unwrap();
+            assert_eq!(total.0, 0);
+            assert_eq!(created.load(Ordering::SeqCst), 2);
+            node.shutdown().await.unwrap();
+            assert_eq!(dropped.load(Ordering::SeqCst), 2);
             directory.close().await.unwrap();
         },
     )

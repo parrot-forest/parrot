@@ -1,6 +1,6 @@
 # 分片、目录与写权
 
-**锁版可用** 的入口是 `ShardHostPolicy` 的安装校验。**实验慎用** 的入口包括 `PartitionLayout` 和自动空闲钝化。生产迁移、按分区的权威组切换和故障接管仍需要宿主、Directory 与外部存储一起验证。
+**锁版可用** 的入口是 `ShardHostPolicy` 的安装校验、现有 `ShardFactory` Actor 分片和 `MemoryEntity` 的本机受管执行契约。**实验慎用** 的入口包括 `PartitionLayout`、自动空闲钝化和跨进程接管。生产迁移、按分区的权威组切换、冷恢复和故障接管仍需要宿主、Directory 与外部存储一起验证。
 
 ## 首选 Scheme 配置
 
@@ -60,6 +60,46 @@ assert_eq!(router.partition_layout().partition_count, 256);
 Serde 可直接读取同一结构的 TOML 或 JSON。启用 `parrot-node/scheme` 后，使用
 `PartitionLayout::from_sexp`、`from_scheme` 或 `from_scheme_datum` 读取原生 alist。
 当前实现先算分区，再用分区令牌选宿主。每个实体仍单独占用一条 Directory 记录。安装时只接受空组映射或所有分区都指向已配置的组。设置不同组会在发布路由前失败。所有宿主须自行核对布局版本与参数。
+
+## 受管内存实体
+
+当业务状态很轻、无需为每个键建立 Actor 注册项时，可以使用
+`RunningNode::install_memory_shards` 或
+`install_memory_shards_with_options`。`MemoryEntityFactory` 只在一个已提交的所有权代次中调用一次，返回的 `MemoryEntity` 在该键的有界队列中按顺序处理消息。它复用 Actor 分片的 Directory claim、generation、fencing、`passivate`、`close` 和成员重排语义，但业务对象运行在受管异步任务中，不占用一个 Parrot runtime child 或普通 Actor 的直接子节点名额。
+
+```rust
+use parrot_api::types::{ActorResult, BoxedFuture, BoxedMessage};
+use parrot_node::sharding::{MemoryEntity, MemoryEntityFactory, PartitionLayout};
+
+struct Counter { total: u64 }
+impl MemoryEntity for Counter {
+    fn receive<'a>(
+        &'a mut self,
+        message: BoxedMessage,
+    ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
+        Box::pin(async move {
+            let value = message.downcast::<u64>().map_err(|_| {
+                parrot_api::errors::ActorError::MessageHandlingError("counter input".into())
+            })?;
+            self.total += *value;
+            Ok(Box::new(self.total) as BoxedMessage)
+        })
+    }
+}
+
+let factory: MemoryEntityFactory = std::sync::Arc::new(|_entity| {
+    Ok(Box::new(Counter { total: 0 }))
+});
+let router = node.install_memory_shards_with_options(
+    config,
+    PartitionLayout::partitioned("orders", 256),
+    factory,
+    policy,
+    Default::default(),
+).await?;
+```
+
+同一键只允许一个活动代次，消息按键串行，不同键由不同的受管任务并发推进。`MemoryEntity::stop` 可释放业务资源，失败会阻止该代完成退役。业务状态不会因为进程退出自动恢复，需在处理期间通过 `ShardEntity::write_value` 或应用自己的 Durable Store 保存。跨进程单次加载、迁移和外部效果 fencing 仍按实验范围验证，不能把本机场景测试当作生产接管证明。
 
 ## 按族开启空闲钝化
 

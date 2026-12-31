@@ -14,7 +14,7 @@ use parrot_node::{
     configuration::NodeSettings,
     runtime::RunningNode,
     sharding::{ShardConfig, ShardEntity, ShardFactory, ShardRouter},
-    NEcho, NEchoed, NGet, NGetTotal, NGot, NPut, NSlowEcho, NTotal,
+    NEcho, NEchoed, NGet, NGetTotal, NGot, NInc, NPut, NSlowEcho, NTotal,
 };
 use parrot_remote::{
     raft::Role,

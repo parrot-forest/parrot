@@ -27,6 +27,9 @@ impl<T> Owned<T> {
     pub(crate) fn get(&self) -> &T {
         self.0.as_ref().expect("owned shard input")
     }
+    pub(crate) fn get_mut(&mut self) -> &mut T {
+        self.0.as_mut().expect("owned shard input")
+    }
     pub(crate) fn take(&mut self) -> T {
         self.0.take().expect("owned shard input")
     }
