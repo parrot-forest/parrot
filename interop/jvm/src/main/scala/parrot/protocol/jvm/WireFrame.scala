@@ -13,7 +13,13 @@ import io.netty.buffer.{ByteBuf, Unpooled}
   * frame_len = 28B 定长 + path/key/payload（不含自身 4B 前缀）。
   */
 object WireFrame {
-  val PROTOCOL_VERSION: Byte = 0x01
+  /** Override only for compatibility fixtures. Production defaults to Wire v1. */
+  val PROTOCOL_VERSION: Byte = sys.props
+    .get("parrot.wire.version")
+    .flatMap(value => scala.util.Try(value.toInt).toOption)
+    .filter(value => value >= 0 && value <= 255)
+    .map(_.toByte)
+    .getOrElse(0x01.toByte)
   val MAX_FRAME_LEN = 16 * 1024 * 1024
   val BODY_FIXED_OVERHEAD = 28 // includes both path_len and key_len
 

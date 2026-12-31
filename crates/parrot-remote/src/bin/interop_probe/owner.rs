@@ -40,6 +40,7 @@ pub struct GatewaySpec {
 /// probe after this function proves link replacement rather than construction
 /// of a fresh client. Passing port zero requests a fresh ephemeral endpoint,
 /// which avoids relying on OS-specific TIME_WAIT reuse rules.
+#[allow(dead_code)]
 pub async fn restart(
     current: &mut Gateway,
     mut spec: GatewaySpec,

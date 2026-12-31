@@ -311,6 +311,53 @@ async fn exercise_reconnected(
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn exercise_version_mismatch(
+    client: &Arc<RemoteActorSystem>,
+    current: &mut owner::Gateway,
+    spec: &owner::GatewaySpec,
+    startup: Duration,
+) -> Result<owner::Gateway> {
+    current.retire().await.map_err(|error| {
+        format!("normal gateway retirement before version probe failed: {error}")
+    })?;
+
+    let mut incompatible_spec = spec.clone();
+    incompatible_spec.command.push("wire-version=2".into());
+    let mut incompatible = owner::Gateway::spawn(incompatible_spec, startup)
+        .map_err(|error| format!("incompatible gateway spawn failed: {error}"))?;
+    let incompatible_port = incompatible
+        .ready()
+        .await
+        .map_err(|error| format!("incompatible gateway readiness failed: {error}"))?;
+    let attempt = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.connect(&parrot_remote::NodeAddr::tcp(
+            "jvm-gw-1",
+            std::net::SocketAddr::from(([127, 0, 0, 1], incompatible_port)),
+        )),
+    )
+    .await
+    .map_err(|_| "Wire v2 handshake was not rejected before the deadline")?;
+    if attempt.is_ok() {
+        let _ = incompatible.retire().await;
+        return Err("Rust Wire v1 client accepted an incompatible Wire v2 peer".into());
+    }
+    incompatible
+        .retire()
+        .await
+        .map_err(|error| format!("incompatible gateway retirement failed: {error}"))?;
+
+    let mut replacement = owner::Gateway::spawn(spec.clone(), startup)
+        .map_err(|error| format!("normal gateway respawn failed: {error}"))?;
+    replacement
+        .ready()
+        .await
+        .map_err(|error| format!("normal gateway respawn readiness failed: {error}"))?;
+    println!("JVM mixed-version gate: Wire v2 rejected, normal v1 respawn ready PASS");
+    Ok(replacement)
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 async fn run() -> Result<()> {
     Err("verified gateway process ownership requires Linux or macOS".into())
@@ -362,9 +409,13 @@ async fn run() -> Result<()> {
                         match echo {
                             Err(error) => Err(error),
                             Ok(echo) => {
-                                let restarted =
-                                    owner::restart(&mut gateway, spec.clone(), 0, options.startup)
-                                        .await;
+                                let restarted = exercise_version_mismatch(
+                                    &client,
+                                    &mut gateway,
+                                    &spec,
+                                    options.startup,
+                                )
+                                .await;
                                 match restarted {
                                     Ok(replacement) => {
                                         gateway = replacement;

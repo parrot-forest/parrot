@@ -70,6 +70,11 @@ object ParrotGatewayMain {
     //   [port, parrot=h:p]  —— 注册模式（主动拨号 parrot 应用并驻留）
     //   [port, idle]        —— 被动 + idle 秒超时
     val port = if (args.length > 0) args(0).toInt else 0
+    args.find(_.startsWith("wire-version=")).foreach { value =>
+      val version = value.stripPrefix("wire-version=").toInt
+      require(version >= 0 && version <= 255, "wire version must fit in one byte")
+      System.setProperty("parrot.wire.version", version.toString)
+    }
     val parrotReg = args.find(_.startsWith("parrot=")).map(_.stripPrefix("parrot="))
     // R1：node_id 可注入（业务网关删除后通用化——lab 场景自报 jvm-search-1
     // 等语义名；缺省 jvm-gw-1）

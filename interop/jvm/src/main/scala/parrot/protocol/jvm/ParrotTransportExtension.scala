@@ -452,7 +452,7 @@ class ParrotServerHandler(
           val peer = readHandshake(ctx, msg.payload, acknowledgement = false)
           negotiating = true
           ctx.writeAndFlush(
-            WireFrame.Frame(1, FrameType.HANDSHAKE_ACK, 0, 0, 0, 8, "", "", WireFrame.handshakeAckBody(nodeId, gatewayCapabilities))
+            WireFrame.Frame(WireFrame.PROTOCOL_VERSION, FrameType.HANDSHAKE_ACK, 0, 0, 0, 8, "", "", WireFrame.handshakeAckBody(nodeId, gatewayCapabilities))
           ).addListener { (result: io.netty.channel.ChannelFuture) =>
             if (result.isSuccess && !WireConnection.isTerminal(ctx)) {
               // ACK is a handshake frame and uses the global bound. Both
@@ -477,14 +477,14 @@ class ParrotServerHandler(
         val (replyTo, realPayload) = if (delivery) ("", payload) else WireFrame.splitReplyTo(payload) match {
           case Some(value) => value
           case None =>
-            writeResponse(ctx)(WireFrame.Frame(1, FrameType.REPLY_ERR, 0, msg.correlationId, 0, 8, "", "",
+          writeResponse(ctx)(WireFrame.Frame(WireFrame.PROTOCOL_VERSION, FrameType.REPLY_ERR, 0, msg.correlationId, 0, 8, "", "",
               WireFrame.encodeErrPayload(WireFrame.ErrCode.ProtocolViolation, "invalid ASK reply_to prefix")))
             return
         }
         val cid = msg.correlationId
         val policy = ctx.channel().attr(GatewayTls.Policy).get()
         if (policy != null && !policy.permitsActor(akkaPath, authenticatedPeer, msg.hopCount)) {
-          writeResponse(ctx)(WireFrame.Frame(1, FrameType.REPLY_ERR, 0, cid, 0, 8, replyTo, "",
+          writeResponse(ctx)(WireFrame.Frame(WireFrame.PROTOCOL_VERSION, FrameType.REPLY_ERR, 0, cid, 0, 8, replyTo, "",
             WireFrame.encodeErrPayload(WireFrame.ErrCode.Forbidden, "actor access denied")))
           return
         }
@@ -492,14 +492,14 @@ class ParrotServerHandler(
         val weight = realPayload.length.toLong + 2L * (akkaPath.length.toLong + key.length + replyTo.length) + parent.fold(0)(_ => 25)
         asks.acquire(cid, weight) match {
           case Left(GatewayAskBudget.Overloaded) =>
-            writeResponse(ctx)(WireFrame.Frame(1, FrameType.REPLY_ERR, 0, cid, 0, 8, replyTo, "",
+          writeResponse(ctx)(WireFrame.Frame(WireFrame.PROTOCOL_VERSION, FrameType.REPLY_ERR, 0, cid, 0, 8, replyTo, "",
               WireFrame.encodeErrPayload(WireFrame.ErrCode.Overloaded, "gateway ASK capacity exhausted")))
           case Left(_) => WireConnection.close(ctx)
           case Right(ticket) =>
             // Do not capture msg: it may own an inbound ByteBuf or a second copy
             // of the request. Terminal callbacks need only the receipt metadata.
             def failed(error: Throwable): Unit = ticket.complete {
-              writeResponse(ctx)(WireFrame.Frame(1, FrameType.REPLY_ERR, 0, cid, 0, 8, replyTo, "",
+          writeResponse(ctx)(WireFrame.Frame(WireFrame.PROTOCOL_VERSION, FrameType.REPLY_ERR, 0, cid, 0, 8, replyTo, "",
                 WireFrame.encodeErrPayload(WireFrame.ErrCode.Timeout,
                   Option(error.getMessage).getOrElse("ask failed"))))
             }
@@ -510,10 +510,10 @@ class ParrotServerHandler(
               )(ParrotServerHandler.askTimeout, scheduler)
               future.onComplete {
                 case Success(Replied(_, responseKey, payload)) => ticket.complete {
-                  writeResponse(ctx)(WireFrame.Frame(1, FrameType.REPLY, 0, cid, 0, 8, replyTo, responseKey, payload))
+                  writeResponse(ctx)(WireFrame.Frame(WireFrame.PROTOCOL_VERSION, FrameType.REPLY, 0, cid, 0, 8, replyTo, responseKey, payload))
                 }
                 case Success(ReplyErr(_, code, detail)) => ticket.complete {
-                  writeResponse(ctx)(WireFrame.Frame(1, FrameType.REPLY_ERR, 0, cid, 0, 8, replyTo, "",
+                  writeResponse(ctx)(WireFrame.Frame(WireFrame.PROTOCOL_VERSION, FrameType.REPLY_ERR, 0, cid, 0, 8, replyTo, "",
                     WireFrame.encodeErrPayload(code, detail)))
                 }
                 case Failure(error) => failed(error)
@@ -534,7 +534,7 @@ class ParrotServerHandler(
           )
         )
       case FrameType.HEARTBEAT =>
-        writeResponse(ctx)(WireFrame.Frame(1, FrameType.HEARTBEAT_ACK, 0, 0, 0, 8, "", "", Array.emptyByteArray))
+        writeResponse(ctx)(WireFrame.Frame(WireFrame.PROTOCOL_VERSION, FrameType.HEARTBEAT_ACK, 0, 0, 0, 8, "", "", Array.emptyByteArray))
       case FrameType.SYSTEM_EVENT =>
         // B5（DEV_09）：admin-v2（tag 0x03）→ AdminPort 执行回 0x04 回执帧；
         // 其它 tag（gossip 等）吞帧不断连（与 ray/erl 方言一致）。
@@ -542,7 +542,7 @@ class ParrotServerHandler(
         if (payload.nonEmpty && (payload(0) & 0xFF) == AdminV2Codec.TagAdminCmdV2) {
           val policy = ctx.channel().attr(GatewayTls.Policy).get()
           if (policy != null && (msg.hopCount != 0 || !policy.permitsAdmin(authenticatedPeer))) {
-            writeResponse(ctx)(WireFrame.Frame(1, FrameType.SYSTEM_EVENT, 0, msg.correlationId, 0, 8, msg.path, "",
+        writeResponse(ctx)(WireFrame.Frame(WireFrame.PROTOCOL_VERSION, FrameType.SYSTEM_EVENT, 0, msg.correlationId, 0, 8, msg.path, "",
               AdminV2Codec.encodeReply(AdminV2Codec.AdminReplyV2.Failed(
                 msg.correlationId, WireFrame.ErrCode.Forbidden, "administrator access denied"))))
             return
@@ -560,7 +560,7 @@ class ParrotServerHandler(
                 override def send(cid: Long, replyTo: String, out: Array[Byte]): Unit = {
                   if (completed.compareAndSet(false, true))
                     writeResponse(ctx)(
-                      WireFrame.Frame(1, FrameType.SYSTEM_EVENT, 0, requestCid, 0, 8, requestPath, "", out)
+                      WireFrame.Frame(WireFrame.PROTOCOL_VERSION, FrameType.SYSTEM_EVENT, 0, requestCid, 0, 8, requestPath, "", out)
                     )
                 }
               }
@@ -681,7 +681,7 @@ final class ParrotClientHandler(
   private def sendHello(ctx: ChannelHandlerContext): Unit = {
     // 客户端侧握手：主动发 HANDSHAKE，等对端 ACK（channelRead 覆盖分支处理）
     ctx.writeAndFlush(
-      WireFrame.Frame(1, WireFrame.FrameType.HANDSHAKE, 0, 1, 0, 8, "", "__handshake__",
+      WireFrame.Frame(WireFrame.PROTOCOL_VERSION, WireFrame.FrameType.HANDSHAKE, 0, 1, 0, 8, "", "__handshake__",
         WireFrame.handshakeBody(nodeId, gatewayCapabilities))
     ).addListener { (result: io.netty.channel.ChannelFuture) => if (!result.isSuccess) WireConnection.close(ctx); () }
   }
