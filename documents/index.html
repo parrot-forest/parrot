@@ -1810,10 +1810,13 @@ target.partition_count = <span class="hljs-number">256</span>;
 <span class="hljs-built_in">assert_eq!</span>(complete.phase, ShardMigrationPhase::Complete);</code></pre></div><p>需要控制器重启恢复时，可使用 <code>ShardMigrationController</code> 配合注入的
 <code>ShardMigrationStore</code>。<code>FileShardMigrationStore</code> 提供临时文件写入、<code>fsync</code> 和原子 rename，
 适合单控制器或开发环境。生产环境应实现同一 trait 接入已有 Durable/控制服务，保存计划、键
-游标、快照摘要、未决操作和回退结果。恢复时只有当前布局仍是 source，或已经完整等于 target，
-控制器才会继续，介于两者之间的状态会返回错误并保留人工对账。</p>
-<p>这是当前的锁版可用控制面 API。它提供版本和排空围栏，不替代业务状态复制、外部效果对账
-或多 Directory 权威组切换，生产使用仍需通过双进程故障验收。</p>
+游标、快照摘要、未决操作和回退结果。<code>ShardMigrationPlan::plan_revision</code> 随阶段、游标和
+终态变化单调递增，控制器用 <code>ShardMigrationStore::compare_and_save</code> 拒绝旧控制器覆盖新阶段。
+File store 只在同一进程的克隆之间提供这个比较写入保护，跨进程生产后端必须在数据库或控制
+服务事务中实现原子 CAS 和 fencing token。恢复时只有当前布局仍是 source，或已经完整等于
+target，控制器才会继续，介于两者之间的状态会返回错误并保留人工对账。</p>
+<p>这是当前的锁版可用控制面 API。它提供阶段版本、比较写入和排空围栏，不替代业务状态复制、
+外部效果对账、跨进程 CAS/fencing 或多 Directory 权威组切换，生产使用仍需通过双进程故障验收。</p>
 <p><a href="../crates/parrot-node/examples/sharded_register.rs">分片寄存器</a> · <a href="../crates/parrot-remote/examples/directory_read.rs">目录读</a> · <a href="../crates/parrot-remote/examples/durable_directory.rs">持久目录</a> · <a href="../deploy/postgres-shards/001_fence.sql">围栏 SQL</a></p>
 <h2>目录、分区和写权</h2>
 <p>Directory 负责发现和代次，PartitionLayout 负责逻辑键到分区的稳定映射，目标存储负责真正的写权。成员健康和路由缓存都不能代替数据库或业务存储的 fencing。</p>
@@ -2924,7 +2927,7 @@ python3 scripts/check_r5_release_gates.py --root .</code></pre></div><p>归档�
 <p>跨语言错误记录 request_id、operation_id、协议版本和目标语言。收到未知消息时拒绝并保留原始摘要，不猜测默认字段。兼容转换放在边界 adapter。</p>
 </template>
 <template id="page-stability" data-title="API 稳定性与使用分级" data-group="API 使用指南" data-source="api/stability.md"><h1>API 稳定性与使用分级</h1>
-<p>这张表是给应用负责人做依赖决策用的。它不把“公开导出”直接等同于“生产承诺”，而是同时检查门面、消费者、持久数据兼容和故障语义。版本基线为 <code>0.1.x</code>，源码库存绑定到 <code>cf9aa50af73018801fbb0489ee64ca19704b98a8</code>。</p>
+<p>这张表是给应用负责人做依赖决策用的。它不把“公开导出”直接等同于“生产承诺”，而是同时检查门面、消费者、持久数据兼容和故障语义。版本基线为 <code>0.1.x</code>，源码库存绑定到 <code>3a7f43f18f0aed051ab82029c46dbd408ea70d39</code>。</p>
 <h2>分级</h2>
 <div class="table"><table>
 <thead>
@@ -4787,6 +4790,15 @@ rg <span class="hljs-string">&#x27;parrot_(orchestration|workflow|decision|agent
 <h2>迁移阶段的运行规则</h2>
 <p>准备阶段只读并生成清单。双读阶段新程序能读旧数据，但继续由旧程序写。双写阶段新程序写新字段，同时保留旧程序所需字段。切换阶段停止旧写者，让新程序独占。退休阶段删除旧读写路径。</p>
 <p>每个阶段都有回滚动作。准备阶段撤销发布即可，双读阶段停止新程序即可，双写阶段需要保证两份写入一致，切换阶段要保护已经派发的 operation，退休阶段不能再轻易回滚。</p>
+<h3>分片迁移 journal 的 CAS</h3>
+<p>分片布局迁移的 journal 不能只做最后写入者获胜。<code>ShardMigrationPlan::plan_revision</code> 是与布局
+revision 分离的单调序号，阶段、键游标或终态变化都会推进它。控制器提交下一阶段时携带完整的
+旧计划，<code>ShardMigrationStore::compare_and_save</code> 只有在持久 journal 仍与旧计划完全一致时才写入。
+旧控制器会收到明确的 stale 错误，不能继续覆盖新控制器的阶段。</p>
+<p><code>FileShardMigrationStore</code> 的 CAS 只保护同一进程内共享的 store clone，适合单控制器和开发环境。
+生产后端需要把比较和写入放进同一个数据库或控制服务事务，并绑定 owner、lease 和 fencing token。
+路由切换与 journal 提交之间仍可能出现进程中断，恢复器必须依据当前布局和持久阶段重试幂等操作，
+不能把超时直接解释成迁移失败或再次创建第二个计划。</p>
 <h2>运行身份的处理</h2>
 <p>迁移工具不要改变 run_id、step_id、operation_id 或 event_id。改变这些身份会让回执和去重失效。如果需要生成一个迁移动作，使用新的 command_id，并在审计中引用原运行。</p>
 <p>旧运行使用旧 flow_version。迁移后的运行使用新 flow_version。二者的输出可以通过适配器映射，但不能让一个版本的检查点伪装成另一个版本。</p>
