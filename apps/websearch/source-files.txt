@@ -407,6 +407,10 @@
 644 crates/parrot-decision/parrot-decision-core/src/lib.rs
 644 crates/parrot-decision/parrot-decision-core/src/publication.rs
 644 crates/parrot-decision/parrot-decision-runtime/Cargo.toml
+644 crates/parrot-decision/parrot-decision-runtime/src/audit_archive.rs
+644 crates/parrot-decision/parrot-decision-runtime/src/audit_archive/postgres.rs
+644 crates/parrot-decision/parrot-decision-runtime/src/audit_archive/subscription.rs
+644 crates/parrot-decision/parrot-decision-runtime/src/audit_archive/tests.rs
 644 crates/parrot-decision/parrot-decision-runtime/src/durable_audit.rs
 644 crates/parrot-decision/parrot-decision-runtime/src/durable_temporal.rs
 644 crates/parrot-decision/parrot-decision-runtime/src/lib.rs
@@ -439,6 +443,8 @@
 644 crates/parrot-fsm/parrot-fsm/src/lib.rs
 644 crates/parrot-node/Cargo.toml
 644 crates/parrot-node/builtin_app.toml
+644 crates/parrot-node/examples/shard-policy.sexp
+644 crates/parrot-node/examples/shard-policy.ss
 644 crates/parrot-node/examples/sharded_register.rs
 644 crates/parrot-node/examples/support/register_placement.rs
 644 crates/parrot-node/src/bin/parrot-membership.rs
@@ -463,9 +469,20 @@
 644 crates/parrot-node/src/native.rs
 644 crates/parrot-node/src/runtime.rs
 644 crates/parrot-node/src/sharding.rs
+644 crates/parrot-node/src/sharding/capacity.rs
+644 crates/parrot-node/src/sharding/capacity/observed.rs
 644 crates/parrot-node/src/sharding/fence.rs
 644 crates/parrot-node/src/sharding/host.rs
+644 crates/parrot-node/src/sharding/host/idle.rs
+644 crates/parrot-node/src/sharding/layout.rs
+644 crates/parrot-node/src/sharding/lifecycle.rs
 644 crates/parrot-node/src/sharding/owned.rs
+644 crates/parrot-node/src/sharding/policy.rs
+644 crates/parrot-node/src/sharding/policy/scheme.rs
+644 crates/parrot-node/src/sharding/postgres.rs
+644 crates/parrot-node/src/sharding/postgres/admission.rs
+644 crates/parrot-node/src/sharding/postgres/effects.rs
+644 crates/parrot-node/src/sharding/postgres/tests.rs
 644 crates/parrot-node/src/sharding/reachability.rs
 644 crates/parrot-node/src/singleton.rs
 644 crates/parrot-node/src/singleton/journal.rs
@@ -516,6 +533,7 @@
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/postgres/retention.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/postgres/retention/payload.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/postgres/schema_deployment.rs
+644 crates/parrot-orchestration/parrot-orchestration-durable/src/postgres/schema_deployment/grant.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/postgres/start_queue.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/postgres/supervisor.rs
 644 crates/parrot-orchestration/parrot-orchestration-durable/src/postgres/supervisor/applications.rs
@@ -548,6 +566,9 @@
 644 crates/parrot-orchestration/parrot-orchestration-fsm-adapter/src/temporal_machine.rs
 644 crates/parrot-orchestration/parrot-orchestration-fsm-adapter/src/temporal_tests.rs
 644 crates/parrot-orchestration/parrot-orchestration-parrot-adapter/Cargo.toml
+644 crates/parrot-orchestration/parrot-orchestration-parrot-adapter/src/attempt.rs
+644 crates/parrot-orchestration/parrot-orchestration-parrot-adapter/src/attempt/client.rs
+644 crates/parrot-orchestration/parrot-orchestration-parrot-adapter/src/deadline.rs
 644 crates/parrot-orchestration/parrot-orchestration-parrot-adapter/src/lib.rs
 644 crates/parrot-orchestration/parrot-orchestration-parrot-adapter/src/managed.rs
 644 crates/parrot-orchestration/parrot-orchestration-parrot-adapter/src/profile.rs
@@ -597,6 +618,7 @@
 644 crates/parrot-orchestration/parrot-orchestration-scheme-adapter/src/graph.rs
 644 crates/parrot-orchestration/parrot-orchestration-scheme-adapter/src/lib.rs
 644 crates/parrot-orchestration/parrot-orchestration-scheme-adapter/src/native.rs
+644 crates/parrot-orchestration/parrot-orchestration-scheme-adapter/src/receipts.rs
 644 crates/parrot-orchestration/parrot-orchestration-scheme-adapter/src/schema.rs
 644 crates/parrot-orchestration/parrot-orchestration-scheme-adapter/src/subscription.rs
 644 crates/parrot-orchestration/parrot-orchestration-scheme-api/Cargo.toml
@@ -618,6 +640,7 @@
 644 crates/parrot-remote/src/admin_pending.rs
 644 crates/parrot-remote/src/admin_pending/notification_contracts.rs
 644 crates/parrot-remote/src/admin_v2.rs
+644 crates/parrot-remote/src/ask_budget.rs
 644 crates/parrot-remote/src/bin/dump_vectors.rs
 644 crates/parrot-remote/src/bin/interop_erl.rs
 644 crates/parrot-remote/src/bin/interop_matrix.rs
@@ -740,6 +763,8 @@
 644 crates/parrot-remote/src/roles/directory/client.rs
 644 crates/parrot-remote/src/roles/directory/command.rs
 644 crates/parrot-remote/src/roles/directory/durable.rs
+644 crates/parrot-remote/src/roles/directory/durable/capacity.rs
+644 crates/parrot-remote/src/roles/directory/durable/capacity/tests.rs
 644 crates/parrot-remote/src/roles/directory/durable/legacy_capacity.rs
 644 crates/parrot-remote/src/roles/directory/durable/shard_takeover.rs
 644 crates/parrot-remote/src/roles/directory/durable/window_capacity.rs
@@ -1501,6 +1526,8 @@
 644 interop/scheme/src/component.rs
 644 interop/scheme/src/config_dsl.rs
 644 interop/scheme/src/contract.rs
+644 interop/scheme/src/controls.rs
+644 interop/scheme/src/controls/spawn.rs
 644 interop/scheme/src/datum_bridge.rs
 644 interop/scheme/src/drain.rs
 644 interop/scheme/src/entry.rs
@@ -1510,9 +1537,11 @@
 644 interop/scheme/src/lib.rs
 644 interop/scheme/src/library.rs
 644 interop/scheme/src/metrics.rs
+644 interop/scheme/src/program_cache.rs
 644 interop/scheme/src/resident.rs
 644 interop/scheme/src/runtime.rs
 644 interop/scheme/src/value.rs
+644 interop/scheme/tests/actor_controls.rs
 644 interop/scheme/tests/admission.rs
 644 interop/scheme/tests/authority.rs
 644 interop/scheme/tests/boundary_and_fuzz.rs
@@ -1532,7 +1561,10 @@
 644 interop/scheme/tests/protocol_and_eval_phase5.rs
 644 interop/scheme/tests/real_parrot_actors.rs
 644 interop/scheme/tests/remote_wire_interop.rs
+644 interop/scheme/tests/resident_deadline.rs
+644 interop/scheme/tests/resource_limits.rs
 644 interop/scheme/tests/schema.rs
+644 interop/scheme/tests/system_control.rs
 644 interop/scheme/tests/unified_phase4.rs
 644 parrot.toml.example
 644 rust-toolchain.toml
