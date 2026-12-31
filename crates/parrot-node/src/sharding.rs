@@ -7,6 +7,7 @@ pub(crate) mod fence;
 mod host;
 mod layout;
 mod lifecycle;
+mod migration;
 pub(crate) mod owned;
 #[cfg(feature = "postgres")]
 pub mod postgres;
@@ -68,6 +69,7 @@ pub use capacity::{
 mod policy;
 pub use layout::{PartitionHashAlgorithm, PartitionKeyCodec, PartitionLayout, PartitionMode};
 pub use lifecycle::ShardLifecyclePolicy;
+pub use migration::{ShardMigrationPhase, ShardMigrationPlan};
 pub use policy::ShardHostPolicy;
 
 /// Operator-owned routing and resource limits. Members are exact authenticated
@@ -327,6 +329,10 @@ impl Placement {
     fn route(&self, key: &str) -> Option<NodeAddr> {
         self.routes.get(self.destination(key)?).cloned()
     }
+
+    fn members(&self) -> Vec<NodeAddr> {
+        self.routes.values().cloned().collect()
+    }
 }
 
 struct Reply {
@@ -478,6 +484,57 @@ impl ShardRouter {
         self.0
             .control(|tx| Command::Rebalance(replacement, tx), false)
             .await
+    }
+
+    /// Prepare a versioned layout migration without changing routing.  Persist
+    /// the returned plan in the application's control plane before applying it.
+    pub fn prepare_layout_migration(
+        &self,
+        target: PartitionLayout,
+    ) -> ActorResult<ShardMigrationPlan> {
+        ShardMigrationPlan::new(self.0.name.clone(), self.partition_layout(), target)
+    }
+
+    /// Apply a previously prepared layout migration.  The source revision is
+    /// checked again under the control lock, so a stale plan cannot overwrite
+    /// a newer operator decision.  The existing rebalance path drains moved
+    /// entities before this call returns, and the returned plan is `Complete`
+    /// only after that receipt is received.
+    pub async fn apply_layout_migration(
+        &self,
+        mut plan: ShardMigrationPlan,
+    ) -> ActorResult<ShardMigrationPlan> {
+        plan.validate()?;
+        if plan.family != self.0.name {
+            return Err(error("shard migration family does not match router"));
+        }
+        let current = self.partition_layout();
+        if current != plan.source {
+            return Err(error("shard migration source layout is stale"));
+        }
+        plan.advance()?;
+        plan.advance()?;
+        let members = self
+            .0
+            .placement
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .members();
+        let replacement = Placement::new(
+            members,
+            &self.0.remote,
+            self.0.membership,
+            self.0.policy,
+            Arc::new(plan.target.clone()),
+        )
+        .await?;
+        self.0
+            .control(|tx| Command::Rebalance(replacement, tx), false)
+            .await?;
+        plan.advance()?;
+        plan.advance()?;
+        plan.advance()?;
+        Ok(plan)
     }
     /// Installation policy, retained across membership and reachability updates.
     pub fn host_policy(&self) -> ShardHostPolicy {

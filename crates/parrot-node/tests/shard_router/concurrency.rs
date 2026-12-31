@@ -55,6 +55,49 @@ async fn partition_destination_matches_dispatch_and_drain() {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn layout_migration_is_versioned_and_rejects_stale_plans() {
+    run_node_scenario(
+        "concurrency::layout_migration_is_versioned_and_rejects_stale_plans",
+        async {
+            let (_data, mut directory, node, routes) = isolated(30000).await;
+            let config = ShardConfig::new(
+                "migration",
+                vec![NodeAddr::mem("capacity-host")],
+                "full-capacity",
+                routes,
+            );
+            let router = node
+                .install_shards(config, factory(&new_events()))
+                .await
+                .unwrap();
+            let mut target = router.partition_layout();
+            target.revision = 2;
+            target.mode = parrot_node::sharding::PartitionMode::Partitioned;
+            target.partition_count = 8;
+            let plan = router.prepare_layout_migration(target.clone()).unwrap();
+            assert_eq!(
+                plan.phase,
+                parrot_node::sharding::ShardMigrationPhase::Prepare
+            );
+            let completed = router.apply_layout_migration(plan.clone()).await.unwrap();
+            assert_eq!(
+                completed.phase,
+                parrot_node::sharding::ShardMigrationPhase::Complete
+            );
+            assert_eq!(router.partition_layout(), target);
+            assert!(router.apply_layout_migration(plan).await.is_err());
+
+            let mut invalid = target;
+            invalid.revision = 2;
+            assert!(router.prepare_layout_migration(invalid).is_err());
+            node.shutdown().await.unwrap();
+            directory.close().await.unwrap();
+        },
+    )
+    .await;
+}
+
 struct ManagedCounter {
     _entity: parrot_node::sharding::ShardEntity,
     total: u64,

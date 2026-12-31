@@ -129,6 +129,31 @@ assert_eq!(router.lifecycle_policy(), idle);
 
 成员变化通过 `update_members`，单键退役通过 `passivate`，宿主退出时 `close`。旧资源释放后仍可能占用目录记录。检查剩余资源槽、快照字节和迁移期间新旧键的并集。读取所有权后在受保护写事务中复核票据，失败则停止旧代写入。
 
+## 版本化布局迁移
+
+需要改变 `PartitionLayout` 时，使用 `prepare_layout_migration` 和
+`apply_layout_migration`。准备阶段只生成可序列化的计划，不改变当前路由。应用阶段会再次
+校验源布局仍是当前版本，按 `Prepare -> Drain -> Transfer -> Acquire -> Commit -> Complete`
+推进计划，并在排空回执返回后才报告完成。计划包含源布局和目标布局，调用方应在自己的控制面
+保存它，以便进程重启后重新提交同一个计划。旧计划、回退版本、不同 `layout_id` 或隐式变更
+Directory 权威组都会被拒绝。
+
+```rust
+use parrot_node::sharding::{ShardMigrationPhase, ShardMigrationPlan};
+
+let mut target = router.partition_layout();
+target.revision += 1;
+target.mode = PartitionMode::Partitioned;
+target.partition_count = 256;
+let plan: ShardMigrationPlan = router.prepare_layout_migration(target)?;
+let complete = router.apply_layout_migration(plan).await?;
+assert_eq!(complete.phase, ShardMigrationPhase::Complete);
+```
+
+这是当前的锁版可用控制面 API。它提供版本和排空围栏，不替代业务状态复制、跨主机迁移
+控制器、外部效果对账或多 Directory 权威组切换。生产使用仍需把计划、键游标、快照摘要、
+未决操作和回退结果写入宿主持久控制面，并通过双进程故障验收。
+
 [分片寄存器](../../crates/parrot-node/examples/sharded_register.rs) · [目录读](../../crates/parrot-remote/examples/directory_read.rs) · [持久目录](../../crates/parrot-remote/examples/durable_directory.rs) · [围栏 SQL](../../deploy/postgres-shards/001_fence.sql)
 
 ## 目录、分区和写权
@@ -137,7 +162,9 @@ Directory 负责发现和代次，PartitionLayout 负责逻辑键到分区的稳
 
 ## 布局迁移
 
-layout_id、revision、partition_count、hash_seed 和 key_codec 共同决定映射。改变其中任一项都要排空、迁移和复核。旧布局和新布局不能同时对同一写入提供权威答案。
+layout_id、revision、partition_count、hash_seed 和 key_codec 共同决定映射。改变其中任一项都要
+通过版本化迁移计划排空、迁移和复核。旧布局和新布局不能同时对同一写入提供权威答案。权威
+组切换属于独立的 Directory 迁移，不能借布局迁移接口隐式完成。
 
 ## 空闲钝化
 
