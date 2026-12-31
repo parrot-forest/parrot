@@ -2,6 +2,21 @@
 
 **锁版可用** 的起点是 `parrot-fsm` 的确定性状态定义。单机状态机可以独立于 Decision 和编排使用。每个实例保留当前状态、时间和上下文，事件决定下一次转移。
 
+## 限制 Scheme 嵌套执行
+
+**实验慎用**。在第一次调用 L1 DSL 或 SPI 前设置进程级策略，重复安装会返回错误。以下示例使用默认线程数，把排队上限调为 8 个任务。
+
+```rust
+use parrot_fsm_scheme::SchemeExecutionPolicy;
+
+SchemeExecutionPolicy { queue_capacity: 8, ..Default::default() }.install()?;
+assert_eq!(SchemeExecutionPolicy::current().queue_capacity, 8);
+```
+
+普通 Rust 调用直接执行。来自同步 `(parrot fsm)` 回调的嵌套求值使用工作池，默认 2 个线程、32 个队列名额、5 秒期限。队列满立即拒绝，排队到期跳过，工作线程不能同步等待同一池。已经启动的纯计算仍受 VM 指令限制，调用方超时不能强制中止它。
+
+进程内纯 DSL 和 SPI 按模板与源码复用编译结果，每次重新创建 VM 并传入当次上下文。默认最多保留 256 项、16 MiB 源码。按 `SchemeExecutionPolicy::cache_usage()` 查看命中、淘汰和源码字节。把 `cache_capacity` 或 `cache_source_bytes` 设为零可以禁止缓存。见[预算回归测试](../../interop/fsm-scheme/tests/cache_policy.rs)。
+
 ## 运行订单示例
 
 ```sh
