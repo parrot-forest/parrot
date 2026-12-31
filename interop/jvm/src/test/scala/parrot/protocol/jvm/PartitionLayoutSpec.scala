@@ -1,0 +1,26 @@
+package parrot.protocol.jvm
+
+import org.scalatest.funsuite.AnyFunSuite
+import scala.io.Source
+import scala.util.Using
+
+class PartitionLayoutSpec extends AnyFunSuite {
+  private val vectors = Using.resource(Source.fromFile("../../protocol/vectors/partition-layout-v1.tsv"))(_.getLines()
+    .filterNot(line => line.isEmpty || line.startsWith("#"))
+    .map(_.split("\t", -1).toVector)
+    .toVector)
+
+  vectors.foreach { row =>
+    test(s"partition vector ${row.head}") {
+      assert(row.size == 10)
+      val Array(_, mode, layout, revision, count, seed, codec, key, expected, route) = row.toArray
+      assert(PartitionLayout.partitionFor(mode, count.toInt, seed.toLong, codec, key) == expected.toInt)
+      assert(PartitionLayout.routingKey(layout, revision.toLong, mode, count.toInt, seed.toLong, codec, key) == route)
+    }
+  }
+
+  test("rejects invalid direct and empty keys") {
+    intercept[IllegalArgumentException] { PartitionLayout.partitionFor("direct", 2, 1, "utf8", "key") }
+    intercept[IllegalArgumentException] { PartitionLayout.partitionFor("partitioned", 4, 1, "utf8", "") }
+  }
+}

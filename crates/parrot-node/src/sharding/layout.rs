@@ -291,6 +291,47 @@ mod tests {
     }
 
     #[test]
+    fn shared_partition_layout_fixture_matches_rust_contract() {
+        for line in include_str!("../../../../protocol/vectors/partition-layout-v1.tsv").lines() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let fields: Vec<_> = line.split('\t').collect();
+            assert_eq!(fields.len(), 10, "malformed vector: {line}");
+            let layout = PartitionLayout {
+                layout_id: fields[2].to_owned(),
+                revision: fields[3].parse().unwrap(),
+                mode: match fields[1] {
+                    "direct" => PartitionMode::Direct,
+                    "partitioned" => PartitionMode::Partitioned,
+                    other => panic!("unknown mode {other}"),
+                },
+                partition_count: fields[4].parse().unwrap(),
+                hash_algorithm: PartitionHashAlgorithm::Sha256,
+                hash_seed: fields[5].parse().unwrap(),
+                key_codec: match fields[6] {
+                    "utf8" => PartitionKeyCodec::Utf8,
+                    "length-prefixed" => PartitionKeyCodec::LengthPrefixed,
+                    other => panic!("unknown codec {other}"),
+                },
+                authority_group_map: Vec::new(),
+            };
+            assert_eq!(
+                layout.partition_for(fields[7]).unwrap(),
+                fields[8].parse::<usize>().unwrap(),
+                "{}",
+                fields[0]
+            );
+            assert_eq!(
+                layout.routing_key(fields[7]).unwrap(),
+                fields[9],
+                "{}",
+                fields[0]
+            );
+        }
+    }
+
+    #[test]
     fn malformed_layout_is_rejected_without_partial_state() {
         let mut layout = PartitionLayout::partitioned("orders", 4);
         layout.authority_group_map = vec!["directory".into()];

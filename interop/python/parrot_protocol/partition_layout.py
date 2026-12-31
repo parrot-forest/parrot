@@ -1,0 +1,53 @@
+"""Versioned partition layout hashing shared with Parrot's Rust node."""
+
+from __future__ import annotations
+
+import hashlib
+
+
+_PREFIX = b"parrot-partition-v1"
+_SEGMENT_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_."
+
+
+def _validate(mode: str, partition_count: int, key_codec: str, key: str) -> None:
+    if mode not in {"direct", "partitioned"}:
+        raise ValueError("invalid partition layout mode")
+    if type(partition_count) is not int or not 1 <= partition_count <= 1_048_576:
+        raise ValueError("invalid partition count")
+    if mode == "direct" and partition_count != 1:
+        raise ValueError("direct layout must have one partition")
+    if key_codec not in {"utf8", "length-prefixed"}:
+        raise ValueError("invalid partition key codec")
+    if not isinstance(key, str) or not key or key in {".", ".."} or len(key.encode("utf-8")) > 256 \
+            or any(ord(char) > 0x7F or char not in _SEGMENT_CHARS
+                   for char in key):
+        raise ValueError("invalid shard entity key")
+
+
+def partition_for(mode: str, partition_count: int, hash_seed: int, key_codec: str, key: str) -> int:
+    """Return the stable logical partition for an admitted key."""
+    _validate(mode, partition_count, key_codec, key)
+    if type(hash_seed) is not int or not 0 <= hash_seed < 1 << 64:
+        raise ValueError("invalid hash seed")
+    if mode == "direct":
+        return 0
+    encoded = key.encode("utf-8")
+    digest = hashlib.sha256()
+    digest.update(_PREFIX)
+    digest.update(hash_seed.to_bytes(8, "big"))
+    width = 8 if key_codec == "utf8" else 4
+    digest.update(len(encoded).to_bytes(width, "big"))
+    digest.update(encoded)
+    return int.from_bytes(digest.digest()[:8], "big") % partition_count
+
+
+def routing_key(layout_id: str, revision: int, mode: str, partition_count: int,
+                hash_seed: int, key_codec: str, key: str) -> str:
+    """Return the routing key used by the node for a logical entity."""
+    if not isinstance(layout_id, str) or not layout_id or "\x00" in layout_id \
+            or len(layout_id.encode("utf-8")) > 128:
+        raise ValueError("invalid layout id")
+    if type(revision) is not int or not 1 <= revision < 1 << 64:
+        raise ValueError("invalid layout revision")
+    partition = partition_for(mode, partition_count, hash_seed, key_codec, key)
+    return key if mode == "direct" else f"{layout_id}@{revision}:{partition:08d}"

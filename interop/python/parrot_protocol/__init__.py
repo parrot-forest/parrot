@@ -27,6 +27,7 @@ from .wire import (
 from .trace import TraceParent, TraceActor, AsyncTraceActor, current_parent, capture_parent, parent_scope, transferred_scope
 from .delivery import DeliveryError, delivery_session
 from . import sexpr
+from .partition_layout import partition_for, routing_key
 
 __all__ = [
     "DeliveryError", "delivery_session", "sexpr",
@@ -51,4 +52,5 @@ __all__ = [
     "with_reply_to_prefix",
     "TraceParent", "TraceActor", "AsyncTraceActor", "current_parent", "capture_parent",
     "parent_scope", "transferred_scope", "trace_request", "CAPS_TRACE_CONTEXT", "FLAG_TRACE_CONTEXT",
+    "partition_for", "routing_key",
 ]

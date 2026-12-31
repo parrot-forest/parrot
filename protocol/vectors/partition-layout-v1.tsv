@@ -1,0 +1,8 @@
+# name	mode	layout_id	revision	partition_count	hash_seed	key_codec	key	partition	routing_key
+utf8-customer	partitioned	orders	7	32	42	utf8	customer-1	24	orders@7:00000024
+utf8-device	partitioned	orders	7	32	42	utf8	sensor-42	23	orders@7:00000023
+utf8-accent	partitioned	orders	7	32	42	utf8	cafe	4	orders@7:00000004
+lp-customer	partitioned	orders	7	32	42	length-prefixed	customer-1	11	orders@7:00000011
+lp-device	partitioned	orders	7	32	42	length-prefixed	sensor-42	24	orders@7:00000024
+lp-accent	partitioned	orders	7	32	42	length-prefixed	cafe	25	orders@7:00000025
+direct-key	direct	orders	1	1	0	utf8	sensor-42	0	sensor-42
