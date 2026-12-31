@@ -7,7 +7,7 @@ use parrot_orchestration_core::{
 };
 use parrot_orchestration_runtime::{
     AtomicDurableStore, CancellationHandle, CheckpointStatus, CheckpointStore,
-    DurableCommitRequest, DurableError, EventCursor, EventStore, RunCheckpoint,
+    DurableCommitRequest, DurableError, EventCursor, EventStore, OutboxRecord, RunCheckpoint,
 };
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -141,6 +141,7 @@ impl ActorStreamJournal {
         expected: u64,
         output: Option<Value>,
         frame: Option<OrchestrationEvent>,
+        effects: Vec<OutboxRecord>,
     ) -> Result<(), DurableError> {
         let revision = expected
             .checked_add(1)
@@ -156,7 +157,7 @@ impl ActorStreamJournal {
                     0
                 },
                 events: frame.into_iter().collect(),
-                effects: Vec::new(),
+                effects,
                 fencing_token: revision,
             })
             .await
@@ -209,6 +210,7 @@ impl ActorStreamJournal {
             expected,
             summary,
             Some(event(&key, sequence, value, terminal)),
+            Vec::new(),
         )
         .await
     }
@@ -353,8 +355,15 @@ impl ActorStreamJournal {
                 sink.close().await?;
                 progress.summary = source.summary.clone();
             }
-            self.commit(id, &subscription, sequence, progress.summary.clone(), None)
-                .await?;
+            self.commit(
+                id,
+                &subscription,
+                sequence,
+                progress.summary.clone(),
+                None,
+                Vec::new(),
+            )
+            .await?;
             progress.next_sequence += 1;
         }
         Ok(progress)
@@ -401,9 +410,25 @@ impl JournaledStreamSink {
         Ok(())
     }
 
-    async fn ack(&self, next: u64, summary: Option<Value>) -> Result<(), StreamSinkError> {
+    async fn ack(
+        &self,
+        next: u64,
+        summary: Option<Value>,
+        effect: Option<OutboxRecord>,
+    ) -> Result<(), StreamSinkError> {
+        if let Some(effect) = &effect {
+            OutboxRecord::validate_pending(std::slice::from_ref(effect), &self.id.tenant_id, 1)
+                .map_err(|error| StreamSinkError::Rejected(error.to_string()))?;
+        }
         self.journal
-            .commit(&self.id, &self.key, next, summary, None)
+            .commit(
+                &self.id,
+                &self.key,
+                next,
+                summary,
+                None,
+                effect.into_iter().collect(),
+            )
             .await
             .map_err(|error| StreamSinkError::Rejected(error.to_string()))
     }
@@ -447,6 +472,25 @@ impl JournaledStreamSink {
 #[async_trait]
 impl StreamSink for JournaledStreamSink {
     async fn send(&self, chunk: StreamChunk) -> Result<(), StreamSinkError> {
+        self.send_inner(chunk, None).await
+    }
+
+    async fn close(&self) -> Result<(), StreamSinkError> {
+        self.close_inner(None).await
+    }
+
+    async fn cancel(&self, reason: &str) {
+        self.cancellation.cancel();
+        self.sink.cancel(reason).await;
+    }
+}
+
+impl JournaledStreamSink {
+    async fn send_inner(
+        &self,
+        chunk: StreamChunk,
+        effect: Option<OutboxRecord>,
+    ) -> Result<(), StreamSinkError> {
         let mut delivery = self.delivery.lock().await;
         if delivery.closed
             || self.cancellation.is_cancelled()
@@ -468,14 +512,20 @@ impl StreamSink for JournaledStreamSink {
         })
         .await?;
         if final_value.is_some() {
+            if effect.is_some() {
+                return Err(StreamSinkError::Rejected(
+                    "terminal frame effect must be committed with close_with_outbox".into(),
+                ));
+            }
             delivery.final_value = final_value;
         } else {
-            self.ack(delivery.next, None).await?;
+            self.ack(delivery.next, None, effect).await?;
             delivery.next += 1;
         }
         Ok(())
     }
-    async fn close(&self) -> Result<(), StreamSinkError> {
+
+    async fn close_inner(&self, effect: Option<OutboxRecord>) -> Result<(), StreamSinkError> {
         let mut delivery = self.delivery.lock().await;
         let summary = delivery
             .final_value
@@ -483,14 +533,26 @@ impl StreamSink for JournaledStreamSink {
             .filter(|_| !delivery.closed)
             .ok_or_else(|| StreamSinkError::Rejected("missing terminal frame".into()))?;
         self.deliver(self.sink.close()).await?;
-        self.ack(delivery.next, Some(summary.clone())).await?;
+        self.ack(delivery.next, Some(summary.clone()), effect)
+            .await?;
         delivery.closed = true;
         Ok(())
     }
 
-    async fn cancel(&self, reason: &str) {
-        self.cancellation.cancel();
-        self.sink.cancel(reason).await;
+    /// Deliver a non-terminal frame and atomically advance the consumer
+    /// cursor with a pending outbox effect.
+    pub async fn send_with_outbox(
+        &self,
+        chunk: StreamChunk,
+        effect: OutboxRecord,
+    ) -> Result<(), StreamSinkError> {
+        self.send_inner(chunk, Some(effect)).await
+    }
+
+    /// Close a stream and atomically acknowledge its terminal summary with a
+    /// pending outbox effect.
+    pub async fn close_with_outbox(&self, effect: OutboxRecord) -> Result<(), StreamSinkError> {
+        self.close_inner(Some(effect)).await
     }
 }
 
@@ -583,7 +645,7 @@ mod tests {
         let id = id();
         journal.begin(&id, u64::MAX).await.unwrap();
         journal
-            .append(&id, 0, Value::Integer(1), false)
+            .append(&id, 0, Value::Integer(42), false)
             .await
             .unwrap();
         journal
@@ -599,6 +661,51 @@ mod tests {
                 available_from: Some(1)
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn consumer_cursor_and_outbox_effect_share_one_commit() {
+        let store = Arc::new(MemoryAtomicDurableStore::default());
+        let journal = ActorStreamJournal::new(store.clone());
+        let id = id();
+        journal.begin(&id, u64::MAX).await.unwrap();
+        journal
+            .append(&id, 0, Value::Integer(42), false)
+            .await
+            .unwrap();
+        let sink = Arc::new(Sink::default());
+        let receiver = journal
+            .subscribe(id.clone(), "consumer", sink.clone())
+            .unwrap();
+        assert!(store
+            .checkpoint(&key_for(&id, "consumer").unwrap())
+            .await
+            .is_none());
+        let effect = OutboxRecord {
+            outbox_id: "stream-effect-consumer".into(),
+            tenant_id: id.tenant_id.clone(),
+            operation_id: id.operation_id.clone(),
+            payload: Value::Text("apply".into()),
+            attempts: 0,
+            delivered: false,
+        };
+        OutboxRecord::validate_pending(std::slice::from_ref(&effect), &id.tenant_id, 1).unwrap();
+        receiver
+            .send_with_outbox(chunk(0), effect.clone())
+            .await
+            .unwrap();
+        let pending =
+            parrot_orchestration_runtime::OutboxStore::pending(store.as_ref(), &id.tenant_id, 8)
+                .await
+                .unwrap();
+        assert_eq!(pending, vec![effect]);
+        let cursor = store
+            .load(&key_for(&id, "consumer").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cursor.checkpoint_version, 1);
+        assert_eq!(*sink.0.lock().await, vec![chunk(0)]);
     }
 
     #[derive(Default)]
