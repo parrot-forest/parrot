@@ -800,7 +800,7 @@ Actor、Durable、Scheme、MCP 等应用适配器</code></pre></div><p>Core 不�
 <p>新组件是否可以在没有 Actor 的情况下单测？是否能在 Runtime 中表达等待和 Unknown？是否有稳定操作号？是否可以由专用 Runtime 承载？是否能被 Scheme host 以受控 capability 调用？这些问题都回答清楚，才适合进入平台层。</p>
 </template>
 <template id="page-components" data-title="组件地图与职责边界" data-group="架构设计" data-source="architecture/components.md"><h1>组件地图与职责边界</h1>
-<p>本页把仓库中的 crate 按职责重新归类。判断依据是当前源码和 Cargo 依赖，而不是目录名称或历史设计稿。当前手册生成基线为 <code>84078940662f7c4c62d82ab34a282fca0063fc94</code>。修改源码后，应重新生成 API 库存并重新运行文档检查。</p>
+<p>本页把仓库中的 crate 按职责重新归类。判断依据是当前源码和 Cargo 依赖，而不是目录名称或历史设计稿。当前手册生成基线为 <code>11a61d6d503182e93bcb371f7540e1c6e7752dbf</code>。修改源码后，应重新生成 API 库存并重新运行文档检查。</p>
 <h2>分层地图</h2>
 <div class="table"><table>
 <thead>
@@ -1817,6 +1817,51 @@ File store 只在同一进程的克隆之间提供这个比较写入保护，跨
 target，控制器才会继续，介于两者之间的状态会返回错误并保留人工对账。</p>
 <p>这是当前的锁版可用控制面 API。它提供阶段版本、比较写入和排空围栏，不替代业务状态复制、
 外部效果对账、跨进程 CAS/fencing 或多 Directory 权威组切换，生产使用仍需通过双进程故障验收。</p>
+<h3>迁移快照 SPI</h3>
+<p>业务快照不属于 <code>ShardRouter</code> 的内部状态。迁移控制器通过应用注入的
+<code>ShardMigrationSnapshotStore</code> 读写它们，避免把业务序列化格式、数据库表或对象存储 SDK
+塞进 <code>parrot-node</code>。快照必须带 <code>family</code>、规范化 <code>key</code>、<code>source_generation</code>、
+<code>state_revision</code>、目标 <code>layout_revision</code>、payload 和 SHA-256 摘要。当前单机参考实现的
+payload 上限是 16 MiB，同一个 key 的 state revision 只能前进。同 revision 的完全相同快照
+可重复提交，摘要或元数据不同会返回冲突，旧 revision 会被拒绝。</p>
+<div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-keyword">use</span> parrot_node::sharding::{
+    FileShardMigrationSnapshotStore, ShardMigrationSnapshot, ShardMigrationSnapshotStore,
+};
+
+<span class="hljs-keyword">let</span> <span class="hljs-variable">snapshot</span> = ShardMigrationSnapshot::<span class="hljs-title function_ invoke__">new</span>(
+    <span class="hljs-string">&quot;orders&quot;</span>, <span class="hljs-string">&quot;order/42&quot;</span>, <span class="hljs-number">7</span>, <span class="hljs-number">19</span>, <span class="hljs-number">3</span>, encoded_state,
+)?;
+<span class="hljs-keyword">let</span> <span class="hljs-variable">store</span> = FileShardMigrationSnapshotStore::<span class="hljs-title function_ invoke__">new</span>(data_dir);
+store.<span class="hljs-title function_ invoke__">transfer</span>(&amp;snapshot).<span class="hljs-keyword">await</span>?;
+<span class="hljs-keyword">let</span> <span class="hljs-variable">restored</span> = store.<span class="hljs-title function_ invoke__">acquire</span>(<span class="hljs-string">&quot;orders&quot;</span>, <span class="hljs-string">&quot;order/42&quot;</span>, <span class="hljs-number">3</span>).<span class="hljs-keyword">await</span>?;
+<span class="hljs-built_in">assert_eq!</span>(restored.state_revision, <span class="hljs-number">19</span>);</code></pre></div><p><code>ShardMigrationController::transfer_snapshots</code> 会在 <code>Transfer</code> 阶段校验批次族、目标布局和
+重复 key，再调用 <code>transfer_batch</code>。<code>acquire_snapshots</code> 按调用方给出的 key 顺序调用
+<code>acquire_batch</code>，并复核后端返回的族、key 和布局版本。<code>apply_with_snapshots</code> 把两者接入
+<code>Prepare -&gt; Drain -&gt; Transfer -&gt; Acquire -&gt; Commit -&gt; Complete</code>，每个阶段边界仍通过
+<code>ShardMigrationStore::compare_and_save</code> 持久化。默认批量实现逐项执行，因此重试必须依靠每项
+操作的幂等性。具备事务能力的后端可以覆盖批量方法，在自己的事务中同时提交快照和迁移账本。</p>
+<p><code>FileShardMigrationSnapshotStore</code> 只适合开发、单机演示和故障语义测试。它使用同族文件 lease、
+fsync、原子替换和内容摘要，不提供跨主机 fencing、数据库事务、对象存储生命周期、业务外部
+效果对账或双机故障接管。生产实现应在公司 Durable Service、数据库或对象存储之上实现这个
+SPI，并把路由 gate、fencing ticket、业务快照、回执和 outbox 放在可证明的事务边界内。
+在没有共同写入屏障时，迁移必须停写并保留 <code>Unknown</code>，不能把文件 store 的成功当成生产迁移
+完成。</p>
 <p><a href="../crates/parrot-node/examples/sharded_register.rs">分片寄存器</a> · <a href="../crates/parrot-remote/examples/directory_read.rs">目录读</a> · <a href="../crates/parrot-remote/examples/durable_directory.rs">持久目录</a> · <a href="../deploy/postgres-shards/001_fence.sql">围栏 SQL</a></p>
 <h2>目录、分区和写权</h2>
 <p>Directory 负责发现和代次，PartitionLayout 负责逻辑键到分区的稳定映射，目标存储负责真正的写权。成员健康和路由缓存都不能代替数据库或业务存储的 fencing。</p>
@@ -2927,7 +2972,7 @@ python3 scripts/check_r5_release_gates.py --root .</code></pre></div><p>归档�
 <p>跨语言错误记录 request_id、operation_id、协议版本和目标语言。收到未知消息时拒绝并保留原始摘要，不猜测默认字段。兼容转换放在边界 adapter。</p>
 </template>
 <template id="page-stability" data-title="API 稳定性与使用分级" data-group="API 使用指南" data-source="api/stability.md"><h1>API 稳定性与使用分级</h1>
-<p>这张表是给应用负责人做依赖决策用的。它不把“公开导出”直接等同于“生产承诺”，而是同时检查门面、消费者、持久数据兼容和故障语义。版本基线为 <code>0.1.x</code>，源码库存绑定到 <code>e3703381ef516adbbfb005123b8cce38aba8646f</code>。</p>
+<p>这张表是给应用负责人做依赖决策用的。它不把“公开导出”直接等同于“生产承诺”，而是同时检查门面、消费者、持久数据兼容和故障语义。版本基线为 <code>0.1.x</code>，源码库存绑定到 <code>11a61d6d503182e93bcb371f7540e1c6e7752dbf</code>。</p>
 <h2>分级</h2>
 <div class="table"><table>
 <thead>

@@ -162,6 +162,43 @@ target，控制器才会继续，介于两者之间的状态会返回错误并�
 这是当前的锁版可用控制面 API。它提供阶段版本、比较写入和排空围栏，不替代业务状态复制、
 外部效果对账、跨进程 CAS/fencing 或多 Directory 权威组切换，生产使用仍需通过双进程故障验收。
 
+### 迁移快照 SPI
+
+业务快照不属于 `ShardRouter` 的内部状态。迁移控制器通过应用注入的
+`ShardMigrationSnapshotStore` 读写它们，避免把业务序列化格式、数据库表或对象存储 SDK
+塞进 `parrot-node`。快照必须带 `family`、规范化 `key`、`source_generation`、
+`state_revision`、目标 `layout_revision`、payload 和 SHA-256 摘要。当前单机参考实现的
+payload 上限是 16 MiB，同一个 key 的 state revision 只能前进。同 revision 的完全相同快照
+可重复提交，摘要或元数据不同会返回冲突，旧 revision 会被拒绝。
+
+```rust
+use parrot_node::sharding::{
+    FileShardMigrationSnapshotStore, ShardMigrationSnapshot, ShardMigrationSnapshotStore,
+};
+
+let snapshot = ShardMigrationSnapshot::new(
+    "orders", "order/42", 7, 19, 3, encoded_state,
+)?;
+let store = FileShardMigrationSnapshotStore::new(data_dir);
+store.transfer(&snapshot).await?;
+let restored = store.acquire("orders", "order/42", 3).await?;
+assert_eq!(restored.state_revision, 19);
+```
+
+`ShardMigrationController::transfer_snapshots` 会在 `Transfer` 阶段校验批次族、目标布局和
+重复 key，再调用 `transfer_batch`。`acquire_snapshots` 按调用方给出的 key 顺序调用
+`acquire_batch`，并复核后端返回的族、key 和布局版本。`apply_with_snapshots` 把两者接入
+`Prepare -> Drain -> Transfer -> Acquire -> Commit -> Complete`，每个阶段边界仍通过
+`ShardMigrationStore::compare_and_save` 持久化。默认批量实现逐项执行，因此重试必须依靠每项
+操作的幂等性。具备事务能力的后端可以覆盖批量方法，在自己的事务中同时提交快照和迁移账本。
+
+`FileShardMigrationSnapshotStore` 只适合开发、单机演示和故障语义测试。它使用同族文件 lease、
+fsync、原子替换和内容摘要，不提供跨主机 fencing、数据库事务、对象存储生命周期、业务外部
+效果对账或双机故障接管。生产实现应在公司 Durable Service、数据库或对象存储之上实现这个
+SPI，并把路由 gate、fencing ticket、业务快照、回执和 outbox 放在可证明的事务边界内。
+在没有共同写入屏障时，迁移必须停写并保留 `Unknown`，不能把文件 store 的成功当成生产迁移
+完成。
+
 [分片寄存器](../../crates/parrot-node/examples/sharded_register.rs) · [目录读](../../crates/parrot-remote/examples/directory_read.rs) · [持久目录](../../crates/parrot-remote/examples/durable_directory.rs) · [围栏 SQL](../../deploy/postgres-shards/001_fence.sql)
 
 ## 目录、分区和写权
