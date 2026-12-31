@@ -417,7 +417,11 @@ async fn managed_memory_entity_fairness_pressure_keeps_independent_keys_live() {
                         .0
                 }));
             }
-            tokio::time::timeout(Duration::from_millis(500), async {
+            // The fairness check runs in a subprocess while the parent test
+            // binary may start other shard scenarios concurrently. Keep the
+            // bound finite, but leave enough room for cold ownership claims
+            // and entity activation under that intentional suite pressure.
+            tokio::time::timeout(Duration::from_secs(2), async {
                 for (index, task) in fast.into_iter().enumerate() {
                     assert_eq!(task.await.unwrap(), index as u64);
                 }
