@@ -1,6 +1,6 @@
 # Actor 节点与 AgentActivity
 
-**实验 / 慎用**。在应用装配层把具体适配器注册成 NodeExecutor。业务只传业务请求、预算和操作号，统一返回结果或待确认状态。
+**锁版可用** 的范围包括基础节点绑定、调用模式与回执接口。远程逐跳期限和跨机接管仍属**实验 / 慎用**。在应用装配层把具体适配器注册成 NodeExecutor。业务传入请求、预算和操作号，统一返回结果或待确认状态。
 
 ## 共享 Actor 实例
 
@@ -26,6 +26,40 @@ let profile = host.profile();
 | 需要重启恢复 | `with_durable_tell` 或 `with_durable_stream` | 明确 journal 作用域和消费身份，检查回执和游标后再续做 |
 
 父剩余预算、绝对期限、节点限制和 `with_timeout` 取最短。`ActorCancelRequest` 的旧通知只能请求协作停止。即使调用 Future 被丢弃也需保留未决操作，切勿据此重试收费动作。
+
+## 远程增量流的逐跳期限
+
+启用 `parrot-orchestration-parrot-adapter` 的 `remote` 特性。传入实际的 `RemoteActorRef`，接收方处理 `ActorStreamCommand`。下面的函数为每次调用创建独立队列，把有界接收端交给宿主处理。
+
+```rust
+use parrot_orchestration_parrot_adapter::{
+    ActorNodeAdapter, ActorStreamId, ChannelStreamSink, StreamChunk,
+};
+use std::{num::NonZeroUsize, time::Duration};
+
+fn remote_stream(
+    remote: parrot_remote::RemoteActorRef,
+    consume: impl Fn(ActorStreamId, tokio::sync::mpsc::Receiver<StreamChunk>)
+        + Send + Sync + 'static,
+) -> ActorNodeAdapter {
+    ActorNodeAdapter::new(Box::new(remote))
+        .with_timeout(Duration::from_secs(2))
+        .with_incremental_stream(move |id| {
+            let (sink, rx) = ChannelStreamSink::channel(NonZeroUsize::MIN);
+            consume(id.clone(), rx);
+            sink
+        })
+        .require_stream_hop_budget()
+}
+```
+
+`consume` 应启动独立消费任务并立即返回。托管节点也可在 `with_incremental_stream` 后调用 `require_stream_hop_budget()`。普通本地引用和聚合流不支持该选项，执行前会返回不可重试的配置错误。
+
+1. 开启流和后续每次拉取都走 [Ask 的逐跳预算](remote.md)。每一跳必须支持 TLV 26，缺少能力时不会重发普通 Ask。
+2. 每次拉取只允许一帧。容量为一的队列填满后，第二次写入会等待消费，期间不会请求第三帧。等待时间从同一截止点扣除。
+3. 终帧必须带摘要。超时、断线或丢失终帧可能返回 `Unknown`，保留原操作号核对消费游标和业务回执。取消通知不证明生产者已停止。
+
+普通通道只限制排队条数。单帧字节限制、持久恢复和跨语言协商需分别核对。参见[三节点、TCP、QUIC 和本机 mTLS 测试](../../crates/parrot-orchestration/parrot-orchestration-parrot-adapter/tests/remote.rs)。
 
 ## Agent 子运行
 

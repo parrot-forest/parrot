@@ -31,6 +31,8 @@ const checks=[
   ['parrot_orchestration_runtime::NodeExecutor','锁版可用'],
   ['parrot_orchestration_parrot_adapter::ActorNodeAdapter','锁版可用'],
   ['parrot_orchestration_agent_adapter::AgentActivity','锁版可用'],
+  ['parrot_orchestration_parrot_adapter::ActorNodeAdapter::require_stream_hop_budget','实验 / 慎用'],
+  ['parrot_orchestration_parrot_adapter::ManagedActorNode::require_stream_hop_budget','实验 / 慎用'],
   ['parrot_remote::RemoteActorRef::deliver_with_hop_budget','实验 / 慎用'],
   ['parrot_remote::RemoteActorRef::ask_with_hop_budget','实验 / 慎用'],
   ['parrot_remote::RemoteActorRef::deliver_with_ack_and_hop_budget','实验 / 慎用'],

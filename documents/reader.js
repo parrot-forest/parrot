@@ -12,6 +12,7 @@ const labels=['稳定入口','锁版可用','实验 / 慎用','不要新用']
 function level([path,kind,file,line,sig,desc,deprecated]){
   if(deprecated||path.includes('::test_support')||file.includes('/compatibility')||
     (path.startsWith('parrot_orchestration_scheme_api::')&&!path.includes('::wire')))return 3
+  if(path.endsWith('::require_stream_hop_budget'))return 2
   if(/^parrot(_api)?::stable::/.test(path)&&!/(::new|::into_dyn|::install_termination_recipient)$/.test(path)&&!path.endsWith('::*'))return 0
   if(/^parrot_orchestration_core::(FlowDefinition|FlowId|FlowVersion|NodeSpec|NodeTypeId|TransitionSpec|TransitionCondition|ExecutionProfile|OrchestrationValue|MediaValue|MediaReference|SchemaDescriptor|SchemaRef|SchemaRegistry|EventEnvelope|EventKind|OrchestrationEvent|CapabilitySet|CapabilityPolicy|BudgetSnapshot|ResourceCost|NodeRetryPolicy|SideEffectClass|JoinPolicy|LoopPolicy)(::|$)/.test(path)||
      /^parrot_agent_provider_api::(Provider|ProviderCapabilities|ModelRequest|ModelResponse|ProviderEvent|ProviderError|ProviderId|RequestId|Usage|FinishReason)(::|$)/.test(path)||

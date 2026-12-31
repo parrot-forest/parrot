@@ -21340,7 +21340,7 @@ pending.<span class="hljs-keyword">await</span>?;</code></pre></div><p>首跳缺
 <p><code>RunRequest</code> 发起运行，<code>RunCommand</code> 控制生命周期。读取 <code>RunResult</code> 的状态后再使用输出。区分取消、可恢复等待和需要对账的未知结果。EventBus 面向订阅，持久回放应使用有游标的 EventStore。不要把运行时内部检查点当业务 DTO。</p>
 </template>
 <template id="page-adapters" data-title="Actor 节点与 AgentActivity" data-group="API 使用指南" data-source="api/adapters.md"><h1>Actor 节点与 AgentActivity</h1>
-<p><strong>实验 / 慎用</strong>。在应用装配层把具体适配器注册成 NodeExecutor。业务只传业务请求、预算和操作号，统一返回结果或待确认状态。</p>
+<p><strong>锁版可用</strong> 的范围包括基础节点绑定、调用模式与回执接口。远程逐跳期限和跨机接管仍属<strong>实验 / 慎用</strong>。在应用装配层把具体适配器注册成 NodeExecutor。业务传入请求、预算和操作号，统一返回结果或待确认状态。</p>
 <h2>共享 Actor 实例</h2>
 <div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
 <svg aria-hidden="true"
@@ -21404,6 +21404,49 @@ pending.<span class="hljs-keyword">await</span>?;</code></pre></div><p>首跳缺
 </tr>
 </tbody></table></div>
 <p>父剩余预算、绝对期限、节点限制和 <code>with_timeout</code> 取最短。<code>ActorCancelRequest</code> 的旧通知只能请求协作停止。即使调用 Future 被丢弃也需保留未决操作，切勿据此重试收费动作。</p>
+<h2>远程增量流的逐跳期限</h2>
+<p>启用 <code>parrot-orchestration-parrot-adapter</code> 的 <code>remote</code> 特性。传入实际的 <code>RemoteActorRef</code>，接收方处理 <code>ActorStreamCommand</code>。下面的函数为每次调用创建独立队列，把有界接收端交给宿主处理。</p>
+<div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-keyword">use</span> parrot_orchestration_parrot_adapter::{
+    ActorNodeAdapter, ActorStreamId, ChannelStreamSink, StreamChunk,
+};
+<span class="hljs-keyword">use</span> std::{num::NonZeroUsize, time::Duration};
+
+<span class="hljs-keyword">fn</span> <span class="hljs-title function_">remote_stream</span>(
+    remote: parrot_remote::RemoteActorRef,
+    consume: <span class="hljs-keyword">impl</span> <span class="hljs-title class_">Fn</span>(ActorStreamId, tokio::sync::mpsc::Receiver&lt;StreamChunk&gt;)
+        + <span class="hljs-built_in">Send</span> + <span class="hljs-built_in">Sync</span> + <span class="hljs-symbol">&#x27;static</span>,
+) <span class="hljs-punctuation">-&gt;</span> ActorNodeAdapter {
+    ActorNodeAdapter::<span class="hljs-title function_ invoke__">new</span>(<span class="hljs-type">Box</span>::<span class="hljs-title function_ invoke__">new</span>(remote))
+        .<span class="hljs-title function_ invoke__">with_timeout</span>(Duration::<span class="hljs-title function_ invoke__">from_secs</span>(<span class="hljs-number">2</span>))
+        .<span class="hljs-title function_ invoke__">with_incremental_stream</span>(<span class="hljs-keyword">move</span> |id| {
+            <span class="hljs-keyword">let</span> (sink, rx) = ChannelStreamSink::<span class="hljs-title function_ invoke__">channel</span>(NonZeroUsize::MIN);
+            <span class="hljs-title function_ invoke__">consume</span>(id.<span class="hljs-title function_ invoke__">clone</span>(), rx);
+            sink
+        })
+        .<span class="hljs-title function_ invoke__">require_stream_hop_budget</span>()
+}</code></pre></div><p><code>consume</code> 应启动独立消费任务并立即返回。托管节点也可在 <code>with_incremental_stream</code> 后调用 <code>require_stream_hop_budget()</code>。普通本地引用和聚合流不支持该选项，执行前会返回不可重试的配置错误。</p>
+<ol>
+<li>开启流和后续每次拉取都走 <a href="#remote">Ask 的逐跳预算</a>。每一跳必须支持 TLV 26，缺少能力时不会重发普通 Ask。</li>
+<li>每次拉取只允许一帧。容量为一的队列填满后，第二次写入会等待消费，期间不会请求第三帧。等待时间从同一截止点扣除。</li>
+<li>终帧必须带摘要。超时、断线或丢失终帧可能返回 <code>Unknown</code>，保留原操作号核对消费游标和业务回执。取消通知不证明生产者已停止。</li>
+</ol>
+<p>普通通道只限制排队条数。单帧字节限制、持久恢复和跨语言协商需分别核对。参见<a href="../crates/parrot-orchestration/parrot-orchestration-parrot-adapter/tests/remote.rs">三节点、TCP、QUIC 和本机 mTLS 测试</a>。</p>
 <h2>Agent 子运行</h2>
 <p><code>AgentActivity::new(Arc&lt;GraphRunner&gt;)</code> 连接图与模型运行器。按部署注入 <code>with_child_run_store</code>、<code>with_journal</code> 和 <code>with_media_store</code>，用 <code>with_media_uri_policy</code> 限定来源。对同一运行的多个步骤使用 <code>inspect_step</code>、<code>pause_step</code>、<code>resume_step</code>、<code>cancel_step</code>，避免控制其他子运行。恢复时 <code>reconcile_child</code> 对齐子状态、费用与外部效果，再决定父步骤结果。</p>
 <p><a href="../integration/parrot-actor-orchestration/README.md">Actor 独立消费者</a> · <a href="../crates/parrot-orchestration/parrot-orchestration-agent-adapter/src/lib.rs">Agent 适配器</a></p>
