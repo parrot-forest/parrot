@@ -10,6 +10,7 @@ use super::{error, segment, ActorResult, PartitionLayout};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -252,6 +253,33 @@ pub trait ShardMigrationSnapshotStore: Send + Sync {
         key: &str,
         target_layout_revision: u64,
     ) -> ActorResult<ShardMigrationSnapshot>;
+
+    /// Transfer a batch in caller order. Each item remains independently
+    /// idempotent, so a retry may safely repeat items completed before a
+    /// process interruption. Backends that can commit a batch atomically may
+    /// override this default.
+    async fn transfer_batch(&self, snapshots: &[ShardMigrationSnapshot]) -> ActorResult<()> {
+        for snapshot in snapshots {
+            self.transfer(snapshot).await?;
+        }
+        Ok(())
+    }
+
+    /// Acquire a batch in caller order. The default keeps the operation
+    /// restart-safe while allowing a durable backend to provide a single
+    /// transaction for all keys.
+    async fn acquire_batch(
+        &self,
+        family: &str,
+        keys: &[String],
+        target_layout_revision: u64,
+    ) -> ActorResult<Vec<ShardMigrationSnapshot>> {
+        let mut snapshots = Vec::with_capacity(keys.len());
+        for key in keys {
+            snapshots.push(self.acquire(family, key, target_layout_revision).await?);
+        }
+        Ok(snapshots)
+    }
 }
 
 /// Single-host reference implementation of [`ShardMigrationSnapshotStore`].
@@ -319,6 +347,29 @@ fn digest_snapshot_key(key: &str) -> String {
 
 fn valid_snapshot_key(key: &str) -> bool {
     !key.is_empty() && key.len() <= 256 && key != "." && key != ".."
+}
+
+fn validate_snapshot_batch(
+    plan: &ShardMigrationPlan,
+    snapshots: &[ShardMigrationSnapshot],
+) -> ActorResult<()> {
+    plan.validate()?;
+    let mut keys = HashSet::with_capacity(snapshots.len());
+    for snapshot in snapshots {
+        snapshot.validate()?;
+        if snapshot.family != plan.family {
+            return Err(error("shard migration snapshot family does not match plan"));
+        }
+        if snapshot.layout_revision != plan.target.revision {
+            return Err(error(
+                "shard migration snapshot target layout does not match plan",
+            ));
+        }
+        if !keys.insert(snapshot.key.clone()) {
+            return Err(error("duplicate shard migration snapshot key"));
+        }
+    }
+    Ok(())
 }
 
 #[async_trait::async_trait]
@@ -701,6 +752,71 @@ where
         Ok(plan)
     }
 
+    /// Transfer the application-owned snapshots for a plan's Transfer phase.
+    /// The controller validates the batch identity and target layout before
+    /// delegating payload persistence to the injected snapshot store.
+    pub async fn transfer_snapshots<SS>(
+        &self,
+        plan: &ShardMigrationPlan,
+        snapshots: &[ShardMigrationSnapshot],
+        snapshot_store: &SS,
+    ) -> ActorResult<()>
+    where
+        SS: ShardMigrationSnapshotStore + ?Sized,
+    {
+        if !matches!(
+            plan.phase,
+            ShardMigrationPhase::Transfer
+                | ShardMigrationPhase::Acquire
+                | ShardMigrationPhase::Commit
+                | ShardMigrationPhase::Complete
+        ) {
+            return Err(error("shard migration snapshots require transfer phase"));
+        }
+        validate_snapshot_batch(plan, snapshots)?;
+        snapshot_store.transfer_batch(snapshots).await
+    }
+
+    /// Acquire the application-owned snapshots for a plan's Acquire phase.
+    /// Returned values are checked against the requested key list even when a
+    /// custom backend implements `acquire_batch`.
+    pub async fn acquire_snapshots<SS>(
+        &self,
+        plan: &ShardMigrationPlan,
+        snapshots: &[ShardMigrationSnapshot],
+        snapshot_store: &SS,
+    ) -> ActorResult<Vec<ShardMigrationSnapshot>>
+    where
+        SS: ShardMigrationSnapshotStore + ?Sized,
+    {
+        if !matches!(
+            plan.phase,
+            ShardMigrationPhase::Acquire
+                | ShardMigrationPhase::Commit
+                | ShardMigrationPhase::Complete
+        ) {
+            return Err(error("shard migration snapshots require acquire phase"));
+        }
+        validate_snapshot_batch(plan, snapshots)?;
+        let keys = snapshots
+            .iter()
+            .map(|snapshot| snapshot.key.clone())
+            .collect::<Vec<_>>();
+        let acquired = snapshot_store
+            .acquire_batch(&plan.family, &keys, plan.target.revision)
+            .await?;
+        if acquired.len() != snapshots.len()
+            || acquired.iter().zip(&keys).any(|(snapshot, key)| {
+                snapshot.family != plan.family
+                    || snapshot.key != *key
+                    || snapshot.layout_revision != plan.target.revision
+            })
+        {
+            return Err(error("snapshot backend returned mismatched acquisition"));
+        }
+        Ok(acquired)
+    }
+
     pub async fn apply(&self, plan: ShardMigrationPlan) -> ActorResult<ShardMigrationPlan> {
         let mut current = plan;
         current.validate()?;
@@ -717,6 +833,46 @@ where
             current = next;
         }
         Ok(current)
+    }
+
+    /// Apply a migration while coordinating application snapshots at the
+    /// Transfer and Acquire boundaries. The journal is still advanced one
+    /// phase at a time, so a failed transfer or acquisition can be retried
+    /// without repeating completed snapshot writes.
+    pub async fn apply_with_snapshots<SS>(
+        &self,
+        plan: ShardMigrationPlan,
+        snapshots: &[ShardMigrationSnapshot],
+        snapshot_store: &SS,
+    ) -> ActorResult<(ShardMigrationPlan, Vec<ShardMigrationSnapshot>)>
+    where
+        SS: ShardMigrationSnapshotStore + ?Sized,
+    {
+        let mut current = plan;
+        current.validate()?;
+        if let Some(persisted) = self.store.load(&current.family).await? {
+            if persisted != current {
+                return Err(error("stale shard migration plan supplied to controller"));
+            }
+        } else {
+            self.store.save(&current).await?;
+        }
+
+        let mut acquired = Vec::new();
+        while !current.phase.is_terminal() {
+            if current.phase == ShardMigrationPhase::Transfer {
+                self.transfer_snapshots(&current, snapshots, snapshot_store)
+                    .await?;
+            } else if current.phase == ShardMigrationPhase::Acquire {
+                acquired = self
+                    .acquire_snapshots(&current, snapshots, snapshot_store)
+                    .await?;
+            }
+            let next = self.router.apply_layout_migration(current.clone()).await?;
+            self.store.compare_and_save(&current, &next).await?;
+            current = next;
+        }
+        Ok((current, acquired))
     }
 
     pub async fn resume(&self) -> ActorResult<ShardMigrationPlan> {
@@ -849,6 +1005,25 @@ mod tests {
         assert!(ShardMigrationSnapshot::new("../orders", "key", 1, 1, 1, Vec::new(),).is_err());
     }
 
+    #[test]
+    fn migration_snapshot_batch_matches_target_layout_and_rejects_duplicates() {
+        let (source, target) = layouts();
+        let plan = ShardMigrationPlan::new("orders", source, target).unwrap();
+        let snapshots = vec![
+            ShardMigrationSnapshot::new("orders", "order/1", 1, 1, 2, b"one".to_vec()).unwrap(),
+            ShardMigrationSnapshot::new("orders", "order/2", 1, 1, 2, b"two".to_vec()).unwrap(),
+        ];
+        assert!(validate_snapshot_batch(&plan, &snapshots).is_ok());
+
+        let mut duplicate = snapshots.clone();
+        duplicate.push(snapshots[0].clone());
+        assert!(validate_snapshot_batch(&plan, &duplicate).is_err());
+
+        let wrong_layout =
+            ShardMigrationSnapshot::new("orders", "order/3", 1, 1, 3, b"three".to_vec()).unwrap();
+        assert!(validate_snapshot_batch(&plan, &[wrong_layout]).is_err());
+    }
+
     #[tokio::test]
     async fn snapshot_store_transfer_is_idempotent_and_monotonic() {
         let root = tempfile::tempdir().unwrap();
@@ -874,6 +1049,24 @@ mod tests {
             ShardMigrationSnapshot::new("orders", "order/42", 8, 4, 2, b"newer".to_vec()).unwrap();
         store.transfer(&newer).await.unwrap();
         assert_eq!(store.acquire("orders", "order/42", 2).await.unwrap(), newer);
+    }
+
+    #[tokio::test]
+    async fn snapshot_store_batch_preserves_order_and_retries_idempotently() {
+        let root = tempfile::tempdir().unwrap();
+        let store = FileShardMigrationSnapshotStore::new(root.path());
+        let snapshots = vec![
+            ShardMigrationSnapshot::new("orders", "order/2", 1, 2, 2, b"two".to_vec()).unwrap(),
+            ShardMigrationSnapshot::new("orders", "order/1", 1, 1, 2, b"one".to_vec()).unwrap(),
+        ];
+        store.transfer_batch(&snapshots).await.unwrap();
+        store.transfer_batch(&snapshots).await.unwrap();
+        let keys = snapshots
+            .iter()
+            .map(|snapshot| snapshot.key.clone())
+            .collect::<Vec<_>>();
+        let acquired = store.acquire_batch("orders", &keys, 2).await.unwrap();
+        assert_eq!(acquired, snapshots);
     }
 
     #[tokio::test]

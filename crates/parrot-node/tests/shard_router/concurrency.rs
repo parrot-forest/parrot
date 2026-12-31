@@ -1,7 +1,8 @@
 use super::*;
 use parrot_node::sharding::{
-    FileShardMigrationStore, MemoryEntity, MemoryEntityFactory, PartitionLayout, ShardHostPolicy,
-    ShardMigrationController, ShardMigrationStore,
+    FileShardMigrationSnapshotStore, FileShardMigrationStore, MemoryEntity, MemoryEntityFactory,
+    PartitionLayout, ShardHostPolicy, ShardMigrationController, ShardMigrationSnapshot,
+    ShardMigrationStore,
 };
 use parrot_remote::roles::directory::ownership::OwnershipCommand;
 
@@ -128,6 +129,67 @@ async fn layout_migration_is_versioned_and_rejects_stale_plans() {
                 resumed_after_restart.phase,
                 parrot_node::sharding::ShardMigrationPhase::Complete
             );
+            node.shutdown().await.unwrap();
+            directory.close().await.unwrap();
+        },
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn layout_migration_controller_transfers_and_acquires_snapshots() {
+    run_node_scenario(
+        "concurrency::layout_migration_controller_transfers_and_acquires_snapshots",
+        async {
+            let (_data, mut directory, node, routes) = isolated(30000).await;
+            let config = ShardConfig::new(
+                "migration-snapshot",
+                vec![NodeAddr::mem("capacity-host")],
+                "full-capacity",
+                routes,
+            );
+            let router = node
+                .install_shards(config, factory(&new_events()))
+                .await
+                .unwrap();
+            let mut target = router.partition_layout();
+            target.revision = 2;
+            target.mode = parrot_node::sharding::PartitionMode::Partitioned;
+            target.partition_count = 8;
+            let journal = FileShardMigrationStore::new(_data.path());
+            let snapshot_store = FileShardMigrationSnapshotStore::new(_data.path());
+            let controller = ShardMigrationController::new(router.clone(), journal);
+            let plan = controller.prepare(target).await.unwrap();
+            let snapshots = vec![
+                ShardMigrationSnapshot::new(
+                    "migration-snapshot",
+                    "order/1",
+                    1,
+                    1,
+                    2,
+                    b"one".to_vec(),
+                )
+                .unwrap(),
+                ShardMigrationSnapshot::new(
+                    "migration-snapshot",
+                    "order/2",
+                    1,
+                    2,
+                    2,
+                    b"two".to_vec(),
+                )
+                .unwrap(),
+            ];
+            let (completed, acquired) = controller
+                .apply_with_snapshots(plan, &snapshots, &snapshot_store)
+                .await
+                .unwrap();
+            assert_eq!(
+                completed.phase,
+                parrot_node::sharding::ShardMigrationPhase::Complete
+            );
+            assert_eq!(acquired, snapshots);
+            assert_eq!(router.partition_layout().revision, 2);
             node.shutdown().await.unwrap();
             directory.close().await.unwrap();
         },
