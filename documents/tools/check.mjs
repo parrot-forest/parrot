@@ -12,7 +12,7 @@ p.on('pageerror',e=>errors.push(e.message))
 p.on('requestfailed',r=>errors.push(r.url()))
 await p.goto(root.href)
 const links=await p.evaluate(()=>[...document.querySelectorAll('nav a')].map(x=>x.hash))
-assert.equal(links.length,54)
+assert.equal(links.length,56)
 const orchestrationLinks=await p.evaluate(()=>{
  const section=[...document.querySelectorAll('nav section')].find(node=>node.textContent.includes('编排专题'))
  return section?[...section.querySelectorAll('a')].map(node=>node.hash):[]

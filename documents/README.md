@@ -1,6 +1,6 @@
 # Parrot 开发者手册
 
-一个本地计数器只需要 Actor。要让请求跨节点、让流程在重启后继续，或让模型调用工具，再按需要添加对应的组件。
+一个本地计数器只需要 Actor。要让请求跨节点、让流程在重启后继续，或让模型调用工具，再按需要添加对应的组件。普通 Actor 不需要引入 Orchestration、Workflow、Decision、Agent、FSM 或 Scheme。
 
 [打开离线手册](index.html) · [架构设计](architecture/README.md) · [API 使用指南](api/README.md) · [编排专题](orchestration/01-core-runtime.md) · [WebSearch 案例](cases/websearch/README.md)
 

@@ -94,7 +94,7 @@
   <path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12" />
   <path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17" />
 </svg>
-架构设计</b><a href="#architecture">架构总览</a><a href="#execution">请求如何执行</a><a href="#recovery">故障与恢复</a><a href="#extensions">扩展与部署</a><a href="#deployment">部署拓扑与容量</a><a href="#boundaries">分层边界与扩展规则</a></section><section><b><!-- @license lucide-static v0.468.0 - ISC -->
+架构设计</b><a href="#architecture">架构总览</a><a href="#execution">请求如何执行</a><a href="#recovery">故障与恢复</a><a href="#extensions">扩展与部署</a><a href="#deployment">部署拓扑与容量</a><a href="#boundaries">分层边界与扩展规则</a><a href="#components">组件地图与职责边界</a></section><section><b><!-- @license lucide-static v0.468.0 - ISC -->
 <svg aria-hidden="true"
   class="lucide lucide-braces"
   xmlns="http://www.w3.org/2000/svg"
@@ -110,7 +110,7 @@
   <path d="M8 3H7a2 2 0 0 0-2 2v5a2 2 0 0 1-2 2 2 2 0 0 1 2 2v5c0 1.1.9 2 2 2h1" />
   <path d="M16 21h1a2 2 0 0 0 2-2v-5c0-1.1.9-2 2-2a2 2 0 0 1-2-2V5a2 2 0 0 0-2-2h-1" />
 </svg>
-API 使用指南</b><a href="#api">API 使用与稳定性</a><a href="#actor">第一个 Actor</a><a href="#lifecycle">生命周期与请求诊断</a><a href="#host">配置、装配与插件</a><a href="#remote">远程 Actor 与 Wire</a><a href="#sharding">分片、目录与写权</a><a href="#graph">图定义与内存执行</a><a href="#adapters">Actor 节点与 AgentActivity</a><a href="#durable">持久化、领取与对账</a><a href="#workflow">Workflow 与等待恢复</a><a href="#decision">Decision 规则与回放</a><a href="#fsm">FSM 独立状态机</a><a href="#agent">Agent、Provider 与 MCP</a><a href="#media">Schema、媒体与值</a><a href="#errors">错误、期限与 Unknown</a><a href="#observability">事件、追踪与指标</a><a href="#testing">测试、故障注入与验收</a><a href="#release">版本、特性与发布</a><a href="#scheme">Scheme、Datum 与 Wire v2</a><a href="#interop">跨语言接入与诊断</a></section><section><b><!-- @license lucide-static v0.468.0 - ISC -->
+API 使用指南</b><a href="#api">API 使用与稳定性</a><a href="#actor">第一个 Actor</a><a href="#lifecycle">生命周期与请求诊断</a><a href="#host">配置、装配与插件</a><a href="#remote">远程 Actor 与 Wire</a><a href="#sharding">分片、目录与写权</a><a href="#graph">图定义与内存执行</a><a href="#adapters">Actor 节点与 AgentActivity</a><a href="#durable">持久化、领取与对账</a><a href="#workflow">Workflow 与等待恢复</a><a href="#decision">Decision 规则与回放</a><a href="#fsm">FSM 独立状态机</a><a href="#agent">Agent、Provider 与 MCP</a><a href="#media">Schema、媒体与值</a><a href="#errors">错误、期限与 Unknown</a><a href="#observability">事件、追踪与指标</a><a href="#testing">测试、故障注入与验收</a><a href="#release">版本、特性与发布</a><a href="#scheme">Scheme、Datum 与 Wire v2</a><a href="#interop">跨语言接入与诊断</a><a href="#stability">API 稳定性与使用分级</a></section><section><b><!-- @license lucide-static v0.468.0 - ISC -->
 <svg aria-hidden="true"
   class="lucide lucide-book-open-text"
   xmlns="http://www.w3.org/2000/svg"
@@ -187,8 +187,8 @@ WebSearch 案例</b><a href="#websearch">案例概览</a><a href="#01-getting-st
 </svg>
 </a></aside></div>
 <noscript>请阅读 <a href="README.md">Markdown 版</a></noscript>
-<template id="page-home" data-title="阅读路线" data-group="开发手册" data-source="README.md"><h1>Parrot 开发者手册</h1><div class="stamp">Rust · 54 篇手册 · 38 个库</div>
-<p>一个本地计数器只需要 Actor。要让请求跨节点、让流程在重启后继续，或让模型调用工具，再按需要添加对应的组件。</p>
+<template id="page-home" data-title="阅读路线" data-group="开发手册" data-source="README.md"><h1>Parrot 开发者手册</h1><div class="stamp">Rust · 56 篇手册 · 38 个库</div>
+<p>一个本地计数器只需要 Actor。要让请求跨节点、让流程在重启后继续，或让模型调用工具，再按需要添加对应的组件。普通 Actor 不需要引入 Orchestration、Workflow、Decision、Agent、FSM 或 Scheme。</p>
 <div class="paths"><a href="#architecture"><!-- @license lucide-static v0.468.0 - ISC -->
 <svg aria-hidden="true"
   class="lucide lucide-layers"
@@ -446,6 +446,7 @@ WebSearch 案例<!-- @license lucide-static v0.468.0 - ISC -->
 </template>
 <template id="page-architecture" data-title="架构总览" data-group="架构设计" data-source="architecture/README.md"><h1>架构总览</h1>
 <p>从一个有状态的计数器出发。单机版让 Actor 串行修改状态，跨机版增加路由和写权；只有在需要让多个步骤共同等待、恢复时，才让编排运行时参与。</p>
+<p>完整的 crate 职责、依赖方向和数据拥有者见<a href="#components">组件地图与职责边界</a>。</p>
 <div class="layers">
 <div><strong>应用</strong><a href="#workflow">Workflow</a><a href="#decision">Decision</a><a href="#agent">Agent</a><a href="#fsm">FSM</a></div>
 <div><strong>编排</strong><a href="#graph">Runtime → Core</a><a href="#adapters">显式适配器</a><a href="#durable">Durable</a></div>
@@ -475,6 +476,12 @@ WebSearch 案例<!-- @license lucide-static v0.468.0 - ISC -->
 <td>安装 Node、Remote、Directory 和可选写入围栏</td>
 <td>连接、寻址、分片宿主、所有权检查</td>
 <td>稳定资源键、事务、外部效果凭证</td>
+</tr>
+<tr>
+<td>受管内存实体</td>
+<td>选择 <code>MemoryEntityFactory</code> 和分区布局</td>
+<td>有界任务、同键串行、代次退役和写权检查</td>
+<td>业务状态持久化、外部效果对账</td>
 </tr>
 <tr>
 <td>编排</td>
@@ -792,8 +799,155 @@ Actor、Durable、Scheme、MCP 等应用适配器</code></pre></div><p>Core 不�
 <h2>新组件的验收问题</h2>
 <p>新组件是否可以在没有 Actor 的情况下单测？是否能在 Runtime 中表达等待和 Unknown？是否有稳定操作号？是否可以由专用 Runtime 承载？是否能被 Scheme host 以受控 capability 调用？这些问题都回答清楚，才适合进入平台层。</p>
 </template>
+<template id="page-components" data-title="组件地图与职责边界" data-group="架构设计" data-source="architecture/components.md"><h1>组件地图与职责边界</h1>
+<p>本页把仓库中的 crate 按职责重新归类。判断依据是当前源码和 Cargo 依赖，而不是目录名称或历史设计稿。当前手册生成基线为 <code>84078940662f7c4c62d82ab34a282fca0063fc94</code>。修改源码后，应重新生成 API 库存并重新运行文档检查。</p>
+<h2>分层地图</h2>
+<div class="table"><table>
+<thead>
+<tr>
+<th>层</th>
+<th>主要 crate</th>
+<th>负责的事情</th>
+<th>明确不负责</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Actor 基础设施</td>
+<td><code>parrot-api</code>、<code>parrot</code>、<code>parrot-config</code>、<code>parrot-remote</code>、<code>parrot-node</code></td>
+<td>消息、邮箱、监督、生命周期、远程传输、目录、分片、写权和节点容量</td>
+<td>图执行、模型供应商、MCP、Workflow 语义、Scheme VM</td>
+</tr>
+<tr>
+<td>编排契约</td>
+<td><code>parrot-orchestration-core</code></td>
+<td>值、媒体、Schema、图、事件、能力、预算、重试和 Unknown outcome</td>
+<td>Actor、数据库、Provider、MCP、Scheme VM</td>
+</tr>
+<tr>
+<td>编排运行时</td>
+<td><code>parrot-orchestration-runtime</code>、<code>parrot-orchestration-durable</code></td>
+<td>节点调度、并发 Join、检查点、事件、Timer、Outbox 和恢复接口</td>
+<td>业务规则、供应商协议、Actor mailbox</td>
+</tr>
+<tr>
+<td>平级应用</td>
+<td><code>parrot-workflow-*</code>、<code>parrot-decision-*</code>、<code>parrot-agent-*</code>、<code>parrot-fsm-*</code></td>
+<td>各自的节点、状态、策略、会话、工具、规则和状态转移</td>
+<td>互相拥有对方的业务状态</td>
+</tr>
+<tr>
+<td>适配器</td>
+<td><code>parrot-orchestration-parrot-adapter</code>、<code>...agent-adapter</code>、<code>...fsm-adapter</code>、<code>...scheme-adapter</code></td>
+<td>把外部运行时映射到 Core/Runtime 契约</td>
+<td>扩展 Core 的第二套值、预算或生命周期模型</td>
+</tr>
+<tr>
+<td>Scheme 互操作</td>
+<td><code>interop/scheme</code>、<code>interop/fsm-scheme</code>、<code>parrot-scheme-rust</code></td>
+<td>原生 Datum、宿主能力、常驻 VM、Scheme 配置和 FSM Scheme 绑定</td>
+<td>编排专属图语义或 JSON 假 Datum</td>
+</tr>
+</tbody></table></div>
+<p>依赖方向固定为：</p>
+<div class="listing"><div>text<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code>parrot-api -&gt; parrot -&gt; parrot-remote / parrot-node
+                         ^
+orchestration-core -&gt; orchestration-runtime -&gt; adapters -&gt; applications
+                                               ^
+                         interop/scheme &lt;------ scheme-adapter</code></pre></div><p>普通 Actor 应用只需要 Actor 基础设施。只有应用明确需要图执行、持久等待、模型工具或 Scheme 节点时，才引入对应层。适配器可以使用共享 Actor Runtime，也可以装配专用 Runtime。共享实例只共享基础资源，应用只能取消和回收自己的工作。</p>
+<h2>一次调用的责任分界</h2>
+<ol>
+<li>应用门面完成身份、租户和输入校验，并生成 <code>operation_id</code>。</li>
+<li>Actor 或编排运行时检查期限、预算、能力和版本。</li>
+<li>Core 只处理可序列化的中立值。大对象通过 <code>MediaReference</code> 传递，读取时再次检查租户、大小、版本和有效期。</li>
+<li>适配器执行外部调用并把完成、拒绝、取消和 Unknown 映射为统一结果。</li>
+<li>Runtime 用 CAS 提交检查点和事件，外部通知由 Outbox 发送。</li>
+<li>业务侧根据操作回执确认外部效果。传输成功不能直接等同于业务动作成功。</li>
+</ol>
+<h2>状态和数据的拥有者</h2>
+<div class="table"><table>
+<thead>
+<tr>
+<th>数据</th>
+<th>拥有者</th>
+<th>允许的读写方式</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Actor mailbox 和监督状态</td>
+<td>Actor Runtime</td>
+<td>通过 Actor API 和生命周期回执</td>
+</tr>
+<tr>
+<td>分片布局、代次和写权票据</td>
+<td><code>parrot-node</code>/Directory</td>
+<td>通过版本化布局和 CAS，禁止业务直接改表</td>
+</tr>
+<tr>
+<td>图定义、节点输出和运行事件</td>
+<td>Orchestration Runtime</td>
+<td>通过 Core 类型、事件和检查点存储 trait</td>
+</tr>
+<tr>
+<td>规则、事实快照和解释记录</td>
+<td>Decision</td>
+<td>通过 Decision API，不能从 Workflow 私自修改</td>
+</tr>
+<tr>
+<td>FSM 当前状态和转移版本</td>
+<td>FSM</td>
+<td>通过 FSM command、snapshot 和 adapter</td>
+</tr>
+<tr>
+<td>Provider 用量、MCP 会话和 Agent journal</td>
+<td>Agent</td>
+<td>通过 Provider/MCP/Agent trait，未知费用先冻结</td>
+</tr>
+<tr>
+<td>Scheme 原生值和宿主能力</td>
+<td><code>parrot_scheme</code></td>
+<td>通过 <code>Datum</code>、<code>HostReference</code>、<code>CapabilityRegistry</code> 和 <code>PendingToken</code></td>
+</tr>
+</tbody></table></div>
+<h2>部署形态</h2>
+<h3>Local</h3>
+<p>单进程、内存节点或本地 Actor。适合开发和纯函数图。没有远程路由、故障接管或断电恢复承诺。</p>
+<h3>Connected</h3>
+<p>启用 Remote、Directory、mTLS 和分片路由。适合跨进程调用。必须记录路由版本、调用域、尝试号和 Unknown 查询入口。</p>
+<h3>Durable</h3>
+<p>在 Connected 之上注入 Durable Store、Inbox、Outbox、Timer 和检查点。只有在后端通过 fsync、租约、CAS、恢复和对账测试后，才能把“已确认”解释为可恢复接收。</p>
+<h3>Application-composed</h3>
+<p>Workflow、Decision、Agent 或 FSM 作为平级应用运行。每个应用拥有自己的策略和状态，但可以共享一个已经通过基础设施门禁的 Actor Runtime。</p>
+<h2>扩展规则</h2>
+<ul>
+<li>新应用先依赖 Core，再选择 Runtime 和适配器。</li>
+<li>新的外部系统写 adapter，不把外部字段塞进 Core。</li>
+<li>新的配置来源必须收敛到同一 Rust policy 类型和同一校验错误。</li>
+<li>新的持久后端实现公共 trait，不暴露 SQL 表布局、文件锁和私有 journal。</li>
+<li>新的 Scheme 功能复用原生 <code>Datum</code> 和宿主能力，不复制 VM、continuation 或 capability registry。</li>
+<li>任何能产生外部不可逆效果的节点都必须带 <code>operation_id</code>、幂等键、期限和 Unknown 处理。</li>
+</ul>
+<h2>变更和发布</h2>
+<p>公共契约当前仍处于 <code>0.1.x</code>。新增字段和枚举分支属于兼容风险，业务应通过自己的 DTO 或 facade 隔离。发布前固定源码提交、Cargo.lock、feature、目标平台、协议向量和恢复样本，分别运行单元、集成、故障注入、跨进程、跨语言和长稳验证。文档中的“稳定入口”表示兼容导向的使用路径，不表示所有部署形态已经发布或完成生产验收。</p>
+</template>
 <template id="page-api" data-title="API 使用与稳定性" data-group="API 使用指南" data-source="api/README.md"><h1>API 使用与稳定性</h1>
 <p>从应用需要的最小契约开始。Actor 应用先看 <code>parrot::stable</code> 与 <code>parrot_api::stable</code>，纯内存图直接依赖 Core 和 Runtime。涉及持久化、跨进程或 VM 时，在应用的装配入口注入具体实现。</p>
+<p>完整的 crate 分级和推荐依赖路线见<a href="#stability">API 稳定性与使用分级</a>。本页解释共同规则，后续章节按能力给出具体入口和限制。</p>
 <p>平台级完成条件和仍开放的生产门禁见<a href="../docs/PARROT_PLATFORM_GOAL_INDEX.md">全局目标索引</a>。本页只裁定当前源码中接口的使用等级，不把“有公开符号”解释成“所有部署形态都已验收”。</p>
 <div class="search">
 <input id="symbol" type="search" placeholder="搜索符号或路径，如 NodeExecutor" aria-label="搜索 API">
@@ -1451,7 +1605,7 @@ pending.<span class="hljs-keyword">await</span>?;</code></pre></div><p>首跳缺
 <p>Ordered session 关闭时停止新发送，等待必要回执，再释放会话。接收端重启要使用持久身份和独占目录。仅仅同名重新上线不能证明旧会话已退役。</p>
 </template>
 <template id="page-sharding" data-title="分片、目录与写权" data-group="API 使用指南" data-source="api/sharding.md"><h1>分片、目录与写权</h1>
-<p><strong>锁版可用</strong> 的入口是 <code>ShardHostPolicy</code> 的安装校验。<strong>实验慎用</strong> 的入口包括 <code>PartitionLayout</code> 和自动空闲钝化。生产迁移、按分区的权威组切换和故障接管仍需要宿主、Directory 与外部存储一起验证。</p>
+<p><strong>锁版可用</strong> 的入口是 <code>ShardHostPolicy</code> 的安装校验、现有 <code>ShardFactory</code> Actor 分片和 <code>MemoryEntity</code> 的本机受管执行契约。<strong>实验慎用</strong> 的入口包括 <code>PartitionLayout</code>、自动空闲钝化和跨进程接管。生产迁移、按分区的权威组切换、冷恢复和故障接管仍需要宿主、Directory 与外部存储一起验证。</p>
 <h2>首选 Scheme 配置</h2>
 <p>打开 <code>parrot-node/scheme</code>。已有 <code>ShardConfig</code>、<code>ShardFactory</code> 与运行中的 <code>RunningNode</code> 时，按以下顺序安装。</p>
 <div class="listing"><div>scheme<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
@@ -1542,6 +1696,55 @@ pending.<span class="hljs-keyword">await</span>?;</code></pre></div><p>首跳缺
 <span class="hljs-built_in">assert_eq!</span>(router.<span class="hljs-title function_ invoke__">partition_layout</span>().partition_count, <span class="hljs-number">256</span>);</code></pre></div><p>Serde 可直接读取同一结构的 TOML 或 JSON。启用 <code>parrot-node/scheme</code> 后，使用
 <code>PartitionLayout::from_sexp</code>、<code>from_scheme</code> 或 <code>from_scheme_datum</code> 读取原生 alist。
 当前实现先算分区，再用分区令牌选宿主。每个实体仍单独占用一条 Directory 记录。安装时只接受空组映射或所有分区都指向已配置的组。设置不同组会在发布路由前失败。所有宿主须自行核对布局版本与参数。</p>
+<h2>受管内存实体</h2>
+<p>当业务状态很轻、无需为每个键建立 Actor 注册项时，可以使用
+<code>RunningNode::install_memory_shards</code> 或
+<code>install_memory_shards_with_options</code>。<code>MemoryEntityFactory</code> 只在一个已提交的所有权代次中调用一次，返回的 <code>MemoryEntity</code> 在该键的有界队列中按顺序处理消息。它复用 Actor 分片的 Directory claim、generation、fencing、<code>passivate</code>、<code>close</code> 和成员重排语义，但业务对象运行在受管异步任务中，不占用一个 Parrot runtime child 或普通 Actor 的直接子节点名额。</p>
+<div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-keyword">use</span> parrot_api::types::{ActorResult, BoxedFuture, BoxedMessage};
+<span class="hljs-keyword">use</span> parrot_node::sharding::{MemoryEntity, MemoryEntityFactory, PartitionLayout};
+
+<span class="hljs-keyword">struct</span> <span class="hljs-title class_">Counter</span> { total: <span class="hljs-type">u64</span> }
+<span class="hljs-keyword">impl</span> <span class="hljs-title class_">MemoryEntity</span> <span class="hljs-keyword">for</span> <span class="hljs-title class_">Counter</span> {
+    <span class="hljs-keyword">fn</span> <span class="hljs-title function_">receive</span>&lt;<span class="hljs-symbol">&#x27;a</span>&gt;(
+        &amp;<span class="hljs-symbol">&#x27;a</span> <span class="hljs-keyword">mut</span> <span class="hljs-keyword">self</span>,
+        message: BoxedMessage,
+    ) <span class="hljs-punctuation">-&gt;</span> BoxedFuture&lt;<span class="hljs-symbol">&#x27;a</span>, ActorResult&lt;BoxedMessage&gt;&gt; {
+        <span class="hljs-type">Box</span>::<span class="hljs-title function_ invoke__">pin</span>(<span class="hljs-keyword">async</span> <span class="hljs-keyword">move</span> {
+            <span class="hljs-keyword">let</span> <span class="hljs-variable">value</span> = message.downcast::&lt;<span class="hljs-type">u64</span>&gt;().<span class="hljs-title function_ invoke__">map_err</span>(|_| {
+                parrot_api::errors::ActorError::<span class="hljs-title function_ invoke__">MessageHandlingError</span>(<span class="hljs-string">&quot;counter input&quot;</span>.<span class="hljs-title function_ invoke__">into</span>())
+            })?;
+            <span class="hljs-keyword">self</span>.total += *value;
+            <span class="hljs-title function_ invoke__">Ok</span>(<span class="hljs-type">Box</span>::<span class="hljs-title function_ invoke__">new</span>(<span class="hljs-keyword">self</span>.total) <span class="hljs-keyword">as</span> BoxedMessage)
+        })
+    }
+}
+
+<span class="hljs-keyword">let</span> <span class="hljs-variable">factory</span>: MemoryEntityFactory = std::sync::Arc::<span class="hljs-title function_ invoke__">new</span>(|_entity| {
+    <span class="hljs-title function_ invoke__">Ok</span>(<span class="hljs-type">Box</span>::<span class="hljs-title function_ invoke__">new</span>(Counter { total: <span class="hljs-number">0</span> }))
+});
+<span class="hljs-keyword">let</span> <span class="hljs-variable">router</span> = node.<span class="hljs-title function_ invoke__">install_memory_shards_with_options</span>(
+    config,
+    PartitionLayout::<span class="hljs-title function_ invoke__">partitioned</span>(<span class="hljs-string">&quot;orders&quot;</span>, <span class="hljs-number">256</span>),
+    factory,
+    policy,
+    <span class="hljs-built_in">Default</span>::<span class="hljs-title function_ invoke__">default</span>(),
+).<span class="hljs-keyword">await</span>?;</code></pre></div><p>同一键只允许一个活动代次，消息按键串行，不同键由不同的受管任务并发推进。<code>MemoryEntity::stop</code> 可释放业务资源，失败会阻止该代完成退役。业务状态不会因为进程退出自动恢复，需在处理期间通过 <code>ShardEntity::write_value</code> 或应用自己的 Durable Store 保存。跨进程单次加载、迁移和外部效果 fencing 仍按实验范围验证，不能把本机场景测试当作生产接管证明。</p>
 <h2>按族开启空闲钝化</h2>
 <p>默认关闭。启用 <code>parrot-node/scheme</code> 后，可用静态关联表构造策略。可计算的 Scheme 表达式用 <code>from_scheme</code>，已有原生 Datum 用 <code>from_scheme_datum</code>。以下调用替换上一例的安装调用，同一个族只能安装一次。</p>
 <div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
@@ -1573,11 +1776,51 @@ pending.<span class="hljs-keyword">await</span>?;</code></pre></div><p>首跳缺
 <p><code>max_entities</code> 默认 1024，<code>max_inflight</code> 默认 256，各自范围 1 至 4096。<code>max_members</code> 上限 64。示例允许 8 组，每组 128 个 worker，最多覆盖 1024 个实体。<code>vnodes_per_member</code> 调整哈希环采样密度，不能拿来配置业务分区数量。更改哈希设置前排空整族并保持所有宿主一致。</p>
 <h2>操作与恢复</h2>
 <p>成员变化通过 <code>update_members</code>，单键退役通过 <code>passivate</code>，宿主退出时 <code>close</code>。旧资源释放后仍可能占用目录记录。检查剩余资源槽、快照字节和迁移期间新旧键的并集。读取所有权后在受保护写事务中复核票据，失败则停止旧代写入。</p>
+<h2>版本化布局迁移</h2>
+<p>需要改变 <code>PartitionLayout</code> 时，使用 <code>prepare_layout_migration</code> 和
+<code>apply_layout_migration</code>。准备阶段只生成可序列化的计划，不改变当前路由。应用阶段会再次
+校验源布局仍是当前版本，按 <code>Prepare -&gt; Drain -&gt; Transfer -&gt; Acquire -&gt; Commit -&gt; Complete</code>
+推进计划，并在排空回执返回后才报告完成。计划包含源布局和目标布局，调用方应在自己的控制面
+保存它，以便进程重启后重新提交同一个计划。旧计划、回退版本、不同 <code>layout_id</code> 或隐式变更
+Directory 权威组都会被拒绝。</p>
+<div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-keyword">use</span> parrot_node::sharding::{ShardMigrationPhase, ShardMigrationPlan};
+
+<span class="hljs-keyword">let</span> <span class="hljs-keyword">mut </span><span class="hljs-variable">target</span> = router.<span class="hljs-title function_ invoke__">partition_layout</span>();
+target.revision += <span class="hljs-number">1</span>;
+target.mode = PartitionMode::Partitioned;
+target.partition_count = <span class="hljs-number">256</span>;
+<span class="hljs-keyword">let</span> <span class="hljs-variable">plan</span>: ShardMigrationPlan = router.<span class="hljs-title function_ invoke__">prepare_layout_migration</span>(target)?;
+<span class="hljs-keyword">let</span> <span class="hljs-variable">complete</span> = router.<span class="hljs-title function_ invoke__">apply_layout_migration</span>(plan).<span class="hljs-keyword">await</span>?;
+<span class="hljs-built_in">assert_eq!</span>(complete.phase, ShardMigrationPhase::Complete);</code></pre></div><p>需要控制器重启恢复时，可使用 <code>ShardMigrationController</code> 配合注入的
+<code>ShardMigrationStore</code>。<code>FileShardMigrationStore</code> 提供临时文件写入、<code>fsync</code> 和原子 rename，
+适合单控制器或开发环境。生产环境应实现同一 trait 接入已有 Durable/控制服务，保存计划、键
+游标、快照摘要、未决操作和回退结果。恢复时只有当前布局仍是 source，或已经完整等于 target，
+控制器才会继续，介于两者之间的状态会返回错误并保留人工对账。</p>
+<p>这是当前的锁版可用控制面 API。它提供版本和排空围栏，不替代业务状态复制、外部效果对账
+或多 Directory 权威组切换，生产使用仍需通过双进程故障验收。</p>
 <p><a href="../crates/parrot-node/examples/sharded_register.rs">分片寄存器</a> · <a href="../crates/parrot-remote/examples/directory_read.rs">目录读</a> · <a href="../crates/parrot-remote/examples/durable_directory.rs">持久目录</a> · <a href="../deploy/postgres-shards/001_fence.sql">围栏 SQL</a></p>
 <h2>目录、分区和写权</h2>
 <p>Directory 负责发现和代次，PartitionLayout 负责逻辑键到分区的稳定映射，目标存储负责真正的写权。成员健康和路由缓存都不能代替数据库或业务存储的 fencing。</p>
 <h2>布局迁移</h2>
-<p>layout_id、revision、partition_count、hash_seed 和 key_codec 共同决定映射。改变其中任一项都要排空、迁移和复核。旧布局和新布局不能同时对同一写入提供权威答案。</p>
+<p>layout_id、revision、partition_count、hash_seed 和 key_codec 共同决定映射。改变其中任一项都要
+通过版本化迁移计划排空、迁移和复核。旧布局和新布局不能同时对同一写入提供权威答案。权威
+组切换属于独立的 Directory 迁移，不能借布局迁移接口隐式完成。</p>
 <h2>空闲钝化</h2>
 <p>钝化只适合可恢复或可重建的实体。停止旧 Actor 后才释放目录记录。业务内存状态需要应用自己持久化，暂存消息没有自动跨进程恢复保证。</p>
 <h2>容量</h2>
@@ -2679,6 +2922,214 @@ python3 scripts/check_r5_release_gates.py --root .</code></pre></div><p>归档�
 <p>OrchestrationValue、ProviderEvent、DecisionResult 和 Scheme Datum 投影到 JSON 或其他语言时，保留类型、版本和摘要。不能把 Unknown、精确数、媒体引用或宿主引用压成普通字符串。</p>
 <h2>诊断</h2>
 <p>跨语言错误记录 request_id、operation_id、协议版本和目标语言。收到未知消息时拒绝并保留原始摘要，不猜测默认字段。兼容转换放在边界 adapter。</p>
+</template>
+<template id="page-stability" data-title="API 稳定性与使用分级" data-group="API 使用指南" data-source="api/stability.md"><h1>API 稳定性与使用分级</h1>
+<p>这张表是给应用负责人做依赖决策用的。它不把“公开导出”直接等同于“生产承诺”，而是同时检查门面、消费者、持久数据兼容和故障语义。版本基线为 <code>0.1.x</code>，源码库存绑定到 <code>84078940662f7c4c62d82ab34a282fca0063fc94</code>。</p>
+<h2>分级</h2>
+<div class="table"><table>
+<thead>
+<tr>
+<th>等级</th>
+<th>当前可以使用的范围</th>
+<th>使用方式</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>稳定入口</td>
+<td><code>parrot::stable</code>、<code>parrot_api::stable</code>、Core 中立契约、Provider SPI、Scheme wire v2</td>
+<td>新应用优先使用。用 builder 或 DTO 隔离新增字段和枚举分支</td>
+</tr>
+<tr>
+<td>锁版可用</td>
+<td>Runtime 节点契约、Durable trait、Actor/Agent/FSM/Workflow adapter、分片策略</td>
+<td>固定 commit、Cargo.lock 和 feature。升级时重跑恢复、错误、回执和兼容矩阵</td>
+</tr>
+<tr>
+<td>实验 / 慎用</td>
+<td>远程接管、PostgreSQL/文件 Durable 实现、真实 Provider、MCP 跨机、流式 journal、FSM durable backend、Scheme resident host</td>
+<td>只能包在应用 facade 后，保留故障注入、Unknown 查询、回退和未决记录</td>
+</tr>
+<tr>
+<td>不要新用</td>
+<td><code>InlineSchemeHost</code>、旧 Scheme Datum、compatibility 重导出、私有 mailbox、文件锁、SQL 表布局、具体供应商实现</td>
+<td>只用于迁移旧工程或测试。新代码使用替代入口</td>
+</tr>
+</tbody></table></div>
+<h2>契约矩阵</h2>
+<div class="table"><table>
+<thead>
+<tr>
+<th>crate 或模块</th>
+<th>推荐入口</th>
+<th>级别</th>
+<th>证据和边界</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>parrot</code> / <code>parrot-api</code></td>
+<td><code>parrot::stable::*</code>、<code>parrot_api::stable::*</code>、<code>RequestDeadline</code>、类型化消息</td>
+<td>稳定入口</td>
+<td>稳定门面有单元测试。引擎内部模块和动态擦除类型不属于同一承诺</td>
+</tr>
+<tr>
+<td><code>parrot-orchestration-core</code></td>
+<td><code>FlowDefinition</code>、<code>NodeSpec</code>、<code>OrchestrationValue</code>、<code>SchemaDescriptor</code>、<code>BudgetSnapshot</code>、<code>EventEnvelope</code></td>
+<td>稳定入口</td>
+<td>不依赖 Actor、Provider、MCP 或 VM。值和图契约适合跨适配器复用</td>
+</tr>
+<tr>
+<td><code>parrot-orchestration-runtime</code></td>
+<td><code>NodeExecutor</code>、<code>MemoryNode</code>、<code>NodeRegistry</code>、<code>RunRequest</code>、<code>CancellationHandle</code>、<code>EventBus</code></td>
+<td>锁版可用</td>
+<td>内存执行和运行状态可用。跨主机接管、持久恢复和完整长稳仍按目标索引验收</td>
+</tr>
+<tr>
+<td><code>parrot-agent-provider-api</code></td>
+<td><code>Provider</code>、<code>ModelRequest</code>、<code>ModelResponse</code>、<code>ProviderEvent</code>、<code>ProviderError</code>、<code>RunUsage</code></td>
+<td>稳定入口</td>
+<td>供应商和公司网关都实现同一个 SPI。网络重试、扣费和未知费用由实现单独证明</td>
+</tr>
+<tr>
+<td><code>parrot-orchestration-parrot-adapter</code></td>
+<td><code>ActorNodeAdapter</code>、<code>ActorNodeRequest</code>、<code>DeliveryReceipt</code>、<code>ActorStreamServer</code></td>
+<td>锁版可用 / 流式实验</td>
+<td>Ask/Tell 适配契约已公开。流式背压、断线恢复和跨机接管仍需对应报告</td>
+</tr>
+<tr>
+<td><code>parrot-workflow-*</code></td>
+<td><code>WorkflowDefinition</code>、<code>ActivitySpec</code>、<code>TimerSpec</code>、<code>WaitEventSpec</code>、<code>SubflowSpec</code></td>
+<td>锁版可用</td>
+<td>领域对象和 lowering 可用。跨进程长任务恢复、补偿和有界并行按 D11 验收</td>
+</tr>
+<tr>
+<td><code>parrot-decision-*</code></td>
+<td><code>RuleSet</code>、<code>DecisionTable</code>、<code>Predicate</code>、<code>DecisionResult</code>、<code>ConflictStrategy</code></td>
+<td>锁版可用</td>
+<td>规则、解释、事实快照和概率接口存在。外部事实、策略发布和概率回放按 D09 验收</td>
+</tr>
+<tr>
+<td><code>parrot-fsm-*</code></td>
+<td><code>StateMachineEngine</code>、<code>StateMachineDefinition</code>、<code>FsmInstanceCmd</code>、<code>FsmInstanceReply</code></td>
+<td>实验 / 慎用</td>
+<td>可独立运行并可接 Decision。跨主机时钟、持久定时器和回放需要独立证据</td>
+</tr>
+<tr>
+<td><code>parrot-node::sharding</code></td>
+<td><code>ShardHostPolicy</code>、<code>PartitionLayout</code>、<code>MemoryEntityFactory</code>、<code>ShardMigrationPlan</code></td>
+<td>实验 / 慎用</td>
+<td>单机和受管实体场景已验证。生产迁移、双机 fencing、反向迁移和容量压力仍开放</td>
+</tr>
+<tr>
+<td><code>parrot-orchestration-scheme-api</code></td>
+<td><code>wire::*</code></td>
+<td>稳定入口</td>
+<td>v2 是 VM-neutral ABI。compatibility 模块仅为迁移保留</td>
+</tr>
+<tr>
+<td><code>parrot-orchestration-scheme-adapter</code></td>
+<td><code>SchemeNode</code>、<code>SchemeProjection</code>、<code>SchemeControl</code>、<code>SchemeContinuationAdmission</code></td>
+<td>锁版可用 / resident 实验</td>
+<td>复用 <code>parrot_scheme::Datum</code>。VM 生命周期和宿主能力必须按部署环境验证</td>
+</tr>
+<tr>
+<td><code>interop/scheme</code></td>
+<td><code>Datum</code>、<code>HostReference</code>、<code>CapabilityRegistry</code>、<code>PendingToken</code>、<code>VmTemplate</code>、<code>SharedTemplate</code></td>
+<td>锁版可用</td>
+<td>原生 Scheme 体系是权威表示。阻塞回调、租户隔离和跨主机凭据仍需门禁</td>
+</tr>
+<tr>
+<td><code>parrot-agent-mcp</code></td>
+<td>MCP session、tool definition、transport trait</td>
+<td>实验 / 慎用</td>
+<td>参数校验和审批边界已定义。跨机恢复、重复计费和未知费用需要真实 MCP 消费者</td>
+</tr>
+</tbody></table></div>
+<h2>推荐依赖路线</h2>
+<h3>纯 Actor 应用</h3>
+<div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-keyword">use</span> parrot::stable::{Message, ParrotActorSystem, RequestDeadline};</code></pre></div><p>只安装 Actor 基础设施。不要因为未来可能使用 Workflow 或 Scheme 而提前引入它们。</p>
+<h3>纯内存图</h3>
+<div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-keyword">use</span> parrot_orchestration_core::{FlowDefinition, NodeSpec, OrchestrationValue};
+<span class="hljs-keyword">use</span> parrot_orchestration_runtime::{MemoryNode, NodeExecutor};</code></pre></div><p>节点使用 <code>NodeExecutor</code>，数据使用 <code>OrchestrationValue</code>。只有需要重启恢复时才注入 Durable trait。</p>
+<h3>Provider 或公司网关</h3>
+<div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-keyword">use</span> parrot_agent_provider_api::{ModelRequest, ModelResponse, Provider, RunUsage};</code></pre></div><p>实现 <code>Provider</code>，把 HTTP、供应商 SDK、凭据轮换和费用结算藏在实现 crate。业务只依赖 SPI。</p>
+<h3>Scheme 节点</h3>
+<div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-keyword">use</span> parrot_scheme::{CapabilityRegistry, Datum, SchemeActor, SharedTemplate};
+<span class="hljs-keyword">use</span> parrot_orchestration_scheme_api::wire;</code></pre></div><p><code>Datum</code> 是第一性表示，wire v2 只负责编排消息。JSON 只能作为显式 projection 或配置输入，不能成为 VM 内部值。</p>
+<h2>不要依赖的内容</h2>
+<p>不要直接构造 mailbox、Actor registry、Directory 表、Durable 文件、PostgreSQL 表、Agent journal 或 Scheme VM 私有状态。不要把“请求已经发送”“取消已经送达”或“流连接已经建立”写成外部业务完成。对任何可能产生副作用的请求，都保存 <code>operation_id</code>，遇到 Unknown 先查询再决定补偿或重试。</p>
+<h2>升级检查清单</h2>
+<ol>
+<li>固定源码提交、Cargo.lock、feature、编译目标和运行配置。</li>
+<li>检查新增枚举分支、字段默认值、错误分类和 wire 版本。</li>
+<li>重跑同键幂等、旧代拒写、deadline、取消、Unknown、恢复和回执样本。</li>
+<li>对持久数据执行旧版本读取、新版本写入和回滚演练。</li>
+<li>重新生成 <code>documents/api/inventory.js</code>，运行 <code>npm run test:api --prefix documents/tools</code> 和完整页面检查。</li>
+</ol>
+<p>“稳定入口”是当前源码的兼容导向入口，不能替代 crates.io 发布、跨平台验证或生产容量验收。未有对应证据的功能必须继续标成“实验 / 慎用”或“已实现待验证”。</p>
 </template>
 <template id="page-01-core-runtime" data-title="Orchestration Core 与 Runtime：先跑通一张图" data-group="编排专题" data-source="orchestration/01-core-runtime.md"><h1>Orchestration Core 与 Runtime：先跑通一张图</h1>
 <p>这篇带你完成一件具体的事：创建一张只依赖内存节点的流程图，让它在本地运行、并行、汇合、暂停和返回结果。你会看到哪些类型属于 Core，哪些类型属于 Runtime，为什么这个边界能让同一张图既能在单元测试里跑，也能在后面接入 Actor、数据库或 Scheme。</p>
