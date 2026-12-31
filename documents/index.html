@@ -2983,7 +2983,7 @@ python3 scripts/check_r5_release_gates.py --root .</code></pre></div><p>归档�
 <p>跨语言错误记录 request_id、operation_id、协议版本和目标语言。收到未知消息时拒绝并保留原始摘要，不猜测默认字段。兼容转换放在边界 adapter。</p>
 </template>
 <template id="page-stability" data-title="API 稳定性与使用分级" data-group="API 使用指南" data-source="api/stability.md"><h1>API 稳定性与使用分级</h1>
-<p>这张表是给应用负责人做依赖决策用的。它不把“公开导出”直接等同于“生产承诺”，而是同时检查门面、消费者、持久数据兼容和故障语义。版本基线为 <code>0.1.x</code>，源码库存绑定到 <code>0be751cef48c8cbb2b726e7cbbf9fd7570e48942</code>。逐项的使用边界、迁移建议和升级检查见<a href="#compatibility">API 兼容性评估</a>。</p>
+<p>这张表是给应用负责人做依赖决策用的。它不把“公开导出”直接等同于“生产承诺”，而是同时检查门面、消费者、持久数据兼容和故障语义。版本基线为 <code>0.1.x</code>，源码库存绑定到 <code>074e1619e32cbcc3c3742e10434eb90ae25a3f5c</code>。逐项的使用边界、迁移建议和升级检查见<a href="#compatibility">API 兼容性评估</a>。</p>
 <h2>分级</h2>
 <div class="table"><table>
 <thead>
@@ -3193,7 +3193,7 @@ python3 scripts/check_r5_release_gates.py --root .</code></pre></div><p>归档�
 <template id="page-compatibility" data-title="API 兼容性评估" data-group="API 使用指南" data-source="api/compatibility.md"><h1>API 兼容性评估</h1>
 <p>这篇页面把当前源码的公开 API 分成可以直接开发、需要锁版隔离、实验慎用和不要新用四个范围。它回答的是应用负责人最常见的问题，即现在应该依赖哪些类型，哪些能力只证明了接口存在，哪些能力还没有足够的生产语义证据。</p>
 <h2>评估基线</h2>
-<p>本页的 API 库存绑定到源码提交 <code>0be751cef48c8cbb2b726e7cbbf9fd7570e48942</code>。该候选新增了 PostgreSQL 迁移快照后端的公开类型，因此本页和索引已按同一源码重新生成。升级到新的源码提交时，必须重新生成 <a href="api/inventory.js"><code>inventory.js</code></a>，再重跑<a href="#testing">页面和 API 门禁</a>。</p>
+<p>本页的 API 库存绑定到源码提交 <code>074e1619e32cbcc3c3742e10434eb90ae25a3f5c</code>。该候选新增了 PostgreSQL 迁移快照后端的公开类型并通过严格 Clippy，因此本页和索引已按同一源码重新生成。升级到新的源码提交时，必须重新生成 <a href="api/inventory.js"><code>inventory.js</code></a>，再重跑<a href="#testing">页面和 API 门禁</a>。</p>
 <p>当前相关 crate 的版本仍位于 <code>0.1.x</code>。这意味着 Cargo 的兼容范围不能被当成完整的稳定承诺。<code>0.1.1</code> 到后续 <code>0.1</code> 补丁通常可以保持兼容，但新增枚举分支、收紧校验和改变恢复语义仍可能影响应用。只有固定源码提交、锁文件、特性组合、目标平台和验证报告，才能形成一个可复现的依赖基线。</p>
 <h2>总体裁定</h2>
 <div class="table"><table>
