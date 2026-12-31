@@ -2927,7 +2927,7 @@ python3 scripts/check_r5_release_gates.py --root .</code></pre></div><p>归档�
 <p>跨语言错误记录 request_id、operation_id、协议版本和目标语言。收到未知消息时拒绝并保留原始摘要，不猜测默认字段。兼容转换放在边界 adapter。</p>
 </template>
 <template id="page-stability" data-title="API 稳定性与使用分级" data-group="API 使用指南" data-source="api/stability.md"><h1>API 稳定性与使用分级</h1>
-<p>这张表是给应用负责人做依赖决策用的。它不把“公开导出”直接等同于“生产承诺”，而是同时检查门面、消费者、持久数据兼容和故障语义。版本基线为 <code>0.1.x</code>，源码库存绑定到 <code>6ef34c5b60c4e72e12f0dbbe2d8efbf2deb3cfe2</code>。</p>
+<p>这张表是给应用负责人做依赖决策用的。它不把“公开导出”直接等同于“生产承诺”，而是同时检查门面、消费者、持久数据兼容和故障语义。版本基线为 <code>0.1.x</code>，源码库存绑定到 <code>7147ada0bf0a89458eb900cd0d3b6ec21d1b18c0</code>。</p>
 <h2>分级</h2>
 <div class="table"><table>
 <thead>
@@ -4797,7 +4797,7 @@ revision 分离的单调序号，阶段、键游标或终态变化都会推进�
 旧控制器会收到明确的 stale 错误，不能继续覆盖新控制器的阶段。</p>
 <p><code>FileShardMigrationStore</code> 使用每个族独立的 <code>create_new</code> 文件 lease，跨同一主机的进程先按
 owner PID/token 竞争 lease，再在 lease 内完成比较和写入。已退出进程的过期 lease 通过原子
-rename 回收，真实双进程测试覆盖等待、释放和写入顺序。它仍是单机参考后端，不能代替跨主机
+rename 回收，Unix 使用无信号 PID 探测，Windows 使用 <code>OpenProcess</code>/<code>WaitForSingleObject</code>，真实双进程测试覆盖等待、释放和写入顺序。它仍是单机参考后端，不能代替跨主机
 生产后端。生产后端需要把比较和写入放进同一个数据库或控制服务事务，并绑定 owner、lease
 和 fencing token。
 路由切换与 journal 提交之间仍可能出现进程中断，恢复器必须依据当前布局和持久阶段重试幂等操作，

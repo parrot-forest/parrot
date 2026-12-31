@@ -200,7 +200,7 @@ revision 分离的单调序号，阶段、键游标或终态变化都会推进�
 
 `FileShardMigrationStore` 使用每个族独立的 `create_new` 文件 lease，跨同一主机的进程先按
 owner PID/token 竞争 lease，再在 lease 内完成比较和写入。已退出进程的过期 lease 通过原子
-rename 回收，真实双进程测试覆盖等待、释放和写入顺序。它仍是单机参考后端，不能代替跨主机
+rename 回收，Unix 使用无信号 PID 探测，Windows 使用 `OpenProcess`/`WaitForSingleObject`，真实双进程测试覆盖等待、释放和写入顺序。它仍是单机参考后端，不能代替跨主机
 生产后端。生产后端需要把比较和写入放进同一个数据库或控制服务事务，并绑定 owner、lease
 和 fencing token。
 路由切换与 journal 提交之间仍可能出现进程中断，恢复器必须依据当前布局和持久阶段重试幂等操作，
