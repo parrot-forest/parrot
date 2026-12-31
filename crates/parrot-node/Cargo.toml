@@ -52,6 +52,9 @@ scheme = ["dep:parrot-scheme", "parrot-app/scheme"]
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
 [lib]
 name = "parrot_node"
 path = "src/lib.rs"
