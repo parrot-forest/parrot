@@ -33,6 +33,10 @@ async fn host_transactions() -> Result<(), Error> {
         route,
         key: b"rust-entity",
     };
+    let gate = PostgresRoutingGate::new(
+        pool.clone(),
+        RoutingGateKey::new("tenant", "app", "family", b"key".to_vec()).unwrap(),
+    );
     let other = Operations {
         activation: &activation,
         route: Route {
@@ -57,6 +61,16 @@ async fn host_transactions() -> Result<(), Error> {
         max_bytes: 1024,
     };
     let mut tx = pool.begin().await?;
+    gate.require_route_tx(
+        &mut tx,
+        route.version,
+        route.layout,
+        &activation.group,
+        &activation.resource,
+        activation.ticket,
+    )
+    .await
+    .map_err(|error| Error::Protocol(error.to_string()))?;
     assert!(matches!(
         op.accept(&mut tx, request()).await?,
         Admission::Inserted(_)
