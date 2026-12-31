@@ -204,6 +204,10 @@ fn complete_inventory_and_capability_positions_are_unique() {
             "bin:parrot.dylib.Reply#v1",
             #[cfg(feature = "dylib")]
             "bin:parrot.dylib.Tell#v1",
+            "bin:parrot.scheme.Ask#v1",
+            "bin:parrot.scheme.RawDeliver#v1",
+            "bin:parrot.scheme.Reply#v1",
+            "bin:parrot.scheme.Tell#v1",
             #[cfg(feature = "wasm")]
             "bin:parrot.wasm.Ask#v1",
             #[cfg(feature = "wasm")]
