@@ -70,8 +70,9 @@ mod policy;
 pub use layout::{PartitionHashAlgorithm, PartitionKeyCodec, PartitionLayout, PartitionMode};
 pub use lifecycle::ShardLifecyclePolicy;
 pub use migration::{
-    FileShardMigrationStore, ShardMigrationController, ShardMigrationPhase, ShardMigrationPlan,
-    ShardMigrationStore,
+    FileShardMigrationSnapshotStore, FileShardMigrationStore, ShardMigrationController,
+    ShardMigrationPhase, ShardMigrationPlan, ShardMigrationSnapshot, ShardMigrationSnapshotStore,
+    ShardMigrationStore, MAX_SHARD_MIGRATION_SNAPSHOT_BYTES,
 };
 pub use policy::ShardHostPolicy;
 

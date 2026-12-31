@@ -8,6 +8,7 @@
 
 use super::{error, segment, ActorResult, PartitionLayout};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -169,6 +170,205 @@ impl ShardMigrationPlan {
             .checked_add(1)
             .ok_or_else(|| error("shard migration journal revision overflow"))?;
         Ok(())
+    }
+}
+
+/// Maximum payload accepted by the bundled snapshot reference store. Larger
+/// application state should be kept in an external object store and passed by
+/// an authenticated reference.
+pub const MAX_SHARD_MIGRATION_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
+
+/// A versioned, content-addressed business snapshot transferred during a
+/// shard layout migration. The migration controller does not interpret the
+/// payload. It only enforces identity, layout and monotonic state metadata.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShardMigrationSnapshot {
+    pub family: String,
+    pub key: String,
+    pub source_generation: u64,
+    pub state_revision: u64,
+    pub layout_revision: u64,
+    pub payload: Vec<u8>,
+    pub payload_sha256: String,
+}
+
+impl ShardMigrationSnapshot {
+    pub fn new(
+        family: impl Into<String>,
+        key: impl Into<String>,
+        source_generation: u64,
+        state_revision: u64,
+        layout_revision: u64,
+        payload: Vec<u8>,
+    ) -> ActorResult<Self> {
+        let payload_sha256 = digest_snapshot_payload(&payload);
+        let snapshot = Self {
+            family: family.into(),
+            key: key.into(),
+            source_generation,
+            state_revision,
+            layout_revision,
+            payload,
+            payload_sha256,
+        };
+        snapshot.validate()?;
+        Ok(snapshot)
+    }
+
+    pub fn validate(&self) -> ActorResult<()> {
+        if !segment(&self.family, 64)
+            || !valid_snapshot_key(&self.key)
+            || self.layout_revision == 0
+            || self.payload.len() > MAX_SHARD_MIGRATION_SNAPSHOT_BYTES
+            || self.payload_sha256.len() != 64
+            || !self
+                .payload_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+            || self.payload_sha256 != digest_snapshot_payload(&self.payload)
+        {
+            return Err(error("invalid shard migration snapshot"));
+        }
+        Ok(())
+    }
+}
+
+fn digest_snapshot_payload(payload: &[u8]) -> String {
+    let mut digest = Sha256::new();
+    digest.update(payload);
+    hex::encode(digest.finalize())
+}
+
+/// Persistence boundary for business snapshots. `transfer` is idempotent for
+/// the same state revision and digest. `acquire` verifies the requested target
+/// layout before returning a snapshot to the new owner.
+#[async_trait::async_trait]
+pub trait ShardMigrationSnapshotStore: Send + Sync {
+    async fn transfer(&self, snapshot: &ShardMigrationSnapshot) -> ActorResult<()>;
+    async fn acquire(
+        &self,
+        family: &str,
+        key: &str,
+        target_layout_revision: u64,
+    ) -> ActorResult<ShardMigrationSnapshot>;
+}
+
+/// Single-host reference implementation of [`ShardMigrationSnapshotStore`].
+///
+/// Each snapshot is stored as an independently replaceable JSON file. The
+/// business key is represented by a SHA-256 path component, so arbitrary
+/// application keys cannot escape the configured root. The family lease is
+/// shared with [`FileShardMigrationStore`] and serializes transfers with plan
+/// updates on the same host. Production deployments should replace this with
+/// a transactional durable store and an external object store for large state.
+#[derive(Clone, Debug)]
+pub struct FileShardMigrationSnapshotStore {
+    journal: FileShardMigrationStore,
+}
+
+impl FileShardMigrationSnapshotStore {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            journal: FileShardMigrationStore::new(root),
+        }
+    }
+
+    /// Configure the same-host family lease used for snapshot replacement.
+    pub fn with_lock_policy(mut self, lock_wait: Duration, stale_lock_after: Duration) -> Self {
+        self.journal = self.journal.with_lock_policy(lock_wait, stale_lock_after);
+        self
+    }
+
+    fn path(&self, family: &str, key: &str) -> ActorResult<PathBuf> {
+        if !segment(family, 64) || !valid_snapshot_key(key) {
+            return Err(error("invalid shard migration snapshot identity"));
+        }
+        Ok(self.journal.root.join(format!(
+            "{family}.snapshot.{}.json",
+            digest_snapshot_key(key)
+        )))
+    }
+
+    async fn load_unlocked(
+        &self,
+        family: &str,
+        key: &str,
+    ) -> ActorResult<Option<ShardMigrationSnapshot>> {
+        let path = self.path(family, key)?;
+        let bytes = match tokio::fs::read(&path).await {
+            Ok(bytes) => bytes,
+            Err(io_error) if io_error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(io_error) => return Err(error(format!("read migration snapshot: {io_error}"))),
+        };
+        let snapshot: ShardMigrationSnapshot = serde_json::from_slice(&bytes)
+            .map_err(|e| error(format!("decode migration snapshot: {e}")))?;
+        snapshot.validate()?;
+        if snapshot.family != family || snapshot.key != key {
+            return Err(error("migration snapshot identity does not match its path"));
+        }
+        Ok(Some(snapshot))
+    }
+}
+
+fn digest_snapshot_key(key: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(key.as_bytes());
+    hex::encode(digest.finalize())
+}
+
+fn valid_snapshot_key(key: &str) -> bool {
+    !key.is_empty() && key.len() <= 256 && key != "." && key != ".."
+}
+
+#[async_trait::async_trait]
+impl ShardMigrationSnapshotStore for FileShardMigrationSnapshotStore {
+    async fn transfer(&self, snapshot: &ShardMigrationSnapshot) -> ActorResult<()> {
+        snapshot.validate()?;
+        let _gate = self.journal.gate.lock().await;
+        let _lock = self.journal.acquire_lock(&snapshot.family).await?;
+        let existing = self.load_unlocked(&snapshot.family, &snapshot.key).await?;
+        if let Some(existing) = existing {
+            if snapshot.state_revision < existing.state_revision {
+                return Err(error("older shard migration snapshot revision"));
+            }
+            if snapshot.state_revision == existing.state_revision {
+                if snapshot == &existing {
+                    return Ok(());
+                }
+                return Err(error(
+                    "conflicting shard migration snapshot at the same revision",
+                ));
+            }
+            if snapshot.source_generation < existing.source_generation
+                || snapshot.layout_revision < existing.layout_revision
+            {
+                return Err(error("shard migration snapshot metadata moved backwards"));
+            }
+        }
+        let path = self.path(&snapshot.family, &snapshot.key)?;
+        let bytes = serde_json::to_vec_pretty(snapshot)
+            .map_err(|e| error(format!("encode migration snapshot: {e}")))?;
+        FileShardMigrationStore::atomic_write(&path, &bytes).await
+    }
+
+    async fn acquire(
+        &self,
+        family: &str,
+        key: &str,
+        target_layout_revision: u64,
+    ) -> ActorResult<ShardMigrationSnapshot> {
+        if target_layout_revision == 0 {
+            return Err(error("invalid target shard migration layout revision"));
+        }
+        let snapshot = self
+            .load_unlocked(family, key)
+            .await?
+            .ok_or_else(|| error("missing shard migration snapshot"))?;
+        if snapshot.layout_revision != target_layout_revision {
+            return Err(error("shard migration snapshot layout revision mismatch"));
+        }
+        Ok(snapshot)
     }
 }
 
@@ -634,6 +834,63 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("stale shard migration journal"));
         assert_eq!(store.load("orders").await.unwrap(), Some(next));
+    }
+
+    #[test]
+    fn migration_snapshot_is_content_addressed_and_validated() {
+        let snapshot =
+            ShardMigrationSnapshot::new("orders", "order/42", 7, 3, 2, b"state".to_vec()).unwrap();
+        assert_eq!(snapshot.payload_sha256.len(), 64);
+        assert!(snapshot.validate().is_ok());
+
+        let mut corrupted = snapshot.clone();
+        corrupted.payload[0] = b'X';
+        assert!(corrupted.validate().is_err());
+        assert!(ShardMigrationSnapshot::new("../orders", "key", 1, 1, 1, Vec::new(),).is_err());
+    }
+
+    #[tokio::test]
+    async fn snapshot_store_transfer_is_idempotent_and_monotonic() {
+        let root = tempfile::tempdir().unwrap();
+        let store = FileShardMigrationSnapshotStore::new(root.path());
+        let snapshot =
+            ShardMigrationSnapshot::new("orders", "order/42", 7, 3, 2, b"state".to_vec()).unwrap();
+        store.transfer(&snapshot).await.unwrap();
+        store.transfer(&snapshot).await.unwrap();
+        assert_eq!(
+            store.acquire("orders", "order/42", 2).await.unwrap(),
+            snapshot
+        );
+
+        let older =
+            ShardMigrationSnapshot::new("orders", "order/42", 7, 2, 2, b"older".to_vec()).unwrap();
+        assert!(store.transfer(&older).await.is_err());
+
+        let conflicting =
+            ShardMigrationSnapshot::new("orders", "order/42", 7, 3, 2, b"other".to_vec()).unwrap();
+        assert!(store.transfer(&conflicting).await.is_err());
+
+        let newer =
+            ShardMigrationSnapshot::new("orders", "order/42", 8, 4, 2, b"newer".to_vec()).unwrap();
+        store.transfer(&newer).await.unwrap();
+        assert_eq!(store.acquire("orders", "order/42", 2).await.unwrap(), newer);
+    }
+
+    #[tokio::test]
+    async fn snapshot_store_rejects_layout_mismatch_and_corrupt_files() {
+        let root = tempfile::tempdir().unwrap();
+        let store = FileShardMigrationSnapshotStore::new(root.path());
+        let snapshot =
+            ShardMigrationSnapshot::new("orders", "order-1", 1, 1, 9, b"state".to_vec()).unwrap();
+        store.transfer(&snapshot).await.unwrap();
+        assert!(store.acquire("orders", "order-1", 8).await.is_err());
+
+        let path = root.path().join(format!(
+            "orders.snapshot.{}.json",
+            digest_snapshot_key("order-1")
+        ));
+        tokio::fs::write(path, b"broken").await.unwrap();
+        assert!(store.acquire("orders", "order-1", 9).await.is_err());
     }
 
     #[tokio::test]
