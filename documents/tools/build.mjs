@@ -9,7 +9,7 @@ const esc=s=>s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&g
 const groups=[
  ['开发手册','book-open',['README']],
  ['架构设计','layers',['README','execution','recovery','extensions','deployment','boundaries','components'].map(p=>'architecture/'+p)],
- ['API 使用指南','braces',['README','actor','lifecycle','host','remote','sharding','graph','adapters','durable','workflow','decision','fsm','agent','media','errors','observability','testing','release','scheme','interop','stability'].map(p=>'api/'+p)],
+ ['API 使用指南','braces',['README','actor','lifecycle','host','remote','sharding','graph','adapters','durable','workflow','decision','fsm','agent','media','errors','observability','testing','release','scheme','interop','stability','compatibility'].map(p=>'api/'+p)],
  ['编排专题','book-open-text',fs.readdirSync('orchestration').filter(f=>/^\d\d-.*\.md$/.test(f)).sort().map(f=>'orchestration/'+f.slice(0,-3))],
  ['WebSearch 案例','globe',['README',...fs.readdirSync('cases/websearch').filter(p=>/^\d+.*\.md$/.test(p)).sort().map(f=>f.slice(0,-3))].map(p=>'cases/websearch/'+p)]
 ]

@@ -2,7 +2,7 @@
 
 从应用需要的最小契约开始。Actor 应用先看 `parrot::stable` 与 `parrot_api::stable`，纯内存图直接依赖 Core 和 Runtime。涉及持久化、跨进程或 VM 时，在应用的装配入口注入具体实现。
 
-完整的 crate 分级和推荐依赖路线见[API 稳定性与使用分级](stability.md)。本页解释共同规则，后续章节按能力给出具体入口和限制。
+完整的 crate 分级和推荐依赖路线见[API 稳定性与使用分级](stability.md)。需要判断一个接口现在能否用于业务依赖时，再看[API 兼容性评估](compatibility.md)。本页解释共同规则，后续章节按能力给出具体入口和限制。
 
 平台级完成条件和仍开放的生产门禁见[全局目标索引](../../docs/PARROT_PLATFORM_GOAL_INDEX.md)。本页只裁定当前源码中接口的使用等级，不把“有公开符号”解释成“所有部署形态都已验收”。
 

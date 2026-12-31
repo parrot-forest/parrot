@@ -2,7 +2,7 @@
 
 一个本地计数器只需要 Actor。要让请求跨节点、让流程在重启后继续，或让模型调用工具，再按需要添加对应的组件。普通 Actor 不需要引入 Orchestration、Workflow、Decision、Agent、FSM 或 Scheme。
 
-[打开离线手册](index.html) · [架构设计](architecture/README.md) · [API 使用指南](api/README.md) · [编排专题](orchestration/01-core-runtime.md) · [WebSearch 案例](cases/websearch/README.md)
+[打开离线手册](index.html) · [架构设计](architecture/README.md) · [API 使用指南](api/README.md) · [API 兼容性评估](api/compatibility.md) · [编排专题](orchestration/01-core-runtime.md) · [WebSearch 案例](cases/websearch/README.md)
 
 本手册对应的范围、完成条件和未验证边界以[平台全局目标索引](../docs/PARROT_PLATFORM_GOAL_INDEX.md)为准。`documents/` 负责开发者阅读体验，`docs/` 负责架构决策、执行计划和验收证据，两者不会把未验证能力写成发布承诺。
 
