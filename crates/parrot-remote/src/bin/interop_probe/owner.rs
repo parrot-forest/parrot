@@ -25,6 +25,7 @@ pub struct Gateway {
     ready: watch::Receiver<Option<Result<u16, String>>>,
     finished: Receipt,
 }
+#[derive(Clone)]
 pub struct GatewaySpec {
     pub command: Vec<std::ffi::OsString>,
     pub node: &'static str,
@@ -32,6 +33,40 @@ pub struct GatewaySpec {
     pub port: u16,
     pub inline_ray: bool,
     pub startup_output_limit: usize,
+}
+
+/// Stop one owned gateway and start the same external consumer again. The
+/// caller keeps its `RemoteActorSystem` and remote references, so a successful
+/// probe after this function proves link replacement rather than construction
+/// of a fresh client. Passing port zero requests a fresh ephemeral endpoint,
+/// which avoids relying on OS-specific TIME_WAIT reuse rules.
+pub async fn restart(
+    current: &mut Gateway,
+    mut spec: GatewaySpec,
+    port: u16,
+    startup: Duration,
+) -> Result<Gateway, String> {
+    current.retire().await?;
+    let configured_port = spec.port.to_string();
+    let port_argument = spec
+        .command
+        .iter_mut()
+        .find(|argument| argument.to_str() == Some(configured_port.as_str()))
+        .ok_or_else(|| {
+            format!("gateway restart command does not contain configured port {configured_port}")
+        })?;
+    *port_argument = port.to_string().into();
+    spec.port = port;
+    let mut replacement = Gateway::spawn(spec, startup)?;
+    let actual = replacement.ready().await?;
+    if port != 0 && actual != port {
+        let _ = replacement.retire().await;
+        return Err(format!(
+            "gateway restart bound port {actual}, expected original port {port}"
+        ));
+    }
+    let _ = actual;
+    Ok(replacement)
 }
 pub fn source_root() -> Result<PathBuf, String> {
     std::env::var_os("PARROT_SOURCE_ROOT")

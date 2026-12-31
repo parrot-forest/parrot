@@ -14,7 +14,7 @@ use parrot_api::types::BoxedMessage;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use {
     parrot_api::address::ActorRef,
-    parrot_remote::{LocalLookup, RemoteActorSystem, RemoteConfig},
+    parrot_remote::{LocalLookup, RemoteActorRef, RemoteActorSystem, RemoteConfig},
     std::path::PathBuf,
     std::sync::Arc,
     std::time::{Duration, Instant},
@@ -233,6 +233,84 @@ async fn exercise(client: &Arc<RemoteActorSystem>, port: u16) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn exercise_reconnected(
+    client: &Arc<RemoteActorSystem>,
+    echo: &RemoteActorRef,
+    port: u16,
+) -> Result<()> {
+    // The old sender has already been retired by the owner. A request through
+    // the same reference must fail instead of silently using a stale route.
+    let old = tokio::time::timeout(
+        Duration::from_secs(2),
+        echo.send(Box::new(InteropEcho(u64::MAX - 1))),
+    )
+    .await
+    .map_err(|_| "old connection request did not fail after process retirement")?;
+    if old.is_ok() {
+        return Err("request unexpectedly succeeded on retired connection".into());
+    }
+    if !client.callbacks.is_empty() {
+        return Err(format!(
+            "connection loss leaked {} callback slots",
+            client.callbacks.len()
+        ));
+    }
+
+    client
+        .connect(&parrot_remote::NodeAddr::tcp(
+            "jvm-gw-1",
+            std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        ))
+        .await
+        .map_err(|e| format!("reconnect handshake failed: {e}"))?;
+    let reply = echo
+        .send(Box::new(InteropEcho(42)))
+        .await
+        .map_err(|e| format!("same reference after reconnect failed: {e}"))?;
+    if reply.downcast_ref::<InteropEchoed>().map(|value| value.0) != Some(42) {
+        return Err("same reference returned an invalid reply after reconnect".into());
+    }
+
+    // Abort a caller while the external request is being admitted. The
+    // callback registry must release the caller-owned slot even if the peer
+    // wins the race and sends a reply after the future is dropped.
+    let cancelled = {
+        let echo = echo.clone();
+        tokio::spawn(async move { echo.send(Box::new(InteropEcho(44))).await })
+    };
+    tokio::task::yield_now().await;
+    cancelled.abort();
+    let _ = cancelled.await;
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    if !client.callbacks.is_empty() {
+        return Err(format!(
+            "caller cancellation leaked {} callback slots",
+            client.callbacks.len()
+        ));
+    }
+
+    // This is an explicit capability/version gate. The JVM consumer does not
+    // advertise the newer ordered batch extension, so the request is rejected
+    // before a frame is emitted. It prevents a mixed-version peer from being
+    // treated as compatible merely because basic Wire v1 traffic works.
+    let unsupported = echo
+        .clone()
+        .require_peer_capabilities(&["ORDERED_BATCH"])
+        .map_err(|e| format!("capability requirement construction failed: {e}"))?;
+    let error = unsupported
+        .send(Box::new(InteropEcho(43)))
+        .await
+        .expect_err("unsupported capability must be rejected");
+    if !error.to_string().contains("capability") {
+        return Err(format!("unexpected capability refusal: {error}"));
+    }
+    println!(
+        "JVM reconnect: retired request rejected, same ref recovered, callback cleanup and capability refusal PASS"
+    );
+    Ok(())
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 async fn run() -> Result<()> {
     Err("verified gateway process ownership requires Linux or macOS".into())
@@ -242,24 +320,22 @@ async fn run() -> Result<()> {
     let options = options::Options::parse(Duration::from_secs(15), Duration::from_secs(60))?;
     let cp = classpath()?;
     let mut signals = options::Signals::new()?;
-    let mut gateway = owner::Gateway::spawn(
-        owner::GatewaySpec {
-            command: vec![
-                "java".into(),
-                "-cp".into(),
-                cp,
-                "parrot.protocol.jvm.ParrotGatewayMain".into(),
-                options.port.to_string().into(),
-                "120".into(),
-            ],
-            node: "jvm-gw-1",
-            marker: "PARROT_JVM_PORT=",
-            port: options.port,
-            inline_ray: false,
-            startup_output_limit: 64 * 1024,
-        },
-        options.startup,
-    )?;
+    let spec = owner::GatewaySpec {
+        command: vec![
+            "java".into(),
+            "-cp".into(),
+            cp.clone(),
+            "parrot.protocol.jvm.ParrotGatewayMain".into(),
+            options.port.to_string().into(),
+            "120".into(),
+        ],
+        node: "jvm-gw-1",
+        marker: "PARROT_JVM_PORT=",
+        port: options.port,
+        inline_ray: false,
+        startup_output_limit: 64 * 1024,
+    };
+    let mut gateway = owner::Gateway::spawn(spec.clone(), options.startup)?;
     let started = tokio::select! {
         result = gateway.ready() => result,
         _ = signals.cancelled() => Err("interrupted during gateway startup".into()),
@@ -272,10 +348,38 @@ async fn run() -> Result<()> {
                 Arc::new(NoopLookup),
             ) {
                 Ok(client) => {
-                    let business = tokio::select! {
+                    let initial = tokio::select! {
                         result = tokio::time::timeout(options.business, exercise(&client, port)) => result.unwrap_or_else(|_| Err("interop matrix deadline exceeded".into())),
                         _ = signals.cancelled() => Err("interrupted during business verification".into()),
                         result = gateway.ended() => Err(format!("gateway ended during business verification: {result:?}")),
+                    };
+                    let business = if let Err(error) = initial {
+                        Err(error)
+                    } else {
+                        let echo = client
+                            .remote_ref("parrot://jvm-gw-1/jvm/user/echo")
+                            .map_err(|e| e.to_string());
+                        match echo {
+                            Err(error) => Err(error),
+                            Ok(echo) => {
+                                let restarted =
+                                    owner::restart(&mut gateway, spec.clone(), 0, options.startup)
+                                        .await;
+                                match restarted {
+                                    Ok(replacement) => {
+                                        gateway = replacement;
+                                        // The restarted gateway deliberately uses a fresh
+                                        // endpoint to avoid depending on TIME_WAIT reuse.
+                                        let new_port = gateway
+                                            .ready()
+                                            .await
+                                            .map_err(|e| format!("restart readiness lost: {e}"))?;
+                                        exercise_reconnected(&client, &echo, new_port).await
+                                    }
+                                    Err(error) => Err(format!("gateway restart failed: {error}")),
+                                }
+                            }
+                        }
                     };
                     let shutdown =
                         tokio::time::timeout(Duration::from_secs(5), client.shutdown()).await;
