@@ -13,7 +13,9 @@ use parrot_api::{
 use parrot_node::{
     configuration::NodeSettings,
     runtime::RunningNode,
-    sharding::{ShardConfig, ShardEntity, ShardFactory, ShardRouter},
+    sharding::{
+        MemoryEntity, MemoryEntityFactory, ShardConfig, ShardEntity, ShardFactory, ShardRouter,
+    },
     NEcho, NEchoed, NGet, NGetTotal, NGot, NInc, NPut, NSlowEcho, NTotal,
 };
 use parrot_remote::{
@@ -158,13 +160,23 @@ async fn shard_worker() {
     let events = new_events();
     let config = ShardConfig::new("process", members.clone(), "router-process", authorities);
     #[cfg(feature = "postgres")]
-    let router = if std::env::var_os("SHARD_TEST_FENCE").is_some() {
+    let router = if std::env::var_os("SHARD_WORKER_MEMORY").is_some() {
+        node.install_memory_shards(config, memory_factory(&events))
+            .await
+            .unwrap()
+    } else if std::env::var_os("SHARD_TEST_FENCE").is_some() {
         postgres::install(&node, config, events.clone()).await
     } else {
         node.install_shards(config, factory(&events)).await.unwrap()
     };
     #[cfg(not(feature = "postgres"))]
-    let router = node.install_shards(config, factory(&events)).await.unwrap();
+    let router = if std::env::var_os("SHARD_WORKER_MEMORY").is_some() {
+        node.install_memory_shards(config, memory_factory(&events))
+            .await
+            .unwrap()
+    } else {
+        node.install_shards(config, factory(&events)).await.unwrap()
+    };
     node.thread
         .spawn(
             Box::new(Control {
@@ -246,12 +258,36 @@ async fn process_with_authorities(
 ) -> Process {
     worker(config, members, authorities, postgres, None).await
 }
+async fn memory_process(
+    config: &std::path::Path,
+    members: &[NodeAddr],
+    authorities: &NodeAddr,
+) -> Process {
+    memory_process_with_authorities(config, members, std::slice::from_ref(authorities)).await
+}
+async fn memory_process_with_authorities(
+    config: &std::path::Path,
+    members: &[NodeAddr],
+    authorities: &[NodeAddr],
+) -> Process {
+    worker_with_mode(config, members, authorities, false, None, true).await
+}
 async fn worker(
     config: &std::path::Path,
     members: &[NodeAddr],
     authorities: &[NodeAddr],
     postgres: bool,
     swim_seed: Option<&NodeAddr>,
+) -> Process {
+    worker_with_mode(config, members, authorities, postgres, swim_seed, false).await
+}
+async fn worker_with_mode(
+    config: &std::path::Path,
+    members: &[NodeAddr],
+    authorities: &[NodeAddr],
+    postgres: bool,
+    swim_seed: Option<&NodeAddr>,
+    memory: bool,
 ) -> Process {
     let addresses = |nodes: &[NodeAddr]| {
         nodes
@@ -263,9 +299,13 @@ async fn worker(
     let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
     cmd.env_remove("SHARD_TEST_SWIM_SEED")
         .env_remove("SHARD_TEST_FENCE")
+        .env_remove("SHARD_WORKER_MEMORY")
         .env_remove("PARROT_TEST_PG_ADMIN");
     if postgres {
         cmd.env("SHARD_TEST_FENCE", "1");
+    }
+    if memory {
+        cmd.env("SHARD_WORKER_MEMORY", "1");
     }
     if let Some(seed) = swim_seed {
         cmd.env(
@@ -361,9 +401,14 @@ async fn control(remote: &Arc<RemoteActorSystem>, node: &str, command: &str, val
 async fn mtls_processes_route_both_ways_handoff_state_and_refuse_crash_takeover() {
     process_contract(Scenario::Graceful).await;
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mtls_processes_managed_memory_entity_single_activation_and_handoff() {
+    process_contract(Scenario::Memory).await;
+}
 #[derive(Clone, Copy)]
 enum Scenario {
     Graceful,
+    Memory,
     #[cfg(feature = "postgres")]
     FenceOrder,
     #[cfg(feature = "postgres")]
@@ -389,7 +434,7 @@ async fn process_contract(scenario: Scenario) {
         "router-dir.test",
         "router-client.test",
     ];
-    let postgres = !matches!(scenario, Scenario::Graceful);
+    let postgres = !matches!(scenario, Scenario::Graceful | Scenario::Memory);
     #[cfg(feature = "postgres")]
     let third = matches!(
         scenario,
@@ -506,9 +551,17 @@ async fn process_contract(scenario: Scenario) {
         return;
     }
     drop(sockets[0].take());
-    let a = process(&configs[0], &members, &peer, postgres).await;
+    let a = if matches!(scenario, Scenario::Memory) {
+        memory_process(&configs[0], &members, &peer).await
+    } else {
+        process(&configs[0], &members, &peer, postgres).await
+    };
     drop(sockets[1].take());
-    let b = process(&configs[1], &members, &peer, postgres).await;
+    let b = if matches!(scenario, Scenario::Memory) {
+        memory_process(&configs[1], &members, &peer).await
+    } else {
+        process(&configs[1], &members, &peer, postgres).await
+    };
     #[cfg(feature = "postgres")]
     if third {
         drop(sockets[3].take());
@@ -551,6 +604,38 @@ async fn process_contract(scenario: Scenario) {
         .unwrap();
     let (old_a, old_b) = tokio::join!(generation(&to_a), generation(&to_b));
     assert_ne!(old_a, old_b);
+    let mut activations = Vec::new();
+    for value in 0..32_u64 {
+        let remote = remote.clone();
+        let path = format!("parrot://{}/_shards/process/{key_b}", names[1]);
+        activations.push(tokio::spawn(async move {
+            let actor = remote.remote_ref(&path).unwrap();
+            actor
+                .send_with_timeout(Box::new(NEcho(value)), Some(WAIT))
+                .await
+                .unwrap()
+                .downcast::<NEchoed>()
+                .unwrap()
+                .0
+        }));
+    }
+    for (value, task) in activations.into_iter().enumerate() {
+        assert_eq!(task.await.unwrap(), value as u64);
+    }
+    let owner_control = remote
+        .remote_ref(&format!("parrot://{}/test/control", names[1]))
+        .unwrap();
+    assert_eq!(
+        owner_control
+            .send_with_timeout(Box::new(NGet(key_b.clone())), Some(WAIT))
+            .await
+            .unwrap()
+            .downcast::<NTotal>()
+            .unwrap()
+            .0,
+        1,
+        "same key was activated more than once in one process"
+    );
     assert_eq!(
         owner(&authority, &format!("/shards/process/{key_b}"))
             .await
@@ -654,7 +739,11 @@ async fn process_contract(scenario: Scenario) {
             .as_deref(),
         Some(names[0])
     );
-    let restarted = process(&configs[0], &members, &peer, false).await;
+    let restarted = if matches!(scenario, Scenario::Memory) {
+        memory_process(&configs[0], &members, &peer).await
+    } else {
+        process(&configs[0], &members, &peer, false).await
+    };
     remote.connect(&members[0]).await.unwrap();
     // Same node identity is not proof that its previous generation retired.
     control(&remote, names[0], "members", names[0]).await;
@@ -827,6 +916,84 @@ fn factory(events: &Arc<Events>) -> ShardFactory {
             entity.value.as_ref().map(|v| v.value.to_vec()),
         ));
         Ok(Box::new(EntityActor {
+            entity,
+            events: events.clone(),
+        }))
+    })
+}
+struct MemoryCounter {
+    entity: ShardEntity,
+    events: Arc<Events>,
+}
+impl Drop for MemoryCounter {
+    fn drop(&mut self) {
+        self.events.dropped.fetch_add(1, Ordering::SeqCst);
+    }
+}
+impl MemoryEntity for MemoryCounter {
+    fn receive<'a>(
+        &'a mut self,
+        message: BoxedMessage,
+    ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
+        Box::pin(async move {
+            if let Some(NEcho(value)) = message.downcast_ref::<NEcho>() {
+                self.events.processed.lock().unwrap().push((
+                    self.entity.key.clone(),
+                    *value,
+                    TraceContext::current(),
+                ));
+                return Ok(Box::new(NEchoed(*value)) as BoxedMessage);
+            }
+            if message.is::<NGetTotal>() {
+                return Ok(Box::new(NTotal(self.entity.generation)) as BoxedMessage);
+            }
+            if let Some(NSlowEcho(millis)) = message.downcast_ref::<NSlowEcho>() {
+                self.events.entered.notify_one();
+                tokio::time::sleep(Duration::from_millis(*millis)).await;
+                return Ok(Box::new(NEchoed(*millis)) as BoxedMessage);
+            }
+            if let Some(NPut(identity, value)) = message.downcast_ref::<NPut>() {
+                let (id, revision) = identity.split_once(':').unwrap();
+                let revision = (revision != "none").then(|| revision.parse().unwrap());
+                let status = self
+                    .entity
+                    .write_value(id, revision, value.as_bytes().to_vec(), WAIT)
+                    .await?;
+                let reply = match status {
+                    OwnershipStatus::Applied {
+                        outcome: OwnershipOutcome::ValueChanged { value, .. },
+                        ..
+                    } => Some(value.revision.to_string()),
+                    _ => None,
+                };
+                return Ok(Box::new(NGot(reply)) as BoxedMessage);
+            }
+            if message.is::<NGet>() {
+                let status = self.entity.read_value(WAIT).await?;
+                let reply = match status {
+                    OwnershipStatus::Applied {
+                        outcome: OwnershipOutcome::ValueObserved { value, .. },
+                        ..
+                    } => value.map(|v| String::from_utf8(v.value.to_vec()).unwrap()),
+                    _ => panic!("unexpected state response"),
+                };
+                return Ok(Box::new(NGot(reply)) as BoxedMessage);
+            }
+            Err(ActorError::MessageHandlingError(
+                "unsupported memory test message".into(),
+            ))
+        })
+    }
+}
+fn memory_factory(events: &Arc<Events>) -> MemoryEntityFactory {
+    let events = events.clone();
+    Arc::new(move |entity| {
+        events.created.lock().unwrap().push((
+            entity.key.clone(),
+            entity.generation,
+            entity.value.as_ref().map(|v| v.value.to_vec()),
+        ));
+        Ok(Box::new(MemoryCounter {
             entity,
             events: events.clone(),
         }))
