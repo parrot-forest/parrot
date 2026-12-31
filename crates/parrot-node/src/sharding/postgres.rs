@@ -7,10 +7,12 @@ use sqlx::{postgres::PgArguments, query::Query, Error, PgTransaction, Postgres, 
 use uuid::Uuid;
 mod admission;
 mod effects;
+mod migration;
 pub use admission::{AdmissionFailure, DurableAdmission, Rejection};
 #[cfg(test)]
 mod tests;
 pub use effects::{Dispatch, Effect, EffectBatch};
+pub use migration::{PostgresShardMigrationSnapshotStore, SnapshotRoute};
 
 #[derive(Clone)]
 pub(super) struct Activation {

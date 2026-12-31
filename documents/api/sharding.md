@@ -199,6 +199,18 @@ SPI，并把路由 gate、fencing ticket、业务快照、回执和 outbox 放�
 在没有共同写入屏障时，迁移必须停写并保留 `Unknown`，不能把文件 store 的成功当成生产迁移
 完成。
 
+启用 `parrot-node` 的 `postgres` feature 后，可使用
+`PostgresShardMigrationSnapshotStore` 和 `SnapshotRoute` 接入
+[`007_migration_snapshots.sql`](../../deploy/postgres-shards/007_migration_snapshots.sql)。构造
+store 时同时提供 source 和 target route。Transfer 会用 source `route_proof` 校验
+`gate_version`、layout、Directory ticket 和 `require_current`，所以 source 必须仍为 active。
+Acquire 允许目标处于 sealed 或 active。sealed 只校验目标 ticket，active 还会重新执行完整
+`require_route`。数据库函数在事务里验证 payload、SHA-256、16 MiB 上限、目标 layout、同
+revision 幂等、同 revision 冲突和旧 revision 拒绝。`transfer_batch` 和 `acquire_batch` 使用
+同一事务。提交返回错误时结果是 Unknown，调用方应使用 `observe` 或原快照重试，不能将网络
+断开解释成失败或成功。该后端仍属于实验 / 慎用范围，必须在真实 PostgreSQL 场景通过
+`tools/shard_routing_gate.sh --rust` 后再扩大流量。
+
 [分片寄存器](../../crates/parrot-node/examples/sharded_register.rs) · [目录读](../../crates/parrot-remote/examples/directory_read.rs) · [持久目录](../../crates/parrot-remote/examples/durable_directory.rs) · [围栏 SQL](../../deploy/postgres-shards/001_fence.sql)
 
 ## 目录、分区和写权

@@ -41,7 +41,7 @@ reject() {
     fi
 }
 sql -c 'SHOW server_version'
-for migration in deploy/postgres-shards/00{1,2,3,4,5,6}_*.sql; do
+for migration in deploy/postgres-shards/00{1,2,3,4,5,6,7}_*.sql; do
     sql -f "$migration"
 done
 old="00000000-0000-4000-8000-000000000001"
@@ -70,6 +70,19 @@ reject "SET ROLE app_reader; $src_guard" 42501
 reject "SET ROLE app_reader; $observe" 42501
 reject "SET ROLE app_reader; UPDATE parrot_shard.routing_gate SET phase='active'" 42501
 printf 'PASS initialization, scope, group, ticket and role isolation\n'
+
+# Migration snapshots use the source route proof for every write.  Replays are
+# idempotent, conflicting bytes at one revision are rejected, and an older
+# revision cannot move the handoff backwards.
+snapshot_transfer="SELECT parrot_shard.transfer_migration_snapshot"
+snapshot_proof="ROW($scope,2,1,$source)::parrot_shard.route_proof"
+snapshot_digest="sha256(convert_to('state','UTF8'))"
+check "$snapshot_transfer($snapshot_proof,'entity-snapshot',7,3,2,convert_to('state','UTF8'),$snapshot_digest)" inserted
+check "$snapshot_transfer($snapshot_proof,'entity-snapshot',7,3,2,convert_to('state','UTF8'),$snapshot_digest)" replay
+reject "$snapshot_transfer($snapshot_proof,'entity-snapshot',7,3,2,convert_to('other','UTF8'),sha256(convert_to('other','UTF8')))" P0003
+reject "$snapshot_transfer($snapshot_proof,'entity-snapshot',7,2,2,convert_to('older','UTF8'),sha256(convert_to('older','UTF8')))" 55000
+check "SELECT source_generation,state_revision,layout_revision,convert_from(payload,'UTF8') FROM parrot_shard.observe_migration_snapshot($scope,'entity-snapshot')" "7|3|2|state"
+printf 'PASS migration snapshot fencing, digest, replay and monotonic revision\n'
 
 proof="ROW($scope,2,1,$source)::parrot_shard.route_proof"
 accept="SELECT * FROM parrot_shard.accept_operation"
@@ -144,6 +157,9 @@ check "$observe" "5|2|dst|bucket-b|active|18"
 check "$lookup($identity)" "1|Pending"
 reject "$admit" 55000
 successor="ROW($scope,5,2,$target)::parrot_shard.route_proof"
+snapshot_acquire="SELECT source_generation,state_revision,layout_revision,convert_from(payload,'UTF8') FROM parrot_shard.acquire_migration_snapshot"
+check "$snapshot_acquire($scope,'entity-snapshot',5,2,'dst','bucket-b','$new')" "7|3|2|state"
+reject "$snapshot_acquire($scope,'entity-snapshot',4,2,'dst','bucket-b','$new')" 55000
 check "$accept($successor,'entity','issuer','alpha','v1:input',$deadline,2,12)" "1|Pending||f"
 printf 'PASS durable receipt after crash and new-owner reconciliation\n'
 claim="SELECT operation_seq,outcome,epoch,input_revision FROM parrot_shard.claim_operation"

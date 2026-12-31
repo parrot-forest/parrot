@@ -160,7 +160,7 @@ FSM 可以独立运行，也可以作为 Decision 的状态组件。`StateMachin
 | 能力 | 使用前必须证明的事实 |
 |---|---|
 | 远程 Actor 接管 | 旧代拒写、取消状态、回执恢复、重连和 Unknown 查询 |
-| PostgreSQL Durable | 同一事务边界、fencing、索引容量、迁移和故障重启 |
+| PostgreSQL Durable 与迁移快照 | `PostgresShardMigrationSnapshotStore`、同一事务边界、source route fencing、sealed/active target acquisition、索引容量、迁移和故障重启 |
 | 文件 Durable | fsync、原子替换、锁恢复、磁盘满和损坏处理 |
 | MCP 跨机 | capability 协商、工具参数校验、审批、重复调用、任务恢复和未知费用 |
 | 真实 Provider | 限额、流式断线、取消、重试、费用对账和媒体能力 |
