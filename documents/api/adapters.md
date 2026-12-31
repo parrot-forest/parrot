@@ -59,7 +59,29 @@ fn remote_stream(
 2. 每次拉取只允许一帧。容量为一的队列填满后，第二次写入会等待消费，期间不会请求第三帧。等待时间从同一截止点扣除。
 3. 终帧必须带摘要。超时、断线或丢失终帧可能返回 `Unknown`，保留原操作号核对消费游标和业务回执。取消通知不证明生产者已停止。
 
-普通通道只限制排队条数。单帧字节限制、持久恢复和跨语言协商需分别核对。参见[三节点、TCP、QUIC 和本机 mTLS 测试](../../crates/parrot-orchestration/parrot-orchestration-parrot-adapter/tests/remote.rs)。
+普通通道只限制排队条数。参见[三节点、TCP、QUIC 和本机 mTLS 测试](../../crates/parrot-orchestration/parrot-orchestration-parrot-adapter/tests/remote.rs)。
+
+## 限制单帧大小
+
+**实验 / 慎用**。同一会话从发出拉取到响应返回只保留一个在途请求，生产者阻塞时并发拉取会被拒绝。取消不需要等待空闲额度。配置单帧策略时，分别在生产端和消费端安装限制。下面的 256 KiB 是示例参数。
+
+```rust
+use parrot_orchestration_core::ValueLimits;
+use parrot_orchestration_parrot_adapter::ActorStreamServer;
+
+let limits = ValueLimits {
+    max_encoded_bytes: 256 * 1024,
+    max_depth: 32,
+    max_nodes: 4096,
+};
+let server = ActorStreamServer::new(NonZeroUsize::MIN, Duration::from_secs(30))
+    .with_value_limits(limits);
+let adapter = remote_stream(remote, consume).with_stream_value_limits(limits);
+```
+
+生产端按 Core 带类型标签的编码计字节，包括引号、转义和二进制值的编码开销。等于上限允许通过。普通块和终帧超限时停止生产，保留未决记录，超限内容不会追加到日志。客户端独立校验，超限时不会交给业务消费者。通过适配器回放时相同检查仍然生效，未确认的帧保留原序号。
+
+未配置时沿用原有行为。服务端和客户端各自执行本地策略，当前没有在连接上交换这两个限额。单帧值上限不能用作完整 Wire 帧长度或整条连接的内存上限。直接调用独立恢复对象时，宿主还要对恢复用的消费端设置等效限制。参见[额度与回放测试](../../crates/parrot-orchestration/parrot-orchestration-parrot-adapter/src/stream/journal.rs)。
 
 ## Agent 子运行
 

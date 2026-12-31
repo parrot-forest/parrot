@@ -21446,7 +21446,37 @@ pending.<span class="hljs-keyword">await</span>?;</code></pre></div><p>首跳缺
 <li>每次拉取只允许一帧。容量为一的队列填满后，第二次写入会等待消费，期间不会请求第三帧。等待时间从同一截止点扣除。</li>
 <li>终帧必须带摘要。超时、断线或丢失终帧可能返回 <code>Unknown</code>，保留原操作号核对消费游标和业务回执。取消通知不证明生产者已停止。</li>
 </ol>
-<p>普通通道只限制排队条数。单帧字节限制、持久恢复和跨语言协商需分别核对。参见<a href="../crates/parrot-orchestration/parrot-orchestration-parrot-adapter/tests/remote.rs">三节点、TCP、QUIC 和本机 mTLS 测试</a>。</p>
+<p>普通通道只限制排队条数。参见<a href="../crates/parrot-orchestration/parrot-orchestration-parrot-adapter/tests/remote.rs">三节点、TCP、QUIC 和本机 mTLS 测试</a>。</p>
+<h2>限制单帧大小</h2>
+<p><strong>实验 / 慎用</strong>。同一会话从发出拉取到响应返回只保留一个在途请求，生产者阻塞时并发拉取会被拒绝。取消不需要等待空闲额度。配置单帧策略时，分别在生产端和消费端安装限制。下面的 256 KiB 是示例参数。</p>
+<div class="listing"><div>rust<button type="button" title="复制代码" aria-label="复制代码" class="copy"><!-- @license lucide-static v0.468.0 - ISC -->
+<svg aria-hidden="true"
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+</button></div><pre><code><span class="hljs-keyword">use</span> parrot_orchestration_core::ValueLimits;
+<span class="hljs-keyword">use</span> parrot_orchestration_parrot_adapter::ActorStreamServer;
+
+<span class="hljs-keyword">let</span> <span class="hljs-variable">limits</span> = ValueLimits {
+    max_encoded_bytes: <span class="hljs-number">256</span> * <span class="hljs-number">1024</span>,
+    max_depth: <span class="hljs-number">32</span>,
+    max_nodes: <span class="hljs-number">4096</span>,
+};
+<span class="hljs-keyword">let</span> <span class="hljs-variable">server</span> = ActorStreamServer::<span class="hljs-title function_ invoke__">new</span>(NonZeroUsize::MIN, Duration::<span class="hljs-title function_ invoke__">from_secs</span>(<span class="hljs-number">30</span>))
+    .<span class="hljs-title function_ invoke__">with_value_limits</span>(limits);
+<span class="hljs-keyword">let</span> <span class="hljs-variable">adapter</span> = <span class="hljs-title function_ invoke__">remote_stream</span>(remote, consume).<span class="hljs-title function_ invoke__">with_stream_value_limits</span>(limits);</code></pre></div><p>生产端按 Core 带类型标签的编码计字节，包括引号、转义和二进制值的编码开销。等于上限允许通过。普通块和终帧超限时停止生产，保留未决记录，超限内容不会追加到日志。客户端独立校验，超限时不会交给业务消费者。通过适配器回放时相同检查仍然生效，未确认的帧保留原序号。</p>
+<p>未配置时沿用原有行为。服务端和客户端各自执行本地策略，当前没有在连接上交换这两个限额。单帧值上限不能用作完整 Wire 帧长度或整条连接的内存上限。直接调用独立恢复对象时，宿主还要对恢复用的消费端设置等效限制。参见<a href="../crates/parrot-orchestration/parrot-orchestration-parrot-adapter/src/stream/journal.rs">额度与回放测试</a>。</p>
 <h2>Agent 子运行</h2>
 <p><code>AgentActivity::new(Arc&lt;GraphRunner&gt;)</code> 连接图与模型运行器。按部署注入 <code>with_child_run_store</code>、<code>with_journal</code> 和 <code>with_media_store</code>，用 <code>with_media_uri_policy</code> 限定来源。对同一运行的多个步骤使用 <code>inspect_step</code>、<code>pause_step</code>、<code>resume_step</code>、<code>cancel_step</code>，避免控制其他子运行。恢复时 <code>reconcile_child</code> 对齐子状态、费用与外部效果，再决定父步骤结果。</p>
 <p><a href="../integration/parrot-actor-orchestration/README.md">Actor 独立消费者</a> · <a href="../crates/parrot-orchestration/parrot-orchestration-agent-adapter/src/lib.rs">Agent 适配器</a></p>
