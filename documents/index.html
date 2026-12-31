@@ -1862,6 +1862,17 @@ fsync、原子替换和内容摘要，不提供跨主机 fencing、数据库事�
 SPI，并把路由 gate、fencing ticket、业务快照、回执和 outbox 放在可证明的事务边界内。
 在没有共同写入屏障时，迁移必须停写并保留 <code>Unknown</code>，不能把文件 store 的成功当成生产迁移
 完成。</p>
+<p>启用 <code>parrot-node</code> 的 <code>postgres</code> feature 后，可使用
+<code>PostgresShardMigrationSnapshotStore</code> 和 <code>SnapshotRoute</code> 接入
+<a href="../deploy/postgres-shards/007_migration_snapshots.sql"><code>007_migration_snapshots.sql</code></a>。构造
+store 时同时提供 source 和 target route。Transfer 会用 source <code>route_proof</code> 校验
+<code>gate_version</code>、layout、Directory ticket 和 <code>require_current</code>，所以 source 必须仍为 active。
+Acquire 允许目标处于 sealed 或 active。sealed 只校验目标 ticket，active 还会重新执行完整
+<code>require_route</code>。数据库函数在事务里验证 payload、SHA-256、16 MiB 上限、目标 layout、同
+revision 幂等、同 revision 冲突和旧 revision 拒绝。<code>transfer_batch</code> 和 <code>acquire_batch</code> 使用
+同一事务。提交返回错误时结果是 Unknown，调用方应使用 <code>observe</code> 或原快照重试，不能将网络
+断开解释成失败或成功。该后端仍属于实验 / 慎用范围，必须在真实 PostgreSQL 场景通过
+<code>tools/shard_routing_gate.sh --rust</code> 后再扩大流量。</p>
 <p><a href="../crates/parrot-node/examples/sharded_register.rs">分片寄存器</a> · <a href="../crates/parrot-remote/examples/directory_read.rs">目录读</a> · <a href="../crates/parrot-remote/examples/durable_directory.rs">持久目录</a> · <a href="../deploy/postgres-shards/001_fence.sql">围栏 SQL</a></p>
 <h2>目录、分区和写权</h2>
 <p>Directory 负责发现和代次，PartitionLayout 负责逻辑键到分区的稳定映射，目标存储负责真正的写权。成员健康和路由缓存都不能代替数据库或业务存储的 fencing。</p>
@@ -2972,7 +2983,7 @@ python3 scripts/check_r5_release_gates.py --root .</code></pre></div><p>归档�
 <p>跨语言错误记录 request_id、operation_id、协议版本和目标语言。收到未知消息时拒绝并保留原始摘要，不猜测默认字段。兼容转换放在边界 adapter。</p>
 </template>
 <template id="page-stability" data-title="API 稳定性与使用分级" data-group="API 使用指南" data-source="api/stability.md"><h1>API 稳定性与使用分级</h1>
-<p>这张表是给应用负责人做依赖决策用的。它不把“公开导出”直接等同于“生产承诺”，而是同时检查门面、消费者、持久数据兼容和故障语义。版本基线为 <code>0.1.x</code>，源码库存绑定到 <code>11a61d6d503182e93bcb371f7540e1c6e7752dbf</code>。逐项的使用边界、迁移建议和升级检查见<a href="#compatibility">API 兼容性评估</a>。</p>
+<p>这张表是给应用负责人做依赖决策用的。它不把“公开导出”直接等同于“生产承诺”，而是同时检查门面、消费者、持久数据兼容和故障语义。版本基线为 <code>0.1.x</code>，源码库存绑定到 <code>0be751cef48c8cbb2b726e7cbbf9fd7570e48942</code>。逐项的使用边界、迁移建议和升级检查见<a href="#compatibility">API 兼容性评估</a>。</p>
 <h2>分级</h2>
 <div class="table"><table>
 <thead>
@@ -3063,9 +3074,9 @@ python3 scripts/check_r5_release_gates.py --root .</code></pre></div><p>归档�
 </tr>
 <tr>
 <td><code>parrot-node::sharding</code></td>
-<td><code>ShardHostPolicy</code>、<code>PartitionLayout</code>、<code>MemoryEntityFactory</code>、<code>ShardMigrationPlan</code>、<code>ShardMigrationSnapshotStore</code></td>
+<td><code>ShardHostPolicy</code>、<code>PartitionLayout</code>、<code>MemoryEntityFactory</code>、<code>ShardMigrationPlan</code>、<code>ShardMigrationSnapshotStore</code>、<code>PostgresShardMigrationSnapshotStore</code></td>
 <td>实验 / 慎用</td>
-<td>单机和受管实体场景已验证。文件快照仅为单机参考，生产迁移、双机 fencing、反向迁移和容量压力仍开放</td>
+<td>单机和受管实体场景已验证。PostgreSQL 快照后端已接入 route fencing、幂等和目标获取 API，但真实数据库、双机接管、反向迁移和容量压力仍开放</td>
 </tr>
 <tr>
 <td><code>parrot-orchestration-scheme-api</code></td>
@@ -3182,7 +3193,7 @@ python3 scripts/check_r5_release_gates.py --root .</code></pre></div><p>归档�
 <template id="page-compatibility" data-title="API 兼容性评估" data-group="API 使用指南" data-source="api/compatibility.md"><h1>API 兼容性评估</h1>
 <p>这篇页面把当前源码的公开 API 分成可以直接开发、需要锁版隔离、实验慎用和不要新用四个范围。它回答的是应用负责人最常见的问题，即现在应该依赖哪些类型，哪些能力只证明了接口存在，哪些能力还没有足够的生产语义证据。</p>
 <h2>评估基线</h2>
-<p>本页的 API 库存绑定到源码提交 <code>11a61d6d503182e93bcb371f7540e1c6e7752dbf</code>。当前工作树后续提交只刷新了手册和迁移文档，没有改变这批公开 API 的源码形状。升级到新的源码提交时，必须重新生成 <a href="api/inventory.js"><code>inventory.js</code></a>，再重跑<a href="#testing">页面和 API 门禁</a>。</p>
+<p>本页的 API 库存绑定到源码提交 <code>0be751cef48c8cbb2b726e7cbbf9fd7570e48942</code>。该候选新增了 PostgreSQL 迁移快照后端的公开类型，因此本页和索引已按同一源码重新生成。升级到新的源码提交时，必须重新生成 <a href="api/inventory.js"><code>inventory.js</code></a>，再重跑<a href="#testing">页面和 API 门禁</a>。</p>
 <p>当前相关 crate 的版本仍位于 <code>0.1.x</code>。这意味着 Cargo 的兼容范围不能被当成完整的稳定承诺。<code>0.1.1</code> 到后续 <code>0.1</code> 补丁通常可以保持兼容，但新增枚举分支、收紧校验和改变恢复语义仍可能影响应用。只有固定源码提交、锁文件、特性组合、目标平台和验证报告，才能形成一个可复现的依赖基线。</p>
 <h2>总体裁定</h2>
 <div class="table"><table>
@@ -3380,8 +3391,8 @@ python3 scripts/check_r5_release_gates.py --root .</code></pre></div><p>归档�
 <td>旧代拒写、取消状态、回执恢复、重连和 Unknown 查询</td>
 </tr>
 <tr>
-<td>PostgreSQL Durable</td>
-<td>同一事务边界、fencing、索引容量、迁移和故障重启</td>
+<td>PostgreSQL Durable 与迁移快照</td>
+<td><code>PostgresShardMigrationSnapshotStore</code>、同一事务边界、source route fencing、sealed/active target acquisition、索引容量、迁移和故障重启</td>
 </tr>
 <tr>
 <td>文件 Durable</td>
