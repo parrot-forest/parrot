@@ -66,10 +66,29 @@ impl ShardNodePolicy {
 }
 
 fn decode<T: DeserializeOwned>(datum: &Datum) -> ActorResult<T> {
+    let fields = fields(datum)?
+        .into_iter()
+        .map(|(name, value)| unsigned(value, &name).map(|n| (name, n)))
+        .collect::<ActorResult<Vec<_>>>()?;
+    let map = MapDeserializer::<_, serde::de::value::Error>::new(fields.into_iter());
+    T::deserialize(map).map_err(|e| error(format!("invalid shard policy: {e}")))
+}
+
+pub(in crate::sharding) fn unsigned(value: &Datum, name: &str) -> ActorResult<u64> {
+    match value {
+        Datum::Number(n) => n.as_integer().ok().and_then(|i| u64::try_from(i).ok()),
+        _ => None,
+    }
+    .ok_or_else(|| error(format!("expected a nonnegative integer for {name}")))
+}
+
+pub(in crate::sharding) fn fields(
+    datum: &Datum,
+) -> ActorResult<std::collections::BTreeMap<String, &Datum>> {
     let Datum::List(entries, None) = datum else {
         return Err(error("shard policy must be a proper association list"));
     };
-    let mut fields = Vec::new();
+    let mut fields = std::collections::BTreeMap::new();
     for entry in entries {
         let Datum::List(items, tail) = entry else {
             return Err(error("expected a shard policy pair"));
@@ -84,13 +103,9 @@ fn decode<T: DeserializeOwned>(datum: &Datum) -> ActorResult<T> {
         if name.contains('-') && name.contains('_') {
             return Err(error("mixed separators in shard policy field name"));
         }
-        let number = match value {
-            Datum::Number(n) => n.as_integer().ok().and_then(|i| u64::try_from(i).ok()),
-            _ => None,
+        if fields.insert(name.replace('-', "_"), value).is_some() {
+            return Err(error(format!("duplicate shard policy field {name}")));
         }
-        .ok_or_else(|| error(format!("expected a nonnegative integer for {name}")))?;
-        fields.push((name.replace('-', "_"), number));
     }
-    let map = MapDeserializer::<_, serde::de::value::Error>::new(fields.into_iter());
-    T::deserialize(map).map_err(|e| error(format!("invalid shard policy: {e}")))
+    Ok(fields)
 }

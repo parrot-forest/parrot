@@ -111,8 +111,13 @@ impl PartitionLayout {
         if !segment(key, 256) {
             return Err(error("invalid shard entity key"));
         }
+        Ok(self.partition_index(key))
+    }
+
+    // Only called for admitted keys on an immutable, validated installation.
+    pub(super) fn partition_index(&self, key: &str) -> usize {
         if self.mode == PartitionMode::Direct {
-            return Ok(0);
+            return 0;
         }
         let mut digest = Sha256::new();
         digest.update(b"parrot-partition-v1");
@@ -131,7 +136,15 @@ impl PartitionLayout {
         let bytes = digest.finalize();
         let mut value = [0_u8; 8];
         value.copy_from_slice(&bytes[..8]);
-        Ok((u64::from_be_bytes(value) % self.partition_count as u64) as usize)
+        (u64::from_be_bytes(value) % self.partition_count as u64) as usize
+    }
+
+    pub(super) fn partition_token(&self, key: &str) -> String {
+        self.token(self.partition_index(key))
+    }
+
+    fn token(&self, partition: usize) -> String {
+        format!("{}@{}:{partition:08}", self.layout_id, self.revision)
     }
 
     pub fn routing_key(&self, key: &str) -> ActorResult<String> {
@@ -139,10 +152,7 @@ impl PartitionLayout {
         if self.mode == PartitionMode::Direct {
             return Ok(key.to_owned());
         }
-        Ok(format!(
-            "{}@{}:{partition:08}",
-            self.layout_id, self.revision
-        ))
+        Ok(self.token(partition))
     }
 
     pub fn authority_group_for(&self, partition: usize) -> ActorResult<Option<&str>> {
@@ -157,7 +167,15 @@ impl PartitionLayout {
 #[cfg(feature = "scheme")]
 mod scheme {
     use super::*;
-    use parrot_scheme::{alist_get, parse_portable_sexpr, ConfigLoader, Datum, FromDatum};
+    use crate::sharding::policy::scheme::{fields, unsigned};
+    use parrot_scheme::{parse_portable_sexpr, ConfigLoader, Datum};
+
+    fn text(value: &Datum) -> ActorResult<&str> {
+        match value {
+            Datum::Symbol(s) | Datum::String(s) => Ok(s),
+            _ => Err(error("expected partition layout symbol or string")),
+        }
+    }
 
     impl PartitionLayout {
         pub fn from_sexp(source: &str) -> ActorResult<Self> {
@@ -173,66 +191,47 @@ mod scheme {
         }
 
         pub fn from_scheme_datum(datum: &Datum) -> ActorResult<Self> {
-            let lookup = |key: &str| {
-                alist_get(datum, key).or_else(|| alist_get(datum, &key.replace('_', "-")))
-            };
-            let text = |key: &str| -> ActorResult<Option<String>> {
-                lookup(key)
-                    .map(|value| match value {
-                        Datum::Symbol(value) | Datum::String(value) => Ok(value.clone()),
-                        _ => Err(error(format!("partition layout field {key} must be text"))),
-                    })
-                    .transpose()
-            };
-            let number = |key: &str| -> ActorResult<Option<u64>> {
-                lookup(key)
-                    .map(|value| {
-                        let value = i64::from_datum(value).map_err(|_| {
-                            error(format!("partition layout field {key} must be an integer"))
-                        })?;
-                        u64::try_from(value).map_err(|_| {
-                            error(format!("partition layout field {key} must be nonnegative"))
-                        })
-                    })
-                    .transpose()
-            };
-            let mode = match text("mode")?.as_deref() {
-                None | Some("direct") => PartitionMode::Direct,
-                Some("partitioned") => PartitionMode::Partitioned,
-                Some(_) => return Err(error("invalid partition layout mode")),
-            };
-            let hash_algorithm = match text("hash_algorithm")?.as_deref() {
-                None | Some("sha256") => PartitionHashAlgorithm::Sha256,
-                Some(_) => return Err(error("invalid partition layout hash algorithm")),
-            };
-            let key_codec = match text("key_codec")?.as_deref() {
-                None | Some("utf8") => PartitionKeyCodec::Utf8,
-                Some("length-prefixed") | Some("length_prefixed") => {
-                    PartitionKeyCodec::LengthPrefixed
+            let mut layout = Self::default();
+            for (name, value) in fields(datum)? {
+                match name.as_str() {
+                    "layout_id" => layout.layout_id = text(value)?.into(),
+                    "revision" => layout.revision = unsigned(value, &name)?,
+                    "partition_count" => {
+                        layout.partition_count = usize::try_from(unsigned(value, &name)?)
+                            .map_err(|_| error("partition count overflow"))?
+                    }
+                    "hash_seed" => layout.hash_seed = unsigned(value, &name)?,
+                    "mode" => {
+                        layout.mode = match text(value)? {
+                            "direct" => PartitionMode::Direct,
+                            "partitioned" => PartitionMode::Partitioned,
+                            _ => return Err(error("invalid partition layout mode")),
+                        }
+                    }
+                    "hash_algorithm" if text(value)? == "sha256" => {
+                        layout.hash_algorithm = PartitionHashAlgorithm::Sha256
+                    }
+                    "key_codec" => {
+                        layout.key_codec = match text(value)? {
+                            "utf8" => PartitionKeyCodec::Utf8,
+                            "length-prefixed" | "length_prefixed" => {
+                                PartitionKeyCodec::LengthPrefixed
+                            }
+                            _ => return Err(error("invalid partition layout key codec")),
+                        }
+                    }
+                    "authority_group_map" => {
+                        let Datum::List(groups, None) = value else {
+                            return Err(error("authority_group_map must be a proper list"));
+                        };
+                        layout.authority_group_map = groups
+                            .iter()
+                            .map(|v| text(v).map(str::to_owned))
+                            .collect::<ActorResult<_>>()?;
+                    }
+                    _ => return Err(error(format!("invalid partition layout field {name}"))),
                 }
-                Some(_) => return Err(error("invalid partition layout key codec")),
-            };
-            let authority_group_map = match lookup("authority_group_map") {
-                None => Vec::new(),
-                Some(Datum::List(values, None)) => values
-                    .iter()
-                    .map(|value| match value {
-                        Datum::Symbol(value) | Datum::String(value) => Ok(value.clone()),
-                        _ => Err(error("authority_group_map entries must be text")),
-                    })
-                    .collect::<ActorResult<Vec<_>>>()?,
-                Some(_) => return Err(error("authority_group_map must be a proper list")),
-            };
-            let layout = Self {
-                layout_id: text("layout_id")?.unwrap_or_else(|| "direct".into()),
-                revision: number("revision")?.unwrap_or(1),
-                mode,
-                partition_count: number("partition_count")?.unwrap_or(1) as usize,
-                hash_algorithm,
-                hash_seed: number("hash_seed")?.unwrap_or(0),
-                key_codec,
-                authority_group_map,
-            };
+            }
             layout.validate()?;
             Ok(layout)
         }
@@ -308,5 +307,22 @@ mod tests {
         assert_eq!(layout.mode, PartitionMode::Partitioned);
         assert_eq!(layout.partition_count, 4);
         assert_eq!(layout.authority_group_for(2).unwrap(), Some("b"));
+        let computed = PartitionLayout::from_scheme(
+            "(list (cons 'mode 'partitioned) (cons 'partition-count (* 2 2)))",
+        )
+        .unwrap();
+        assert_eq!(computed.partition_count, 4);
+        for bad in [
+            "4",
+            "((layout-iid sample))",
+            "((hash-seed 2)(hash_seed 3))",
+            "((partition_count 2.0))",
+            "((mode extra bogus))",
+            "((revision -1))",
+            "((hash-algorithm unknown))",
+            "((authority_group-map (g)))",
+        ] {
+            assert!(PartitionLayout::from_sexp(bad).is_err(), "{bad}");
+        }
     }
 }

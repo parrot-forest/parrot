@@ -6,6 +6,7 @@
 pub(crate) mod fence;
 mod host;
 mod layout;
+mod lifecycle;
 pub(crate) mod owned;
 #[cfg(feature = "postgres")]
 pub mod postgres;
@@ -66,6 +67,7 @@ pub use capacity::{
 };
 mod policy;
 pub use layout::{PartitionHashAlgorithm, PartitionKeyCodec, PartitionLayout, PartitionMode};
+pub use lifecycle::ShardLifecyclePolicy;
 pub use policy::ShardHostPolicy;
 
 /// Operator-owned routing and resource limits. Members are exact authenticated
@@ -219,7 +221,7 @@ struct Placement {
     configured: Arc<HashRing>,
     ring: Arc<HashRing>,
     routes: Arc<BTreeMap<String, NodeAddr>>,
-    layout: PartitionLayout,
+    layout: Arc<PartitionLayout>,
 }
 impl Placement {
     async fn new(
@@ -227,9 +229,8 @@ impl Placement {
         remote: &RemoteActorSystem,
         source: ShardMembership,
         policy: ShardHostPolicy,
-        layout: PartitionLayout,
+        layout: Arc<PartitionLayout>,
     ) -> ActorResult<Self> {
-        layout.validate()?;
         if members.len() > policy.max_members {
             return Err(error(format!(
                 "at most {} shard members are supported",
@@ -274,9 +275,17 @@ impl Placement {
             layout,
         })
     }
+    fn node_in<'a>(&self, ring: &'a HashRing, key: &str) -> Option<&'a str> {
+        match self.layout.mode {
+            PartitionMode::Direct => ring.node(key),
+            PartitionMode::Partitioned => ring.node(&self.layout.partition_token(key)),
+        }
+    }
+    fn destination(&self, key: &str) -> Option<&str> {
+        self.node_in(&self.ring, key)
+    }
     fn route(&self, key: &str) -> Option<NodeAddr> {
-        let routing_key = self.layout.routing_key(key).ok()?;
-        self.routes.get(self.ring.node(&routing_key)?).cloned()
+        self.routes.get(self.destination(key)?).cloned()
     }
 }
 
@@ -317,6 +326,8 @@ impl Work {
 enum Command {
     Work(Work),
     Passivate(String, Reply),
+    SweepIdle(oneshot::Sender<Vec<(String, host::Cell)>>),
+    FinishIdle(String, ActorResult<()>),
     Rebalance(Placement, Reply),
     Refresh(Placement, Reply),
     Close(Reply),
@@ -339,6 +350,7 @@ struct Shared {
     retired: Mutex<bool>,
     name: String,
     timeout: Duration,
+    lifecycle: ShardLifecyclePolicy,
 }
 impl Shared {
     fn prefix(&self, direct: bool) -> String {
@@ -433,7 +445,7 @@ impl ShardRouter {
     }
 
     /// Immutable logical partition layout used by this router.
-    pub fn partition_layout(&self) -> PartitionLayout {
+    fn layout(&self) -> Arc<PartitionLayout> {
         self.0
             .placement
             .read()
@@ -442,9 +454,18 @@ impl ShardRouter {
             .clone()
     }
 
+    pub fn partition_layout(&self) -> PartitionLayout {
+        self.layout().as_ref().clone()
+    }
+
+    pub fn lifecycle_policy(&self) -> ShardLifecyclePolicy {
+        self.0.lifecycle
+    }
+
     /// Return the logical partition selected for a validated entity key.
     pub fn partition_for(&self, key: &str) -> ActorResult<usize> {
-        self.partition_layout().partition_for(key)
+        self.path(key)?;
+        Ok(self.layout().partition_index(key))
     }
 
     /// Close admission, drain accepted local work, retire children and release
@@ -485,7 +506,6 @@ impl ShardRouter {
         }
         None
     }
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn start(
         thread: &Arc<ThreadActorSystem>,
         remote: Arc<RemoteActorSystem>,
@@ -493,12 +513,34 @@ impl ShardRouter {
         factory: owned::Owned<ShardFactory>,
         fencing: fence::Fencing,
         membership: ShardMembership,
-        layout: PartitionLayout,
         installation: capacity::Installation,
     ) -> ActorResult<Self> {
-        let capacity::Installation { policy, budget } = installation;
+        let capacity::Installation {
+            policy,
+            budget,
+            layout,
+            lifecycle,
+        } = installation;
         policy.validate(&config)?;
-        let placement = Placement::new(config.members, &remote, membership, policy, layout).await?;
+        lifecycle.validate()?;
+        layout.validate()?;
+        if layout
+            .authority_group_map
+            .iter()
+            .any(|group| group != &config.directory_group)
+        {
+            return Err(error(
+                "partition authority differs from installed Directory group",
+            ));
+        }
+        let placement = Placement::new(
+            config.members,
+            &remote,
+            membership,
+            policy,
+            Arc::new(layout),
+        )
+        .await?;
         let authority = OwnershipClusterClient::new(
             remote.clone(),
             config.directory_group,
@@ -511,6 +553,7 @@ impl ShardRouter {
         let parent = thread
             .spawn(
                 Box::new(Host {
+                    idle_index: host::IdleIndex::new(lifecycle),
                     accounting: budget
                         .as_ref()
                         .map(|b| (b.clone(), Arc::from(config.name.as_str()))),
@@ -555,6 +598,7 @@ impl ShardRouter {
             drained,
             name: config.name,
             timeout: config.authority_timeout,
+            lifecycle,
         });
         let (stop, mut stopped) = tokio::sync::watch::channel(());
         if monitor {
@@ -567,6 +611,9 @@ impl ShardRouter {
                     _ = fencing.heartbeat(&shared.remote.config.node_id, shared.timeout) => {}
                 }
             });
+        }
+        if lifecycle.enabled() {
+            tokio::spawn(host::sweep_loop(shared.clone(), stop.subscribe()));
         }
         Ok(Self(shared, stop))
     }
@@ -847,7 +894,7 @@ impl EntityHost {
                                 self.placement.read().unwrap_or_else(|e| e.into_inner());
                             holder != &self.node
                                 && placement.configured.contains(holder)
-                                && placement.configured.node(key) != Some(holder)
+                                && placement.node_in(&placement.configured, key) != Some(holder)
                         });
                         if fallback
                             && self.fencing.before_claim(&self.node, self.timeout).await?

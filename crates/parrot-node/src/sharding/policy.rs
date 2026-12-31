@@ -2,7 +2,7 @@
 use super::{error, segment, ActorResult, Duration, ShardConfig};
 
 #[cfg(feature = "scheme")]
-mod scheme;
+pub(super) mod scheme;
 
 /// Per-family installation settings. The policy is immutable for the lifetime
 /// of a router. All members must use the same virtual node count. Changing it

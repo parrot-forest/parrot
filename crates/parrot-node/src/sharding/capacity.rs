@@ -191,6 +191,8 @@ struct Ledger {
 }
 
 pub(crate) struct Installation {
+    pub(crate) layout: super::PartitionLayout,
+    pub(crate) lifecycle: super::ShardLifecyclePolicy,
     pub(crate) policy: ShardHostPolicy,
     pub(crate) budget: Option<Arc<Budget>>,
 }

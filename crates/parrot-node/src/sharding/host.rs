@@ -2,6 +2,8 @@ use super::*;
 use futures::{stream::FuturesUnordered, StreamExt};
 use std::sync::atomic::AtomicUsize;
 use tokio::sync::mpsc;
+mod idle;
+pub(super) use idle::{sweep_loop, IdleIndex};
 
 pub(super) struct Activity(Arc<AtomicUsize>);
 impl Activity {
@@ -34,7 +36,7 @@ impl EntityCommand {
     }
 }
 #[derive(Clone)]
-struct Cell {
+pub(super) struct Cell {
     actor: Arc<Owned<BoxedActorRef>>,
     sender: mpsc::Sender<Queued>,
     idle: Arc<AtomicBool>,
@@ -87,9 +89,11 @@ impl Cell {
 pub(super) struct Entry {
     cell: Cell,
     retiring: bool,
+    deferred: Option<Vec<(Option<trace::TraceContext>, Work)>>,
     bucket: usize,
 }
 pub(super) struct Host {
+    pub(super) idle_index: Option<Arc<IdleIndex>>,
     pub(super) accounting: Option<(Arc<capacity::Budget>, Arc<str>)>,
     pub(super) fencing: fence::Fencing,
     pub(super) node: String,
@@ -126,7 +130,8 @@ impl Host {
         if replacing || !self.entities.contains_key(key) {
             if !replacing && self.entities.len() >= self.limit {
                 let idle = self.entities.iter().find_map(|(key, entry)| {
-                    (entry.cell.idle.load(Ordering::Acquire)
+                    (entry.deferred.is_none()
+                        && entry.cell.idle.load(Ordering::Acquire)
                         && entry.cell.active.load(Ordering::Acquire) == 0)
                         .then(|| key.clone())
                 });
@@ -151,6 +156,7 @@ impl Host {
                 );
             }
             let actor = EntityWorker {
+                idle_index: self.idle_index.clone(),
                 key: key.into(),
                 core: EntityHost {
                     lifecycle: self.accounting.as_ref().map(|(b, name)| {
@@ -224,6 +230,7 @@ impl Host {
                 Entry {
                     cell: cell.clone(),
                     retiring: false,
+                    deferred: None,
                     bucket,
                 },
             );
@@ -239,13 +246,20 @@ impl Host {
         Ok(self.entities.get_mut(key).expect("admitted shard cell"))
     }
     async fn dispatch(&mut self, mut work: Work, ctx: &dyn ActorContext) {
+        if let Some(queue) = self
+            .entities
+            .get_mut(&work.key)
+            .and_then(|e| e.deferred.as_mut())
+        {
+            queue.push((trace::TraceContext::current(), work));
+            return;
+        }
         let result = async {
             if self
                 .placement
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
-                .ring
-                .node(&work.key)
+                .destination(&work.key)
                 != Some(&self.node)
             {
                 return Err(error("stale shard destination"));
@@ -286,8 +300,7 @@ impl Host {
                         .placement
                         .read()
                         .unwrap_or_else(|e| e.into_inner())
-                        .ring
-                        .node(&key)
+                        .destination(&key)
                         != Some(&self.node)
                 {
                     let entry = self.entities.get_mut(&key).unwrap();
@@ -388,6 +401,8 @@ impl Actor for Host {
             };
             match command {
                 Command::Work(work) => self.dispatch(work, ctx).await,
+                Command::SweepIdle(reply) => self.sweep_idle(reply),
+                Command::FinishIdle(key, result) => self.finish_idle(&key, result, ctx).await,
                 Command::Passivate(key, reply) => {
                     if let Some(entry) = self
                         .entities
@@ -428,6 +443,7 @@ impl Actor for Host {
 }
 
 struct EntityWorker {
+    idle_index: Option<Arc<IdleIndex>>,
     key: String,
     core: EntityHost,
     receiver: Option<mpsc::Receiver<Queued>>,
@@ -452,7 +468,11 @@ impl Actor for EntityWorker {
         Box::pin(async move {
             message.finish(Ok(()))?;
             let mut receiver = self.receiver.take().ok_or(ActorError::Stopped)?;
+            let mut last_idle = None;
             while let Some(queued) = receiver.recv().await {
+                if let (Some(index), Some(item)) = (&self.idle_index, last_idle.take()) {
+                    index.remove(&item);
+                }
                 let exit = trace::scope(queued.context, async {
                     match queued.command {
                         EntityCommand::Work(mut work) => {
@@ -480,6 +500,14 @@ impl Actor for EntityWorker {
                                 Ordering::Release,
                             );
                             work.complete(result);
+                            if let Some(index) = &self.idle_index {
+                                if matches!(
+                                    self.core.entities.get(&self.key),
+                                    Some(Entity::Active { .. })
+                                ) {
+                                    last_idle = Some(index.completed(&self.key));
+                                }
+                            }
                             false
                         }
                         EntityCommand::Retire(reply) => {

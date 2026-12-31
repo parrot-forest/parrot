@@ -2,6 +2,184 @@ use super::*;
 use parrot_node::sharding::ShardHostPolicy;
 use parrot_remote::roles::directory::ownership::OwnershipCommand;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn partition_destination_matches_dispatch_and_drain() {
+    use parrot_node::sharding::PartitionLayout;
+    use parrot_remote::sharding::HashRing;
+    run_node_scenario(
+        "concurrency::partition_destination_matches_dispatch_and_drain",
+        async {
+            let (_data, mut directory, node, routes) = isolated(30000).await;
+            let members = vec![NodeAddr::mem("capacity-host"), NodeAddr::mem("other")];
+            let ring = HashRing::new(&["capacity-host".into(), "other".into()], 256);
+            let layout = PartitionLayout::partitioned("layout", 257);
+            let key = (0..2000)
+                .map(|i| format!("entry-{i}"))
+                .find(|key| {
+                    ring.node(key) == Some("other")
+                        && ring.node(&layout.routing_key(key).unwrap()) == Some("capacity-host")
+                })
+                .unwrap();
+            let config = ShardConfig::new("placed", members.clone(), "full-capacity", routes);
+            let events = new_events();
+            let mut invalid = layout.clone();
+            invalid.authority_group_map = vec!["wrong".into(); 257];
+            assert!(node
+                .install_partitioned_shards(config.clone(), invalid, factory(&events))
+                .await
+                .is_err());
+            let router = node
+                .install_partitioned_shards(config, layout.clone(), factory(&events))
+                .await
+                .unwrap();
+            assert_eq!(
+                router.partition_for(&key).unwrap(),
+                layout.partition_for(&key).unwrap()
+            );
+            let actor = reference(&node, &router, &key).await;
+            let first = generation(actor.as_ref()).await;
+            router.update_members(members.clone()).await.unwrap();
+            assert_eq!(generation(actor.as_ref()).await, first);
+            router
+                .update_members(vec![members[1].clone()])
+                .await
+                .unwrap();
+            assert_eq!(events.dropped.load(Ordering::SeqCst), 1);
+            router.update_members(members).await.unwrap();
+            assert!(generation(actor.as_ref()).await > first);
+            assert_eq!(router.partition_layout(), layout);
+            node.shutdown().await.unwrap();
+            disposed(&events);
+            directory.close().await.unwrap();
+        },
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_retirement_defers_work_and_restores_state() {
+    use parrot_node::sharding::{PartitionLayout, ShardLifecyclePolicy};
+    run_node_scenario(
+        "concurrency::idle_retirement_defers_work_and_restores_state",
+        async {
+            let (_data, mut directory, mut node, routes) = isolated(30000).await;
+            let mut config = ShardConfig::new(
+                "idle",
+                vec![NodeAddr::mem("capacity-host")],
+                "full-capacity",
+                routes,
+            );
+            let mut limits = budget();
+            limits.max_key_items = 4;
+            config.max_entities = 3;
+            node.set_shard_capacity(limits, |_, _| Some(5)).unwrap();
+            let load = || node.shard_capacity().unwrap().unwrap().total;
+            config.max_inflight = 4;
+            let events = new_events();
+            let _release = Release(events.clone());
+            let ttl = ShardLifecyclePolicy {
+                idle_ttl_ms: Some(100),
+                scan_interval_ms: 10,
+                max_passivations_per_scan: 2,
+            };
+            let router = node
+                .install_shards_with_options(
+                    config,
+                    PartitionLayout::partitioned("p", 1),
+                    factory(&events),
+                    Default::default(),
+                    ttl,
+                )
+                .await
+                .unwrap();
+            assert_eq!(router.lifecycle_policy(), ttl);
+            let cold = reference(&node, &router, "blocked-stop").await;
+            let busy = reference(&node, &router, "blocked").await;
+            let busy_first = generation(busy.as_ref()).await;
+            admitted(busy.as_ref(), Box::new(NSlowEcho(90))).await;
+            tokio::time::timeout(WAIT, events.entered.notified())
+                .await
+                .unwrap();
+            let first = generation(cold.as_ref()).await;
+            let put = cold
+                .send(Box::new(NPut("save:none".into(), "stored".into())))
+                .await
+                .unwrap();
+            assert!(put.downcast::<NGot>().unwrap().0.is_some());
+            tokio::time::timeout(WAIT, events.stopping.notified())
+                .await
+                .unwrap();
+            let other = reference(&node, &router, "other").await;
+            independent(other.as_ref(), 53).await;
+            tokio::time::timeout(WAIT, async {
+                while load().inflight != 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            for value in 1..=3 {
+                admitted(cold.as_ref(), Box::new(NEcho(value))).await;
+            }
+            assert!(cold
+                .send(Box::new(NEcho(4)))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("capacity"));
+            assert_eq!(load().inflight_bytes, 20);
+            assert!(!events
+                .processed
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(k, _, _)| k == "blocked-stop"));
+            events.work.add_permits(1);
+            tokio::time::timeout(WAIT, async {
+                while load().inflight != 3 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(generation(busy.as_ref()).await, busy_first);
+            events.stop.add_permits(2);
+            tokio::time::timeout(WAIT, async {
+                while load().inflight != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(load().inflight_bytes, 0);
+            assert!(generation(cold.as_ref()).await > first);
+            let values = events
+                .processed
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(k, _, _)| k == "blocked-stop")
+                .map(|(_, n, _)| *n)
+                .collect::<Vec<_>>();
+            assert_eq!(values, [1, 2, 3]);
+            let loaded = events
+                .created
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(k, _, _)| k == "blocked-stop")
+                .cloned()
+                .collect::<Vec<_>>();
+            assert_eq!(loaded.len(), 2);
+            assert_eq!(loaded[1].2.as_deref(), Some(b"stored".as_slice()));
+            node.shutdown().await.unwrap();
+            disposed(&events);
+            directory.close().await.unwrap();
+        },
+    )
+    .await;
+}
+
 struct Release(Arc<Events>);
 impl Drop for Release {
     fn drop(&mut self) {
