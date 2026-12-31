@@ -198,8 +198,11 @@ revision 分离的单调序号，阶段、键游标或终态变化都会推进�
 旧计划，`ShardMigrationStore::compare_and_save` 只有在持久 journal 仍与旧计划完全一致时才写入。
 旧控制器会收到明确的 stale 错误，不能继续覆盖新控制器的阶段。
 
-`FileShardMigrationStore` 的 CAS 只保护同一进程内共享的 store clone，适合单控制器和开发环境。
-生产后端需要把比较和写入放进同一个数据库或控制服务事务，并绑定 owner、lease 和 fencing token。
+`FileShardMigrationStore` 使用每个族独立的 `create_new` 文件 lease，跨同一主机的进程先按
+owner PID/token 竞争 lease，再在 lease 内完成比较和写入。已退出进程的过期 lease 通过原子
+rename 回收，真实双进程测试覆盖等待、释放和写入顺序。它仍是单机参考后端，不能代替跨主机
+生产后端。生产后端需要把比较和写入放进同一个数据库或控制服务事务，并绑定 owner、lease
+和 fencing token。
 路由切换与 journal 提交之间仍可能出现进程中断，恢复器必须依据当前布局和持久阶段重试幂等操作，
 不能把超时直接解释成迁移失败或再次创建第二个计划。
 
