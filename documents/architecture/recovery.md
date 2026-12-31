@@ -23,6 +23,6 @@ Directory 记录资源归属和代次。成员活性、哈希环和路由缓存�
 
 ## 容量与演进
 
-单个宿主的活跃实体数决定驻留压力。Directory 对已释放资源保留历史代次，目录容量还要计算曾经接触过的键。监督扇出、哈希环虚拟节点数和持久分区数是三个不同的量。当前 [ShardHostPolicy 和版本化 PartitionLayout](../api/sharding.md) 支持启动时安装。自动 TTL 钝化、受管实体迁移和多权威组在线切换按[独立实施计划](../../docs/PARROT_DISTRIBUTED_IMPLEMENTATION_PLAN.md)验收。布局版本改变持久键映射时必须先做迁移计划，不能直接热改。
+单个宿主的活跃实体数决定驻留压力。Directory 对已释放资源保留历史代次，目录容量还要计算曾经接触过的键。监督扇出、哈希环虚拟节点数和持久分区数是三个不同的量。[分片安装策略](../api/sharding.md)可选择逻辑分区放置和按族空闲钝化。当前仍按实体申请写权。暂存输入的持久恢复、受管分区迁移和多权威组在线切换按[独立实施计划](../../docs/PARROT_DISTRIBUTED_IMPLEMENTATION_PLAN.md)验收。布局版本改变持久键映射时必须先做迁移计划，不能直接热改。
 
 [写入围栏](../../docs/SHARD_POSTGRES_FENCE.md) · [持久目录](../../docs/DURABLE_DIRECTORY.md) · [编排存储](../api/durable.md)

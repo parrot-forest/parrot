@@ -1,6 +1,6 @@
 # 分片、目录与写权
 
-**锁版可用** 的入口是 `ShardHostPolicy` 的安装校验。版本化 `PartitionLayout` 已支持 Direct 和显式 Partitioned 路由，属于锁定源码后可用的布局契约。生产迁移、按分区的权威组切换和故障接管仍需要宿主、Directory 与外部存储一起验证。
+**锁版可用** 的入口是 `ShardHostPolicy` 的安装校验。**实验慎用** 的入口包括 `PartitionLayout` 和自动空闲钝化。生产迁移、按分区的权威组切换和故障接管仍需要宿主、Directory 与外部存储一起验证。
 
 ## 首选 Scheme 配置
 
@@ -59,8 +59,25 @@ assert_eq!(router.partition_layout().partition_count, 256);
 
 Serde 可直接读取同一结构的 TOML 或 JSON。启用 `parrot-node/scheme` 后，使用
 `PartitionLayout::from_sexp`、`from_scheme` 或 `from_scheme_datum` 读取原生 alist。
-这些入口只负责确定性布局和路由令牌，尚未替代 Directory 的写权事务，也不会自动完成
-实体钝化、迁移或多组切换。缺少这些能力时，应用必须拒绝声称已完成的分布式接管。
+当前实现先算分区，再用分区令牌选宿主。每个实体仍单独占用一条 Directory 记录。安装时只接受空组映射或所有分区都指向已配置的组。设置不同组会在发布路由前失败。所有宿主须自行核对布局版本与参数。
+
+## 按族开启空闲钝化
+
+默认关闭。启用 `parrot-node/scheme` 后，可用静态关联表构造策略。可计算的 Scheme 表达式用 `from_scheme`，已有原生 Datum 用 `from_scheme_datum`。以下调用替换上一例的安装调用，同一个族只能安装一次。
+
+```rust
+use parrot_node::sharding::ShardLifecyclePolicy;
+
+let idle = ShardLifecyclePolicy::from_sexp(
+    "((idle-ttl-ms 600000) (scan-interval-ms 1000) (max-passivations-per-scan 16))"
+)?;
+let router = node.install_shards_with_options(config, layout, factory, policy, idle).await?;
+assert_eq!(router.lifecycle_policy(), idle);
+```
+
+示例在最后一次业务处理结束十分钟后允许回收，每秒检查一次，每批至多 16 个。TTL 允许 1 到 604800000 毫秒，扫描间隔允许 10 到 60000 毫秒，批量允许 1 到 1024。省略 TTL 或传 Scheme `#f` 可以关闭。Rust、TOML、JSON 使用下划线字段，并调用 `validate()`。
+
+回收期间，同键新请求保留在途额度和已经启用的字节计量，等旧代释放且工作线程对应的 Actor 退出后按序派发。停止失败会拒绝暂存请求，应查明原因后显式重试退役。慢停止会延后同族的下一批扫描及控制操作。已提交到 Directory 的值可以重新载入。业务内存状态需在应用侧持久化，暂存消息没有进程崩溃恢复保证。详见[分片宿主说明](../../docs/SHARD_ROUTER.md#optional-idle-retirement)。
 
 只读关联表用 `from_sexp`，宿主已有 Datum 用 `from_scheme_datum`。Rust 直接构造或用 Serde 读 TOML、JSON 后调用 `validate(&config)`。静态配置见 [shard-policy.sexp](../../crates/parrot-node/examples/shard-policy.sexp)。未知字段、归一化重名和无效范围都应在安装前失败。
 
