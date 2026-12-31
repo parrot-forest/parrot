@@ -49,6 +49,8 @@ let reply = remote.ask_with_hop_budget(Box::new(message), Duration::from_secs(3)
 
 该扩展暂不覆盖普通 Tell、批量、持久消息或控制帧。它不能精确扣除网络在途时间，已开始的操作可能继续执行。见[协议细节](../../docs/WIRE_INTEROP_CONTRACT.md#relative-ask-budget)及[三节点内存场景](../../crates/parrot-remote/tests/ask_budget.rs)。
 
+TCP 直连示例要先执行 `source.connect`，再调用 `source.remote_ref`。首次连接前缺少路由会返回 `UnknownNode`。同名目标进程重启后可显式连接新地址，原引用会使用新连接的协商结果。复验命令为 `cargo test --locked -p parrot-remote --test ask_budget`，包含三节点内存路由和独立 TCP 目标进程。测试仅在本机回环使用开发配置。
+
 ## 实际验证
 
 ```sh
