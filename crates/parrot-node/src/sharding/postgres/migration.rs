@@ -10,6 +10,7 @@ use super::super::{
     error, ActorResult, ShardMigrationSnapshot, ShardMigrationSnapshotStore,
     MAX_SHARD_MIGRATION_SNAPSHOT_BYTES,
 };
+use super::routing_gate::{PostgresRoutingGate, RoutingGateKey};
 use async_trait::async_trait;
 use sqlx::{postgres::PgRow, Error, PgPool, PgTransaction, Postgres, Row};
 use uuid::Uuid;
@@ -120,6 +121,22 @@ impl PostgresShardMigrationSnapshotStore {
 
     pub fn target(&self) -> &SnapshotRoute {
         &self.target
+    }
+
+    /// Return the shared routing gate for this migration unit. The snapshot
+    /// store and the gate intentionally use the same pool and logical key so
+    /// callers can freeze, seal, transfer, acquire and activate under one
+    /// durable authority.
+    pub fn routing_gate(&self) -> ActorResult<PostgresRoutingGate> {
+        Ok(PostgresRoutingGate::new(
+            self.pool.clone(),
+            RoutingGateKey::new(
+                self.source.tenant.clone(),
+                self.source.application.clone(),
+                self.source.family.clone(),
+                self.source.unit.clone(),
+            )?,
+        ))
     }
 
     fn validate_snapshot(&self, snapshot: &ShardMigrationSnapshot) -> ActorResult<()> {
@@ -404,5 +421,16 @@ mod tests {
         let mut target = route(2);
         target.family = "other".into();
         assert!(PostgresShardMigrationSnapshotStore::new(pool, route(1), target).is_err());
+    }
+
+    #[tokio::test]
+    async fn store_exposes_the_same_logical_key_to_the_routing_gate() {
+        let pool = PgPool::connect_lazy("postgres://localhost/postgres").unwrap();
+        let store = PostgresShardMigrationSnapshotStore::new(pool, route(1), route(2)).unwrap();
+        let gate = store.routing_gate().unwrap();
+        assert_eq!(gate.key().tenant, "tenant");
+        assert_eq!(gate.key().application, "application");
+        assert_eq!(gate.key().family, "family");
+        assert_eq!(gate.key().unit, b"unit");
     }
 }

@@ -8,11 +8,15 @@ use uuid::Uuid;
 mod admission;
 mod effects;
 mod migration;
+mod routing_gate;
 pub use admission::{AdmissionFailure, DurableAdmission, Rejection};
 #[cfg(test)]
 mod tests;
 pub use effects::{Dispatch, Effect, EffectBatch};
 pub use migration::{PostgresShardMigrationSnapshotStore, SnapshotRoute};
+pub use routing_gate::{
+    PostgresRoutingGate, RoutingGateKey, RoutingGateObservation, RoutingGatePhase,
+};
 
 #[derive(Clone)]
 pub(super) struct Activation {
