@@ -8,6 +8,7 @@ const read=f=>fs.readFileSync(f,'utf8')
 const esc=s=>s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')
 const groups=[
  ['开发手册','book-open',['README']],
+ ['编排专题','book-open-text',fs.readdirSync('orchestration').filter(f=>/^\d\d-.*\.md$/.test(f)).sort().map(f=>'orchestration/'+f.slice(0,-3))],
  ['架构设计','layers',['README','execution','recovery','extensions','deployment','boundaries'].map(p=>'architecture/'+p)],
  ['API 使用指南','braces',['README','actor','lifecycle','host','remote','sharding','graph','adapters','durable','workflow','decision','fsm','agent','media','errors','observability','testing','release','scheme','interop'].map(p=>'api/'+p)],
  ['WebSearch 案例','globe',['README',...fs.readdirSync('cases/websearch').filter(p=>/^\d+.*\.md$/.test(p)).sort().map(f=>f.slice(0,-3))].map(p=>'cases/websearch/'+p)]
@@ -31,11 +32,12 @@ function entry(f,group){
  }})
  html=html.replace(/href="([^"]*)"/g,(all,link)=>{
    if(/^[a-z]+:|^#/.test(link))return all
-   const [rel,anchor]=link.split('#')
+   const [encodedRel,anchor]=link.split('#')
+   const rel=decodeURIComponent(encodedRel)
    const target=path.posix.join(path.dirname(f),rel)
    if(target==='index.html')return 'href="#home"'
    if(pages.includes(target.replace(/\.md$/,'')))return 'href="#'+id(target.slice(0,-3))+(anchor?'/'+anchor:'')+'"'
-   if(!fs.existsSync(target))throw Error('Broken link '+f+' '+target)
+   if(!fs.existsSync(decodeURI(target)))throw Error('Broken link '+f+' '+target)
    return 'href="'+target+(anchor?'#'+anchor:'')+'"'
  }).replace(/<table>/g,'<div class="table"><table>').replace(/<\/table>/g,'</table></div>')
  if(f==='README'){

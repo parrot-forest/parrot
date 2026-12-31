@@ -12,7 +12,32 @@ p.on('pageerror',e=>errors.push(e.message))
 p.on('requestfailed',r=>errors.push(r.url()))
 await p.goto(root.href)
 const links=await p.evaluate(()=>[...document.querySelectorAll('nav a')].map(x=>x.hash))
-assert.equal(links.length,38)
+assert.equal(links.length,54)
+const orchestrationLinks=await p.evaluate(()=>{
+ const section=[...document.querySelectorAll('nav section')].find(node=>node.textContent.includes('编排专题'))
+ return section?[...section.querySelectorAll('a')].map(node=>node.hash):[]
+})
+assert.equal(orchestrationLinks.length,16)
+const counts=await p.evaluate(()=>{
+ const seen=new Set()
+ return [...document.querySelectorAll('template[data-source^="orchestration/"]')].map(page=>{
+  const copy=page.content.cloneNode(true)
+  copy.querySelectorAll('pre,code,a,blockquote,h1,h2,h3,h4,h5,h6').forEach(el=>el.remove())
+  let count=0
+  for(const block of copy.querySelectorAll('p,li,td')){
+   if(!copy.contains(block))continue
+   const key=(block.textContent.match(/\p{Script=Han}/gu)||[]).join('')
+   if(!seen.has(key))count+=key.length
+   seen.add(key)
+   block.remove()
+  }
+  return [page.dataset.source,count]
+ })
+})
+console.table(counts)
+assert.equal(counts.length,16)
+assert(counts.every(([,n])=>n>=10000))
+assert(counts.reduce((sum,[,n])=>sum+n,0)>=200000)
 assert.equal(new Set(links).size,links.length)
 const snap=async name=>{if(process.env.CAPTURES)await p.screenshot({path:process.env.CAPTURES+'/'+name+'.png'})}
 for(const width of [1440,390,320]){
