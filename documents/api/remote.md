@@ -21,7 +21,7 @@ let remote = source.remote_ref("parrot://target.test/target")?;
 | 目标 | 入口 | 失败处理 |
 |---|---|---|
 | 请求计算值 | ActorRefExt::ask 或显式超时调用 | 校验返回类型。超时后按操作号查结果 |
-| 只要求接纳 | tell | 接纳后处理失败需独立事件或业务通知 |
+| 只要求发送接纳 | `tell` 或 `deliver_with_hop_budget` | 发送成功不能证明目标已执行。需要处理结果时另取回执 |
 | 要求远端确认 | RemoteActorRef::deliver_with_ack | 明确确认点，确认丢失不等于业务失败 |
 | 有序大结果 | [增量流适配](adapters.md) | 按块预算处理，追踪连续已消费序号 |
 
@@ -53,7 +53,37 @@ let reply = remote.ask_with_hop_budget(Box::new(message), Duration::from_secs(3)
 remote.deliver_with_ack_and_hop_budget(Box::new(message), Duration::from_secs(3)).await?;
 ```
 
-这两种扩展暂不覆盖普通单向 Tell、批量、持久消息或控制帧。相对预算不能精确扣除网络在途时间，已开始的操作可能继续执行。见[协议细节](../../docs/WIRE_INTEROP_CONTRACT.md#relative-ask-budget)及[三节点内存场景](../../crates/parrot-remote/tests/ask_budget.rs)。
+### 单向通知
+
+对于允许丢弃过期消息的通知，使用独立的 TLV 28。下例在创建 future 时开始计时。
+
+```rust
+let pending = remote.deliver_with_hop_budget(Box::new(message), Duration::from_secs(3));
+pending.await?;
+```
+
+首跳缺少能力会返回错误。中继缺少下一跳能力时，有接纳回执的路径会拒绝，无回执的路径会丢弃。这时发送方可能已经收到成功。对于扣款、写库存等操作，应保留操作号并查询持久回执。
+
+| 路径 | 期限如何生效 | 成功能证明什么 |
+|---|---|---|
+| 普通直连 | 在分配序号前扣除发送队列等待。过期帧推进排序并归还额度 | 发送方已接纳 |
+| 有序会话 | 会话建立、刷新和再次尝试共用一个截止点。接收端等待和目标查找继续扣时 | 取决于会话。即使确认接收队列已接纳，也可能在业务执行前过期 |
+| 完成回执 | 使用上节的 TLV 27，等待处理器返回 | 收到了远端处理成功的确认。持久化仍由业务约定 |
+
+三种逐跳预算均不覆盖批量、持久消息或控制帧。相对预算不能精确扣除网络在途时间，已开始的操作可能继续执行。见[协议细节](../../docs/WIRE_INTEROP_CONTRACT.md#relative-one-way-tell-budget)及[三节点内存场景](../../crates/parrot-remote/tests/ask_budget.rs)。
+
+### 重启与有序会话
+
+计划内停机前，先停止新发送并等待需要的业务回执，再执行 `remote.close_ordered_session(Duration::from_secs(3)).await?`。该操作会取消未完成的会话投递。接收节点需要重启恢复时，在两次启动中使用相同节点名、独占的持久目录和相同的 `realm`。
+
+```rust
+let cfg = cfg.with_ordered_receiver_state(parrot_config::OrderedReceiverState {
+    directory: state_dir.into(),
+    realm: "orders".into(),
+});
+```
+
+仅凭同名节点上线无法证明旧会话已退役。缺少持久身份且没有完成退役时，新接收者可能被拒绝。此时保留原操作号并核对接收端记录，避免盲目重试。
 
 TCP 直连示例要先执行 `source.connect`，再调用 `source.remote_ref`。首次连接前缺少路由会返回 `UnknownNode`。同名目标进程重启后可显式连接新地址，原引用会使用新连接的协商结果。复验命令为 `cargo test --locked -p parrot-remote --test ask_budget`，包含三节点内存路由和独立 TCP 目标进程。测试仅在本机回环使用开发配置。
 
