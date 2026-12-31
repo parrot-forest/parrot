@@ -201,7 +201,7 @@ impl ActorNodeAdapter {
             actor: self.actor.path(),
             subscription: sub.clone(),
         }
-        .replay_stream(node, ctx, limit, |id| factory(id))
+        .replay_stream(node, ctx, limit, |id| self.checked_stream_sink(factory(id)))
         .await
     }
 }

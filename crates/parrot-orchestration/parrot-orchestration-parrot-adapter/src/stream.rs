@@ -4,6 +4,7 @@
 //! This in-memory session table never reopens a producer on a missing continuation.
 use super::*;
 use futures::{Stream, StreamExt};
+use parrot_orchestration_core::ValueLimits;
 use std::num::NonZeroUsize;
 use tokio::sync::{mpsc, oneshot, Mutex};
 
@@ -105,15 +106,18 @@ struct Demand {
 
 struct Session {
     pulls: mpsc::Sender<Demand>,
+    credit: Arc<tokio::sync::Semaphore>,
     cancel: CancellationHandle,
 }
 
 type Sessions = BTreeMap<ActorStreamId, Session>;
 
 /// Share one table across the target's actor handlers. Capacity limits the
-/// combined number of open sessions; each session queues at most one pull.
+/// combined number of open sessions. Each session admits one outstanding
+/// pull, including the time spent generating and committing its frame.
 #[derive(Clone)]
 pub struct ActorStreamServer {
+    value_limits: Option<ValueLimits>,
     sessions: Arc<Mutex<Sessions>>,
     capacity: NonZeroUsize,
     max_lifetime: Duration,
@@ -123,11 +127,19 @@ pub struct ActorStreamServer {
 impl ActorStreamServer {
     pub fn new(capacity: NonZeroUsize, max_lifetime: Duration) -> Self {
         Self {
+            value_limits: None,
             sessions: Arc::new(Mutex::new(BTreeMap::new())),
             capacity,
             max_lifetime,
             journal: None,
         }
+    }
+
+    /// Validate chunks and summaries before journaling or publishing.
+    /// The limit measures tagged Core values, independent of Wire framing.
+    pub fn with_value_limits(mut self, limits: ValueLimits) -> Self {
+        self.value_limits = Some(limits);
+        self
     }
 
     /// Reserve the invocation before opening the producer and persist every
@@ -178,6 +190,7 @@ impl ActorStreamServer {
             body,
         };
         let (reply, receipt) = oneshot::channel();
+        let _credit;
         {
             let mut sessions = self.sessions.lock().await;
             if let Some((mut request, limit)) = request {
@@ -201,12 +214,14 @@ impl ActorStreamServer {
                     id.clone(),
                     Session {
                         pulls,
+                        credit: Arc::new(tokio::sync::Semaphore::new(1)),
                         cancel: cancel.clone(),
                     },
                 );
                 let owner = Arc::downgrade(&self.sessions);
                 let key = id.clone();
                 let journal = self.journal.clone();
+                let value_limits = self.value_limits;
                 request.deadline_unix_ms = Some(expires);
                 tokio::spawn(async move {
                     let stopped = || cancel.is_cancelled() || limit.expired();
@@ -253,13 +268,23 @@ impl ActorStreamServer {
                             if stopped() {
                                 break;
                             }
-                            if let (Some(storage), Some(item)) = (&journal, &item) {
-                                let value = match item {
-                                    ActorStreamItem::Chunk(value)
-                                    | ActorStreamItem::Complete(value) => Some(value),
-                                    ActorStreamItem::Unknown(_) => None,
-                                };
-                                if let Some(value) = value {
+                            if let Some(
+                                item @ (ActorStreamItem::Chunk(value)
+                                | ActorStreamItem::Complete(value)),
+                            ) = &item
+                            {
+                                if value_limits
+                                    .is_some_and(|limits| value.validate(limits).is_err())
+                                {
+                                    let _ = demand.reply.send(FrameBody::Unknown(
+                                        "stream value exceeds policy".into(),
+                                    ));
+                                    break;
+                                }
+                                if stopped() || demand.reply.is_closed() {
+                                    break;
+                                }
+                                if let Some(storage) = &journal {
                                     if storage
                                         .append(
                                             &key,
@@ -275,6 +300,15 @@ impl ActorStreamServer {
                                         ));
                                         break;
                                     }
+                                }
+                            } else if let Some(ActorStreamItem::Unknown(reason)) = &item {
+                                if value_limits
+                                    .is_some_and(|limits| reason.len() > limits.max_encoded_bytes)
+                                {
+                                    let _ = demand.reply.send(FrameBody::Unknown(
+                                        "stream diagnostic exceeds policy".into(),
+                                    ));
+                                    break;
                                 }
                             }
                             let body = match item {
@@ -314,6 +348,15 @@ impl ActorStreamServer {
             let Some(session) = sessions.get(&id) else {
                 return frame(FrameBody::Unknown("missing stream session".into()));
             };
+            // A queue slot becomes available as soon as the worker receives
+            // the request. Hold the separate credit through receipt delivery.
+            let Ok(credit) = session.credit.clone().try_acquire_owned() else {
+                return frame(FrameBody::Unknown("concurrent stream pull".into()));
+            };
+            _credit = credit;
+            if session.cancel.is_cancelled() {
+                return frame(FrameBody::Unknown("stream cancelled".into()));
+            }
             if session.pulls.try_send(Demand { sequence, reply }).is_err() {
                 return frame(FrameBody::Unknown(
                     "concurrent pull or closed stream".into(),
@@ -407,7 +450,44 @@ fn stream_output(summary: OrchestrationValue, last: i64) -> OrchestrationValue {
     ]))
 }
 
+struct CheckedSink {
+    inner: Arc<dyn StreamSink>,
+    limits: ValueLimits,
+}
+
+#[async_trait]
+impl StreamSink for CheckedSink {
+    async fn send(&self, chunk: StreamChunk) -> Result<(), StreamSinkError> {
+        chunk
+            .content
+            .validate(self.limits)
+            .map_err(|error| StreamSinkError::Rejected(error.to_string()))?;
+        self.inner.send(chunk).await
+    }
+
+    async fn close(&self) -> Result<(), StreamSinkError> {
+        self.inner.close().await
+    }
+
+    async fn cancel(&self, reason: &str) {
+        self.inner.cancel(reason).await;
+    }
+}
+
 impl ActorNodeAdapter {
+    /// Check each incremental data value and final summary, including replay.
+    pub fn with_stream_value_limits(mut self, limits: ValueLimits) -> Self {
+        self.stream_value_limits = Some(limits);
+        self
+    }
+
+    fn checked_stream_sink(&self, inner: Arc<dyn StreamSink>) -> Arc<dyn StreamSink> {
+        match self.stream_value_limits {
+            Some(limits) => Arc::new(CheckedSink { inner, limits }),
+            None => inner,
+        }
+    }
+
     /// Require negotiated ASK budgets on Open and each Next. The original
     /// deadline includes time blocked by the sink. This option requires an
     /// incremental stream and a RemoteActorRef. No legacy pull is attempted.
@@ -478,7 +558,7 @@ impl ActorNodeAdapter {
         if cancellation.is_cancelled() {
             return Err(NodeError::Cancelled);
         }
-        let mut sink = factory(&id);
+        let mut sink = self.checked_stream_sink(factory(&id));
         if let Some(subscription) = &self.durable {
             sink = subscription
                 .subscribe(&id, sink)
@@ -639,6 +719,86 @@ mod tests {
         })
         .await
         .expect("leaked stream");
+    }
+
+    #[tokio::test]
+    async fn stream_credit_consumer_rejects_oversize_without_forwarding_to_channel() {
+        let (inner, mut rx) = ChannelStreamSink::channel(NonZeroUsize::MIN);
+        let sink = CheckedSink {
+            inner,
+            limits: ValueLimits {
+                max_encoded_bytes: serde_json::to_vec(&OrchestrationValue::Null).unwrap().len(),
+                ..Default::default()
+            },
+        };
+        let mut frame = StreamChunk {
+            request_id: "run:step".into(),
+            sequence: 0,
+            content: OrchestrationValue::Bytes(vec![42; 64]),
+            is_final: false,
+        };
+        assert!(matches!(
+            sink.send(frame.clone()).await,
+            Err(StreamSinkError::Rejected(_))
+        ));
+        assert!(rx.try_recv().is_err());
+        frame.content = OrchestrationValue::Null;
+        frame.is_final = true;
+        sink.send(frame).await.unwrap();
+        assert!(rx.try_recv().unwrap().is_final);
+        sink.close().await.unwrap();
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn stream_credit_covers_active_production_and_does_not_block_cancel() {
+        for cancel in [false, true] {
+            let server = ActorStreamServer::new(NonZeroUsize::MIN, Duration::from_secs(5));
+            let command = open(1);
+            let id = ActorStreamId::from_command(&command);
+            let (entered, started) = oneshot::channel();
+            let (resume, gate) = oneshot::channel();
+            let handler = server.clone();
+            let first = tokio::spawn(async move {
+                handler
+                    .handle(command, move |_| {
+                        futures::stream::once(async move {
+                            entered.send(()).unwrap();
+                            gate.await.unwrap();
+                            ActorStreamItem::Chunk(OrchestrationValue::Integer(1))
+                        })
+                        .chain(futures::stream::iter([
+                            ActorStreamItem::Complete(OrchestrationValue::Null),
+                        ]))
+                    })
+                    .await
+            });
+            started.await.unwrap();
+            let next = ActorStreamCommand::Next {
+                id: id.clone(),
+                sequence: 1,
+            };
+            let refused =
+                tokio::time::timeout(Duration::from_millis(100), control(&server, next.clone()))
+                    .await
+                    .unwrap();
+            assert!(
+                matches!(refused.body, FrameBody::Unknown(reason) if reason == "concurrent stream pull")
+            );
+            if cancel {
+                control(&server, ActorStreamCommand::Cancel { id }).await;
+                assert!(matches!(first.await.unwrap().body, FrameBody::Unknown(_)));
+                assert!(resume.send(()).is_err());
+            } else {
+                resume.send(()).unwrap();
+                assert!(matches!(first.await.unwrap().body, FrameBody::Chunk(_)));
+                assert!(matches!(
+                    control(&server, next).await.body,
+                    FrameBody::Complete(_)
+                ));
+            }
+            drained(&server).await;
+        }
     }
 
     #[tokio::test]

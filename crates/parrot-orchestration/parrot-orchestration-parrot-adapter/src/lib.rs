@@ -538,6 +538,7 @@ impl ReceiptSource {
 }
 
 pub struct ActorNodeAdapter {
+    stream_value_limits: Option<parrot_orchestration_core::ValueLimits>,
     #[cfg(feature = "remote")]
     stream_hop_budget: bool,
     attempt_policy: Option<ActorAttemptPolicy>,
@@ -554,6 +555,7 @@ pub struct ActorNodeAdapter {
 impl Clone for ActorNodeAdapter {
     fn clone(&self) -> Self {
         Self {
+            stream_value_limits: self.stream_value_limits,
             #[cfg(feature = "remote")]
             stream_hop_budget: self.stream_hop_budget,
             attempt_policy: self.attempt_policy.clone(),
@@ -572,6 +574,7 @@ impl Clone for ActorNodeAdapter {
 impl ActorNodeAdapter {
     pub fn new(actor: BoxedActorRef) -> Self {
         Self {
+            stream_value_limits: None,
             #[cfg(feature = "remote")]
             stream_hop_budget: false,
             attempt_policy: None,
@@ -906,6 +909,11 @@ impl ActorNodeAdapter {
         cancellation: &CancellationHandle,
     ) -> Result<NodeOutcome, NodeError> {
         let limit = CallDeadline::new(self, node, &context);
+        if self.stream_value_limits.is_some() && self.incremental.is_none() {
+            return Err(NodeError::NonRetryable(
+                "stream value limits require incremental delivery".into(),
+            ));
+        }
         #[cfg(feature = "remote")]
         if self.stream_hop_budget
             && (self.mode != ActorCallMode::Stream

@@ -550,6 +550,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stream_credit_rejected_replay_does_not_ack_or_skip_the_frame() {
+        let journal = ActorStreamJournal::new(Arc::new(LoseReply::default()));
+        let id = id();
+        journal.begin(&id, u64::MAX).await.unwrap();
+        journal
+            .append(&id, 0, Value::Integer(42), false)
+            .await
+            .unwrap();
+        let sink = Arc::new(Sink::default());
+        let checked = Arc::new(crate::stream::CheckedSink {
+            inner: sink.clone(),
+            limits: parrot_orchestration_core::ValueLimits {
+                max_encoded_bytes: 1,
+                ..Default::default()
+            },
+        });
+        assert!(matches!(
+            journal.replay(&id, "consumer", checked, 1).await,
+            Err(ActorStreamRecoveryError::Sink(StreamSinkError::Rejected(_)))
+        ));
+        assert!(sink.0.lock().await.is_empty());
+        let progress = journal
+            .replay(&id, "consumer", sink.clone(), 1)
+            .await
+            .unwrap();
+        assert_eq!(progress.next_sequence, 1);
+        assert_eq!(*sink.0.lock().await, vec![chunk(0)]);
+    }
+
+    #[tokio::test]
     async fn lost_publication_and_consumer_receipts_reconcile_without_duplicate_delivery() {
         let store = Arc::new(LoseReply::default());
         let journal = ActorStreamJournal::new(store.clone());

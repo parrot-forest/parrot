@@ -150,6 +150,45 @@ async fn expired_binding_does_not_allocate_sink_or_invocation() {
 }
 
 #[tokio::test]
+async fn stream_credit_rejects_oversized_frames_before_journal_append() {
+    for final_frame in [false, true] {
+        let value = OrchestrationValue::text("λ\n\"");
+        let bytes = serde_json::to_vec(&value).unwrap().len();
+        for max_encoded_bytes in [bytes - 1, bytes] {
+            let journal = ActorStreamJournal::new(Arc::new(FaultStore::default()));
+            let server = ActorStreamServer::new(NonZeroUsize::MIN, Duration::from_secs(2))
+                .with_journal(journal.clone())
+                .with_value_limits(parrot_orchestration_core::ValueLimits {
+                    max_encoded_bytes,
+                    ..Default::default()
+                });
+            let command = open(now() + 5000);
+            let id = ActorStreamId::from_command(&command);
+            let item = if final_frame {
+                ActorStreamItem::Complete(value.clone())
+            } else {
+                ActorStreamItem::Chunk(value.clone())
+            };
+            server
+                .handle(command, move |_| futures::stream::iter([item]))
+                .await;
+            let progress = journal.progress(&id).await.unwrap();
+            let accepted = max_encoded_bytes == bytes;
+            assert_eq!(progress.next_sequence, u64::from(accepted));
+            assert_eq!(
+                progress.summary,
+                (final_frame && accepted).then(|| value.clone())
+            );
+            server
+                .handle(ActorStreamCommand::Cancel { id }, |_| {
+                    futures::stream::empty()
+                })
+                .await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn expired_reservation_cannot_open_producer() {
     let store = Arc::new(FaultStore::default());
     let journal = ActorStreamJournal::new(store.clone());

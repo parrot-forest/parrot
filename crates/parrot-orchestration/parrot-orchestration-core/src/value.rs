@@ -45,6 +45,29 @@ pub struct ValueLimits {
     pub max_encoded_bytes: usize,
 }
 
+// Count the exact tagged encoding without allocating a second copy of an
+// untrusted value. Digest calculation consumes the same bounded byte stream.
+struct Encoding {
+    remaining: usize,
+    digest: Option<sha2::Sha256>,
+}
+
+impl std::io::Write for Encoding {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.remaining = self
+            .remaining
+            .checked_sub(buf.len())
+            .ok_or_else(|| std::io::Error::other("value exceeds encoded byte limit"))?;
+        if let Some(hash) = &mut self.digest {
+            sha2::Digest::update(hash, buf);
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl Default for ValueLimits {
     fn default() -> Self {
         Self {
@@ -159,23 +182,31 @@ impl OrchestrationValue {
     }
 
     pub fn validate(&self, limits: ValueLimits) -> Result<(), ValueError> {
-        self.validated_bytes(limits).map(drop)
+        self.encode_checked(limits, None).map(drop)
     }
 
     /// SHA-256 over the validated, tagged value encoding for receipt comparison.
     pub fn validated_digest(&self, limits: ValueLimits) -> Result<[u8; 32], ValueError> {
         use sha2::{Digest, Sha256};
-        Ok(Sha256::digest(self.validated_bytes(limits)?).into())
+        let hash = self
+            .encode_checked(limits, Some(Sha256::new()))?
+            .ok_or(ValueError::Bytes)?;
+        Ok(hash.finalize().into())
     }
 
-    fn validated_bytes(&self, limits: ValueLimits) -> Result<Vec<u8>, ValueError> {
+    fn encode_checked(
+        &self,
+        limits: ValueLimits,
+        digest: Option<sha2::Sha256>,
+    ) -> Result<Option<sha2::Sha256>, ValueError> {
         let mut nodes = 0usize;
         self.validate_inner(0, &mut nodes, limits)?;
-        let encoded = serde_json::to_vec(self).map_err(|_| ValueError::Bytes)?;
-        if encoded.len() > limits.max_encoded_bytes {
-            return Err(ValueError::Bytes);
-        }
-        Ok(encoded)
+        let mut writer = Encoding {
+            remaining: limits.max_encoded_bytes,
+            digest,
+        };
+        serde_json::to_writer(&mut writer, self).map_err(|_| ValueError::Bytes)?;
+        Ok(writer.digest)
     }
 
     fn validate_inner(
@@ -295,6 +326,34 @@ mod tests {
             empty_reference.validate(ValueLimits::default()),
             Err(ValueError::MediaSource)
         );
+    }
+
+    #[test]
+    fn encoded_limit_counts_escaped_and_multibyte_values_and_preserves_digest() {
+        use sha2::{Digest, Sha256};
+        for value in [
+            OrchestrationValue::Null,
+            OrchestrationValue::text("λ\n\""),
+            OrchestrationValue::Bytes(vec![0, 127, 255]),
+            OrchestrationValue::List(vec![OrchestrationValue::Integer(-1)]),
+        ] {
+            let bytes = serde_json::to_vec(&value).unwrap();
+            let exact = ValueLimits {
+                max_encoded_bytes: bytes.len(),
+                ..Default::default()
+            };
+            value.validate(exact).unwrap();
+            let expected: [u8; 32] = Sha256::digest(&bytes).into();
+            assert_eq!(value.validated_digest(exact).unwrap(), expected);
+            for max_encoded_bytes in [0, bytes.len() - 1] {
+                let limits = ValueLimits {
+                    max_encoded_bytes,
+                    ..exact
+                };
+                assert_eq!(value.validate(limits), Err(ValueError::Bytes));
+                assert_eq!(value.validated_digest(limits), Err(ValueError::Bytes));
+            }
+        }
     }
 
     #[test]

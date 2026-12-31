@@ -333,6 +333,15 @@ pub struct ManagedActorNode {
 }
 
 impl ManagedActorNode {
+    /// Validate each incremental value before handing it to the consumer.
+    pub fn with_stream_value_limits(
+        mut self,
+        limits: parrot_orchestration_core::ValueLimits,
+    ) -> Self {
+        self.adapter = self.adapter.with_stream_value_limits(limits);
+        self
+    }
+
     /// Require relative wire budgets on each remote stream pull.
     #[cfg(feature = "remote")]
     pub fn require_stream_hop_budget(mut self) -> Self {
