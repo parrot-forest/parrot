@@ -9,10 +9,18 @@
 use super::{error, segment, ActorResult, PartitionLayout};
 use serde::{Deserialize, Serialize};
 use std::{
+    fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{io::AsyncWriteExt, sync::Mutex};
+
+static FILE_LOCK_NONCE: AtomicU64 = AtomicU64::new(0);
+static FILE_RECLAIM_NONCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -200,6 +208,8 @@ pub struct FileShardMigrationStore {
     /// A production multi-process store should override `compare_and_save`
     /// with its database or control-service CAS transaction.
     gate: Arc<Mutex<()>>,
+    lock_wait: Duration,
+    stale_lock_after: Duration,
 }
 
 impl FileShardMigrationStore {
@@ -207,7 +217,18 @@ impl FileShardMigrationStore {
         Self {
             root: Arc::new(root.into()),
             gate: Arc::new(Mutex::new(())),
+            lock_wait: Duration::from_secs(5),
+            stale_lock_after: Duration::from_secs(30),
         }
+    }
+
+    /// Configure the single-host file lease used by `save` and
+    /// `compare_and_save`. A stale lease is reclaimed only after its owner
+    /// process is gone and this duration has elapsed.
+    pub fn with_lock_policy(mut self, lock_wait: Duration, stale_lock_after: Duration) -> Self {
+        self.lock_wait = lock_wait;
+        self.stale_lock_after = stale_lock_after;
+        self
     }
 
     fn path(&self, family: &str) -> ActorResult<PathBuf> {
@@ -250,6 +271,69 @@ impl FileShardMigrationStore {
         }
         result
     }
+
+    fn lock_path(&self, family: &str) -> ActorResult<PathBuf> {
+        Ok(self.path(family)?.with_extension("migration.lock"))
+    }
+
+    async fn acquire_lock(&self, family: &str) -> ActorResult<FileMigrationLock> {
+        let path = self.lock_path(family)?;
+        let started = std::time::Instant::now();
+        loop {
+            match tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .await
+            {
+                Ok(mut file) => {
+                    let token = format!(
+                        "{}-{}-{}",
+                        std::process::id(),
+                        now_unix_ms(),
+                        FILE_LOCK_NONCE.fetch_add(1, Ordering::Relaxed)
+                    );
+                    let record = FileMigrationLockRecord {
+                        owner_pid: std::process::id(),
+                        token: token.clone(),
+                        created_unix_ms: now_unix_ms(),
+                    };
+                    let bytes = serde_json::to_vec(&record)
+                        .map_err(|e| error(format!("encode migration lock: {e}")))?;
+                    file.write_all(&bytes)
+                        .await
+                        .map_err(|e| error(format!("write migration lock: {e}")))?;
+                    file.sync_all()
+                        .await
+                        .map_err(|e| error(format!("sync migration lock: {e}")))?;
+                    return Ok(FileMigrationLock { path, token });
+                }
+                Err(io_error) if io_error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if read_migration_lock(&path).is_some_and(|record| {
+                        migration_lock_is_stale(&record, self.stale_lock_after)
+                    }) && reclaim_migration_lock(&path)
+                    {
+                        continue;
+                    }
+                    if started.elapsed() >= self.lock_wait {
+                        return Err(error("timed out waiting for shard migration lock"));
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(io_error) => {
+                    return Err(error(format!("open migration lock: {io_error}")));
+                }
+            }
+        }
+    }
+
+    async fn save_unlocked(&self, plan: &ShardMigrationPlan) -> ActorResult<()> {
+        plan.validate()?;
+        let path = self.path(&plan.family)?;
+        let bytes = serde_json::to_vec_pretty(plan)
+            .map_err(|e| error(format!("encode migration journal: {e}")))?;
+        Self::atomic_write(&path, &bytes).await
+    }
 }
 
 #[async_trait::async_trait]
@@ -271,11 +355,8 @@ impl ShardMigrationStore for FileShardMigrationStore {
     }
 
     async fn save(&self, plan: &ShardMigrationPlan) -> ActorResult<()> {
-        plan.validate()?;
-        let path = self.path(&plan.family)?;
-        let bytes = serde_json::to_vec_pretty(plan)
-            .map_err(|e| error(format!("encode migration journal: {e}")))?;
-        Self::atomic_write(&path, &bytes).await
+        let _lock = self.acquire_lock(&plan.family).await?;
+        self.save_unlocked(plan).await
     }
 
     async fn compare_and_save(
@@ -284,6 +365,7 @@ impl ShardMigrationStore for FileShardMigrationStore {
         next: &ShardMigrationPlan,
     ) -> ActorResult<()> {
         let _gate = self.gate.lock().await;
+        let _lock = self.acquire_lock(&expected.family).await?;
         let current = self
             .load(&expected.family)
             .await?
@@ -291,7 +373,88 @@ impl ShardMigrationStore for FileShardMigrationStore {
         if current != *expected {
             return Err(error("stale shard migration journal compare-and-save"));
         }
-        self.save(next).await
+        self.save_unlocked(next).await
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct FileMigrationLockRecord {
+    owner_pid: u32,
+    token: String,
+    created_unix_ms: u64,
+}
+
+struct FileMigrationLock {
+    path: PathBuf,
+    token: String,
+}
+
+impl Drop for FileMigrationLock {
+    fn drop(&mut self) {
+        let owned = fs::read(&self.path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<FileMigrationLockRecord>(&bytes).ok())
+            .is_some_and(|record| record.token == self.token);
+        if owned {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn process_exists(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        // Avoid truncating an invalid u32 into a negative pid. On Unix a
+        // negative pid has group-wide signal semantics, which is unsafe for a
+        // liveness probe.
+        let pid = match libc::pid_t::try_from(pid) {
+            Ok(pid) if pid > 0 => pid,
+            _ => return false,
+        };
+        if pid == std::process::id() as libc::pid_t {
+            return true;
+        }
+        let result = unsafe { libc::kill(pid, 0) };
+        result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn read_migration_lock(path: &Path) -> Option<FileMigrationLockRecord> {
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+fn migration_lock_is_stale(record: &FileMigrationLockRecord, stale_after: Duration) -> bool {
+    !process_exists(record.owner_pid)
+        && record
+            .created_unix_ms
+            .saturating_add(stale_after.as_millis() as u64)
+            <= now_unix_ms()
+}
+
+fn reclaim_migration_lock(path: &Path) -> bool {
+    let reclaim = path.with_extension(format!(
+        "migration.lock.reclaim-{}-{}",
+        std::process::id(),
+        FILE_RECLAIM_NONCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    match fs::rename(path, &reclaim) {
+        Ok(()) => {
+            let _ = fs::remove_file(reclaim);
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
     }
 }
 
@@ -450,5 +613,25 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("stale shard migration journal"));
         assert_eq!(store.load("orders").await.unwrap(), Some(next));
+    }
+
+    #[tokio::test]
+    async fn file_store_reclaims_dead_process_lock_by_atomic_rename() {
+        let root = tempfile::tempdir().unwrap();
+        let store = FileShardMigrationStore::new(root.path())
+            .with_lock_policy(Duration::from_millis(50), Duration::from_millis(0));
+        let (source, target) = layouts();
+        let plan = ShardMigrationPlan::new("orders", source, target).unwrap();
+        let lock_path = store.lock_path("orders").unwrap();
+        let stale = FileMigrationLockRecord {
+            owner_pid: u32::MAX,
+            token: "dead-process".into(),
+            created_unix_ms: 0,
+        };
+        std::fs::write(&lock_path, serde_json::to_vec(&stale).unwrap()).unwrap();
+
+        store.save(&plan).await.unwrap();
+        assert!(!lock_path.exists());
+        assert_eq!(store.load("orders").await.unwrap(), Some(plan));
     }
 }
