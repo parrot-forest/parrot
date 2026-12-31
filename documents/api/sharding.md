@@ -153,11 +153,14 @@ assert_eq!(complete.phase, ShardMigrationPhase::Complete);
 需要控制器重启恢复时，可使用 `ShardMigrationController` 配合注入的
 `ShardMigrationStore`。`FileShardMigrationStore` 提供临时文件写入、`fsync` 和原子 rename，
 适合单控制器或开发环境。生产环境应实现同一 trait 接入已有 Durable/控制服务，保存计划、键
-游标、快照摘要、未决操作和回退结果。恢复时只有当前布局仍是 source，或已经完整等于 target，
-控制器才会继续，介于两者之间的状态会返回错误并保留人工对账。
+游标、快照摘要、未决操作和回退结果。`ShardMigrationPlan::plan_revision` 随阶段、游标和
+终态变化单调递增，控制器用 `ShardMigrationStore::compare_and_save` 拒绝旧控制器覆盖新阶段。
+File store 只在同一进程的克隆之间提供这个比较写入保护，跨进程生产后端必须在数据库或控制
+服务事务中实现原子 CAS 和 fencing token。恢复时只有当前布局仍是 source，或已经完整等于
+target，控制器才会继续，介于两者之间的状态会返回错误并保留人工对账。
 
-这是当前的锁版可用控制面 API。它提供版本和排空围栏，不替代业务状态复制、外部效果对账
-或多 Directory 权威组切换，生产使用仍需通过双进程故障验收。
+这是当前的锁版可用控制面 API。它提供阶段版本、比较写入和排空围栏，不替代业务状态复制、
+外部效果对账、跨进程 CAS/fencing 或多 Directory 权威组切换，生产使用仍需通过双进程故障验收。
 
 [分片寄存器](../../crates/parrot-node/examples/sharded_register.rs) · [目录读](../../crates/parrot-remote/examples/directory_read.rs) · [持久目录](../../crates/parrot-remote/examples/durable_directory.rs) · [围栏 SQL](../../deploy/postgres-shards/001_fence.sql)
 

@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tokio::io::AsyncWriteExt;
+use tokio::{io::AsyncWriteExt, sync::Mutex};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -42,6 +42,11 @@ pub struct ShardMigrationPlan {
     pub source: PartitionLayout,
     pub target: PartitionLayout,
     pub phase: ShardMigrationPhase,
+    /// Monotonic journal revision used by the store CAS boundary.  It is
+    /// separate from the target layout revision because several journal
+    /// writes may occur while a layout remains unchanged.
+    #[serde(default)]
+    pub plan_revision: u64,
     /// Last key successfully transferred.  The value is an opaque key cursor
     /// and is optional for in-memory or empty families.
     pub key_cursor: Option<String>,
@@ -76,6 +81,7 @@ impl ShardMigrationPlan {
             source,
             target,
             phase: ShardMigrationPhase::Prepare,
+            plan_revision: 0,
             key_cursor: None,
         })
     }
@@ -107,6 +113,7 @@ impl ShardMigrationPlan {
             }
         };
         self.phase = next;
+        self.bump_revision()?;
         Ok(next)
     }
 
@@ -115,6 +122,7 @@ impl ShardMigrationPlan {
             return Err(error("completed shard migration cannot be aborted"));
         }
         self.phase = ShardMigrationPhase::Aborted;
+        self.bump_revision()?;
         Ok(())
     }
 
@@ -123,6 +131,7 @@ impl ShardMigrationPlan {
             return Err(error("terminal shard migration cannot be retried"));
         }
         self.phase = ShardMigrationPhase::Prepare;
+        self.bump_revision()?;
         Ok(())
     }
 
@@ -142,6 +151,15 @@ impl ShardMigrationPlan {
             return Err(error("shard migration key cursor moved backwards"));
         }
         self.key_cursor = Some(cursor);
+        self.bump_revision()?;
+        Ok(())
+    }
+
+    fn bump_revision(&mut self) -> ActorResult<()> {
+        self.plan_revision = self
+            .plan_revision
+            .checked_add(1)
+            .ok_or_else(|| error("shard migration journal revision overflow"))?;
         Ok(())
     }
 }
@@ -154,17 +172,41 @@ impl ShardMigrationPlan {
 pub trait ShardMigrationStore: Send + Sync {
     async fn load(&self, family: &str) -> ActorResult<Option<ShardMigrationPlan>>;
     async fn save(&self, plan: &ShardMigrationPlan) -> ActorResult<()>;
+
+    /// Persist `next` only if the journal still contains `expected`.
+    /// Backends with a transactional compare-and-swap should override this
+    /// method.  The default keeps older implementations source-compatible and
+    /// provides the same identity check for single-writer stores.
+    async fn compare_and_save(
+        &self,
+        expected: &ShardMigrationPlan,
+        next: &ShardMigrationPlan,
+    ) -> ActorResult<()> {
+        let current = self
+            .load(&expected.family)
+            .await?
+            .ok_or_else(|| error("missing shard migration journal for compare-and-save"))?;
+        if current != *expected {
+            return Err(error("stale shard migration journal compare-and-save"));
+        }
+        self.save(next).await
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct FileShardMigrationStore {
     root: Arc<PathBuf>,
+    /// Serializes the read/compare/write sequence for clones in this process.
+    /// A production multi-process store should override `compare_and_save`
+    /// with its database or control-service CAS transaction.
+    gate: Arc<Mutex<()>>,
 }
 
 impl FileShardMigrationStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: Arc::new(root.into()),
+            gate: Arc::new(Mutex::new(())),
         }
     }
 
@@ -235,6 +277,22 @@ impl ShardMigrationStore for FileShardMigrationStore {
             .map_err(|e| error(format!("encode migration journal: {e}")))?;
         Self::atomic_write(&path, &bytes).await
     }
+
+    async fn compare_and_save(
+        &self,
+        expected: &ShardMigrationPlan,
+        next: &ShardMigrationPlan,
+    ) -> ActorResult<()> {
+        let _gate = self.gate.lock().await;
+        let current = self
+            .load(&expected.family)
+            .await?
+            .ok_or_else(|| error("missing shard migration journal for compare-and-save"))?;
+        if current != *expected {
+            return Err(error("stale shard migration journal compare-and-save"));
+        }
+        self.save(next).await
+    }
 }
 
 /// Restart-safe coordinator for a single shard family.  The store is injected
@@ -263,13 +321,19 @@ where
     pub async fn apply(&self, plan: ShardMigrationPlan) -> ActorResult<ShardMigrationPlan> {
         let mut current = plan;
         current.validate()?;
-        loop {
-            self.store.save(&current).await?;
-            if current.phase.is_terminal() {
-                return Ok(current);
+        if let Some(persisted) = self.store.load(&current.family).await? {
+            if persisted != current {
+                return Err(error("stale shard migration plan supplied to controller"));
             }
-            current = self.router.apply_layout_migration(current).await?;
+        } else {
+            self.store.save(&current).await?;
         }
+        while !current.phase.is_terminal() {
+            let next = self.router.apply_layout_migration(current.clone()).await?;
+            self.store.compare_and_save(&current, &next).await?;
+            current = next;
+        }
+        Ok(current)
     }
 
     pub async fn resume(&self) -> ActorResult<ShardMigrationPlan> {
@@ -364,5 +428,27 @@ mod tests {
             .await
             .unwrap();
         assert!(store.load("orders").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn file_store_compare_and_save_rejects_stale_controller() {
+        let root = tempfile::tempdir().unwrap();
+        let store = FileShardMigrationStore::new(root.path());
+        let (source, target) = layouts();
+        let plan = ShardMigrationPlan::new("orders", source, target).unwrap();
+        store.save(&plan).await.unwrap();
+
+        let mut next = plan.clone();
+        next.advance().unwrap();
+        store.compare_and_save(&plan, &next).await.unwrap();
+
+        let mut stale_next = plan.clone();
+        stale_next.advance().unwrap();
+        let error = store
+            .compare_and_save(&plan, &stale_next)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("stale shard migration journal"));
+        assert_eq!(store.load("orders").await.unwrap(), Some(next));
     }
 }

@@ -191,6 +191,18 @@ MCP 工具版本要进入工具清单。旧会话恢复时继续用旧工具版�
 
 每个阶段都有回滚动作。准备阶段撤销发布即可，双读阶段停止新程序即可，双写阶段需要保证两份写入一致，切换阶段要保护已经派发的 operation，退休阶段不能再轻易回滚。
 
+### 分片迁移 journal 的 CAS
+
+分片布局迁移的 journal 不能只做最后写入者获胜。`ShardMigrationPlan::plan_revision` 是与布局
+revision 分离的单调序号，阶段、键游标或终态变化都会推进它。控制器提交下一阶段时携带完整的
+旧计划，`ShardMigrationStore::compare_and_save` 只有在持久 journal 仍与旧计划完全一致时才写入。
+旧控制器会收到明确的 stale 错误，不能继续覆盖新控制器的阶段。
+
+`FileShardMigrationStore` 的 CAS 只保护同一进程内共享的 store clone，适合单控制器和开发环境。
+生产后端需要把比较和写入放进同一个数据库或控制服务事务，并绑定 owner、lease 和 fencing token。
+路由切换与 journal 提交之间仍可能出现进程中断，恢复器必须依据当前布局和持久阶段重试幂等操作，
+不能把超时直接解释成迁移失败或再次创建第二个计划。
+
 ## 运行身份的处理
 
 迁移工具不要改变 run_id、step_id、operation_id 或 event_id。改变这些身份会让回执和去重失效。如果需要生成一个迁移动作，使用新的 command_id，并在审计中引用原运行。
