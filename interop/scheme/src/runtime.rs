@@ -8,8 +8,8 @@ use crate::{
     value::{self, ProtocolProfile},
 };
 use parrot_scheme_rust::{
-    CompiledCache, CompiledCacheStats, EngineSecurityPolicy, Error as VmError, ErrorKind, Limits,
-    NativeLibrary, RunState, Vm, VmTemplate, VmTemplateConfig,
+    EngineSecurityPolicy, Error as VmError, ErrorKind, Limits, NativeLibrary, RunState, Vm,
+    VmTemplate, VmTemplateConfig,
 };
 use std::sync::{Arc, OnceLock};
 use tokio::sync::mpsc;
@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 pub type SharedTemplate = Arc<VmTemplate>;
 
 /// VM startup mode for Parrot Scheme execution:
-/// - `Shared` (default in Parrot): zero-bootstrap `Vm::from_template` + `CompiledCache`.
+/// - `Shared` (default in Parrot): zero-bootstrap `Vm::from_template` + `ProgramCache`.
 /// - `Isolated` (opt-in / embedded parity): independent `Vm::new` heap & bootstrap per VM.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VmExecutionMode {
@@ -109,11 +109,11 @@ impl HostOptions {
 pub(crate) struct HostRuntime {
     pub(crate) options: HostOptions,
     pub(crate) template: Option<SharedTemplate>,
-    pub(crate) cache: CompiledCache,
+    pub(crate) cache: crate::ProgramCache,
 }
 
 impl HostRuntime {
-    pub(crate) fn new(options: HostOptions) -> Result<Arc<Self>> {
+    pub(crate) fn new(options: HostOptions, cache_bytes: usize) -> Result<Arc<Self>> {
         let template = match options.mode {
             VmExecutionMode::Shared => {
                 if options.extra_native_libraries.is_empty()
@@ -130,16 +130,12 @@ impl HostRuntime {
             }
             VmExecutionMode::Isolated => None,
         };
-        let cache = CompiledCache::new(options.cache_capacity);
+        let cache = crate::ProgramCache::new(options.cache_capacity, cache_bytes);
         Ok(Arc::new(Self {
             options,
             template,
             cache,
         }))
-    }
-
-    pub(crate) fn cache_stats(&self) -> CompiledCacheStats {
-        self.cache.stats()
     }
 }
 
@@ -200,14 +196,15 @@ impl Context {
         input: Datum,
         extra_libraries: &[(&str, &str)],
     ) -> Result<Datum> {
-        let libs: Vec<(String, String)> = extra_libraries
-            .iter()
-            .map(|(n, s)| ((*n).to_string(), (*s).to_string()))
-            .collect();
+        self.remaining()?;
+        crate::program_cache::check_source(
+            source,
+            extra_libraries,
+            self.runtime.options.limits.source_bytes,
+        )?;
         self.traced("bridge.evaluate", |ctx| async move {
-            let refs: Vec<(&str, &str)> =
-                libs.iter().map(|(n, s)| (n.as_str(), s.as_str())).collect();
-            ctx.evaluate_inner(name, source, input, &refs).await
+            ctx.evaluate_inner(name, source, input, extra_libraries)
+                .await
         })
         .await
     }
@@ -232,9 +229,14 @@ impl Context {
         let opts = &rt.options;
 
         let mut session = if let Some(template) = &rt.template {
-            let compiled =
-                rt.cache
-                    .get_or_compile_with_libraries(template, name, source, extra_libraries)?;
+            let compiled = rt.cache.compile(
+                template,
+                name,
+                source,
+                extra_libraries,
+                opts.limits.source_bytes,
+            )?;
+            self.remaining()?;
             let mut vm = Vm::from_template(template, opts.limits.clone())?;
             vm.start_compiled(&compiled)?;
             Session {

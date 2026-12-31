@@ -1,6 +1,6 @@
 use crate::{Datum, datum_bridge::render_portable_sexpr};
 use parrot_scheme_rust::{
-    CompiledCache, EngineSecurityPolicy, ErrorKind, Limits, RunState, SecurityMode, Vm, VmTemplate,
+    EngineSecurityPolicy, ErrorKind, Limits, RunState, SecurityMode, Vm, VmTemplate,
     VmTemplateConfig,
 };
 use sha2::{Digest, Sha256};
@@ -77,17 +77,28 @@ impl EvalResponse {
 }
 
 /// Remote restricted evaluation service (`/user/parrot-eval`) using shared `VmTemplate`,
-/// bounded `CompiledCache`, ceiling policy clamp, and optional SHA-256 allowlist.
+/// bounded program cache, ceiling policy clamp, and optional SHA-256 allowlist.
 pub struct ParrotEvalService {
     config: EvalServiceConfig,
     permits: Arc<Semaphore>,
     expr_template: Option<Arc<VmTemplate>>,
     pure_template: Option<Arc<VmTemplate>>,
-    cache: CompiledCache,
+    cache: crate::ProgramCache,
 }
 
 impl ParrotEvalService {
     pub fn new(config: EvalServiceConfig) -> crate::Result<Self> {
+        Self::with_cache_budget(config, crate::program_cache::DEFAULT_CACHE_BYTES)
+    }
+
+    pub fn compiled_cache_usage(&self) -> crate::ProgramCacheUsage {
+        self.cache.usage()
+    }
+
+    pub fn with_cache_budget(
+        config: EvalServiceConfig,
+        max_source_bytes: usize,
+    ) -> crate::Result<Self> {
         let expr_template = if config.ceiling.mode != SecurityMode::DataOnly {
             let expr_policy =
                 EngineSecurityPolicy::restricted_expr().clamp_within(&config.ceiling)?;
@@ -110,7 +121,7 @@ impl ParrotEvalService {
             None
         };
         let permits = Arc::new(Semaphore::new(config.max_concurrent.max(1)));
-        let cache = CompiledCache::new(config.cache_capacity);
+        let cache = crate::ProgramCache::new(config.cache_capacity, max_source_bytes);
         Ok(Self {
             config,
             permits,
@@ -122,6 +133,24 @@ impl ParrotEvalService {
 
     pub async fn evaluate(&self, req: EvalRequest) -> EvalResponse {
         let started = Instant::now();
+        let timeout = req
+            .timeout_ms
+            .map(Duration::from_millis)
+            .unwrap_or(self.config.default_timeout)
+            .min(self.config.default_timeout);
+        let expired = || {
+            EvalResponse::err(
+                408,
+                "eval timeout exceeded",
+                started.elapsed().as_micros() as u64,
+            )
+        };
+        let Some(deadline) = started.checked_add(timeout) else {
+            return EvalResponse::err(400, "invalid eval timeout", 0);
+        };
+        if Instant::now() >= deadline {
+            return expired();
+        }
         let Ok(_permit) = self.permits.clone().try_acquire_owned() else {
             return EvalResponse::err(
                 429,
@@ -194,11 +223,19 @@ impl ParrotEvalService {
             }
         }
 
-        // 4. Compile through bounded LRU cache
-        let compiled = match self
-            .cache
-            .get_or_compile(template, "parrot-eval.ss", &req.program)
-        {
+        if Instant::now() >= deadline {
+            return expired();
+        }
+        let mut limits = template
+            .security_policy()
+            .apply_to_limits(&Limits::default());
+        let compiled = match self.cache.compile(
+            template,
+            "parrot-eval.ss",
+            &req.program,
+            &[],
+            limits.source_bytes,
+        ) {
             Ok(c) => c,
             Err(err) => {
                 return EvalResponse::err(
@@ -210,18 +247,12 @@ impl ParrotEvalService {
         };
 
         // 5. Execute in fresh shared-template VM with clamped instruction & wall-clock limits
-        let mut limits = template
-            .security_policy()
-            .apply_to_limits(&Limits::default());
         if let Some(max_ins) = req.max_instructions {
             limits.instructions = limits.instructions.min(max_ins.max(1));
         }
-        let timeout = req
-            .timeout_ms
-            .map(Duration::from_millis)
-            .unwrap_or(self.config.default_timeout)
-            .min(self.config.default_timeout);
-        let deadline = Instant::now() + timeout;
+        if Instant::now() >= deadline {
+            return expired();
+        }
 
         let mut vm = match Vm::from_template(template, limits) {
             Ok(v) => v,
@@ -312,6 +343,10 @@ impl ParrotEvalService {
                                 }
                             }
                         }
+                        if Instant::now() >= deadline {
+                            let _ = vm.close_interaction();
+                            return expired();
+                        }
                         match vm.call_value(&eval.objects[0], &arg_roots) {
                             Ok(call_eval) => call_eval,
                             Err(err) => {
@@ -356,6 +391,9 @@ impl ParrotEvalService {
                             );
                         }
                     };
+                    if Instant::now() >= deadline {
+                        return expired();
+                    }
                     return EvalResponse {
                         status_code: 200,
                         ok: true,

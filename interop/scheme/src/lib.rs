@@ -14,6 +14,8 @@ mod eval_service;
 mod failure;
 mod launcher;
 mod metrics;
+mod program_cache;
+pub use program_cache::{ProgramCache, ProgramCacheUsage};
 mod resident;
 pub use actor_lib::{
     ActorCapabilityMask, ActorCommand, ActorHostBackend, LocalActorBackend,
@@ -427,10 +429,20 @@ impl Registry {
     }
 
     pub fn for_tenant_with_options(self, tenant: &str, options: HostOptions) -> Result<Host> {
+        self.for_tenant_with_cache_budget(tenant, options, program_cache::DEFAULT_CACHE_BYTES)
+    }
+
+    /// Bound the sum of cached source and library bytes for this tenant generation.
+    pub fn for_tenant_with_cache_budget(
+        self,
+        tenant: &str,
+        options: HostOptions,
+        max_source_bytes: usize,
+    ) -> Result<Host> {
         if tenant.is_empty() || tenant.len() > 128 || tenant.chars().any(char::is_control) {
             return Err(Error::InvalidKey);
         }
-        let runtime = runtime::HostRuntime::new(options)?;
+        let runtime = runtime::HostRuntime::new(options, max_source_bytes)?;
         Ok(Host {
             generation: Arc::new(authority::Generation {
                 tenant: tenant.into(),
@@ -460,7 +472,11 @@ impl Host {
 
     /// Inspect compilation cache hit/miss/eviction statistics for this host.
     pub fn compiled_cache_stats(&self) -> CompiledCacheStats {
-        self.runtime.cache_stats()
+        self.compiled_cache_usage().stats
+    }
+
+    pub fn compiled_cache_usage(&self) -> ProgramCacheUsage {
+        self.runtime.cache.usage()
     }
 
     /// Active VM execution mode (`Shared` or `Isolated`).
