@@ -9,6 +9,8 @@
 
 pub mod codec;
 pub mod dsl;
+mod execution;
+pub use execution::SchemeExecutionPolicy;
 pub mod host_lib;
 pub mod spi;
 

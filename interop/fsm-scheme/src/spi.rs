@@ -43,8 +43,15 @@ fn eval_scheme_proc_once(
     limits: Limits,
 ) -> Result<Datum, parrot_scheme_rust::Error> {
     let tpl = l1_spi_template()?;
+    let program = crate::execution::cache().compile(
+        &tpl,
+        "fsm-spi.ss",
+        proc_source,
+        &[],
+        limits.source_bytes,
+    )?;
     let mut vm = Vm::from_template(&tpl, limits)?;
-    let eval = vm.eval(proc_source)?;
+    let eval = vm.eval_compiled(&program)?;
     let proc_obj = eval
         .objects
         .last()
@@ -82,28 +89,14 @@ fn eval_scheme_proc(
     rvs_datum: &Datum,
     limits: Limits,
 ) -> Result<Datum, String> {
-    match eval_scheme_proc_once(
-        proc_source,
-        ctx_datum,
-        input_datum,
-        rvs_datum,
-        limits.clone(),
-    ) {
-        Ok(d) => Ok(d),
-        Err(e) if e.kind == parrot_scheme_rust::ErrorKind::State => {
-            // Outer Scheme VM is active on this thread (e.g. synchronous `(fsm-fire ...)` or
-            // `(fsm-simulate ...)` invoking a Scheme SPI callback): isolate on a clean worker thread.
-            std::thread::scope(|s| {
-                s.spawn(|| {
-                    eval_scheme_proc_once(proc_source, ctx_datum, input_datum, rvs_datum, limits)
-                })
-                .join()
-                .map_err(|_| "Scheme SPI worker thread panicked".to_owned())?
-                .map_err(|err| format!("Scheme SPI error: {:?}", err))
-            })
-        }
-        Err(e) => Err(format!("Scheme SPI error: {:?}", e)),
-    }
+    let result = if crate::execution::in_callback() {
+        let source = proc_source.to_owned();
+        let (ctx, input, rvs) = (ctx_datum.clone(), input_datum.clone(), rvs_datum.clone());
+        crate::execution::nested(move || eval_scheme_proc_once(&source, &ctx, &input, &rvs, limits))
+    } else {
+        eval_scheme_proc_once(proc_source, ctx_datum, input_datum, rvs_datum, limits)
+    };
+    result.map_err(|err| format!("Scheme SPI error: {err:?}"))
 }
 
 /// Scheme-implemented `ConditionEvaluator` running inside an isolated L1 pure sandbox

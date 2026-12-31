@@ -31,8 +31,10 @@ fn eval_l1_datum_once(source: &str) -> Result<Datum, parrot_scheme_rust::Error> 
         source_bytes: 256 << 10,
         ..Default::default()
     };
+    let program =
+        crate::execution::cache().compile(&tpl, "fsm-dsl.ss", source, &[], limits.source_bytes)?;
     let mut vm = Vm::from_template(&tpl, limits)?;
-    let eval = vm.eval(source)?;
+    let eval = vm.eval_compiled(&program)?;
     let last = eval.objects.last().ok_or_else(|| {
         parrot_scheme_rust::Error::new(
             parrot_scheme_rust::ErrorKind::Assertion,
@@ -43,25 +45,13 @@ fn eval_l1_datum_once(source: &str) -> Result<Datum, parrot_scheme_rust::Error> 
 }
 
 fn eval_l1_datum_isolated(source: &str) -> Result<Datum, FsmError> {
-    match eval_l1_datum_once(source) {
-        Ok(d) => Ok(d),
-        Err(e) if e.kind == parrot_scheme_rust::ErrorKind::State => {
-            // Outer Scheme VM is active on this thread (e.g. `(fsm-load-file "foo.ss")` called
-            // synchronously from Scheme): run the isolated L1 VM on a clean worker thread.
-            std::thread::scope(|s| {
-                s.spawn(|| eval_l1_datum_once(source))
-                    .join()
-                    .map_err(|_| FsmError::Internal("L1 DSL worker thread panicked".into()))?
-                    .map_err(|err| {
-                        FsmError::InvalidArgument(format!("L1 DSL eval failed: {:?}", err))
-                    })
-            })
-        }
-        Err(e) => Err(FsmError::InvalidArgument(format!(
-            "L1 DSL eval failed: {:?}",
-            e
-        ))),
-    }
+    let result = if crate::execution::in_callback() {
+        let source = source.to_owned();
+        crate::execution::nested(move || eval_l1_datum_once(&source))
+    } else {
+        eval_l1_datum_once(source)
+    };
+    result.map_err(|err| FsmError::InvalidArgument(format!("L1 DSL eval failed: {err:?}")))
 }
 
 /// Loader compiling L0 `.sexp` (zero eval) or L1 `.ss` (pure sandboxed DSL) into
@@ -955,7 +945,7 @@ fn as_proper_list<'a>(datum: &'a Datum, ctx: &str) -> Result<&'a [Datum], FsmErr
     }
 }
 
-fn unwrap_list_items<'a>(datum: &'a Datum) -> Result<&'a [Datum], FsmError> {
+fn unwrap_list_items(datum: &Datum) -> Result<&[Datum], FsmError> {
     if let Datum::List(items, None) = datum {
         if items.len() == 2 && is_sym(&items[0], "quote") {
             return as_proper_list(&items[1], "quoted list");

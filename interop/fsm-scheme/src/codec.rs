@@ -29,12 +29,12 @@ pub fn datum_to_prob(datum: &Datum) -> Result<Prob, FsmError> {
         p.validate().map_err(FsmError::InvalidArgument)?;
         return Ok(p);
     }
-    if let Ok(i) = n.as_integer() {
-        if let Ok(u) = u64::try_from(i) {
-            let p = Prob::rational(u, 1);
-            p.validate().map_err(FsmError::InvalidArgument)?;
-            return Ok(p);
-        }
+    if let Ok(i) = n.as_integer()
+        && let Ok(u) = u64::try_from(i)
+    {
+        let p = Prob::rational(u, 1);
+        p.validate().map_err(FsmError::InvalidArgument)?;
+        return Ok(p);
     }
     let f = n.as_f64();
     let p = Prob::float(f);
@@ -62,10 +62,10 @@ pub fn datum_to_weight(datum: &Datum) -> Result<Weight, FsmError> {
         w.validate().map_err(FsmError::InvalidArgument)?;
         return Ok(w);
     }
-    if let Ok(i) = n.as_integer() {
-        if let Ok(u) = u64::try_from(i) {
-            return Ok(Weight::integer(u));
-        }
+    if let Ok(i) = n.as_integer()
+        && let Ok(u) = u64::try_from(i)
+    {
+        return Ok(Weight::integer(u));
     }
     let w = Weight::float(n.as_f64());
     w.validate().map_err(FsmError::InvalidArgument)?;
@@ -76,10 +76,10 @@ pub fn datum_to_weight(datum: &Datum) -> Result<Weight, FsmError> {
 pub fn exact_prob_to_datum(p: ExactProb) -> Datum {
     match p {
         ExactProb::Exact { num, den } => {
-            if den == 1 {
-                if let Ok(i) = i64::try_from(num) {
-                    return Datum::Number(Number::integer(i));
-                }
+            if den == 1
+                && let Ok(i) = i64::try_from(num)
+            {
+                return Datum::Number(Number::integer(i));
             }
             let text = format!("{}/{}", num, den);
             parse_portable_sexpr(&text)

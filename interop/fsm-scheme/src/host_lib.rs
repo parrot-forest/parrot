@@ -38,6 +38,8 @@ pub fn fsm_engine_host_type() -> &'static HostType<FsmEngineHandle> {
 
 static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
 
+type HandlerMap<T> = Arc<RwLock<HashMap<String, Arc<T>>>>;
+
 /// Scoped handle table & configuration backing `(import (parrot fsm))`.
 #[derive(Clone)]
 pub struct FsmHostContext {
@@ -45,9 +47,9 @@ pub struct FsmHostContext {
     registry: FsmEngineRegistry,
     handles: Arc<RwLock<HashMap<u64, Arc<dyn DynFsmEngine>>>>,
     next_handle: Arc<AtomicU64>,
-    default_actions: Arc<RwLock<HashMap<String, Arc<dyn ActionHandler<ContextMap>>>>>,
-    default_conditions: Arc<RwLock<HashMap<String, Arc<dyn ConditionEvaluator<ContextMap>>>>>,
-    default_distributions: Arc<RwLock<HashMap<String, Arc<dyn DistributionEvaluator<ContextMap>>>>>,
+    default_actions: HandlerMap<dyn ActionHandler<ContextMap>>,
+    default_conditions: HandlerMap<dyn ConditionEvaluator<ContextMap>>,
+    default_distributions: HandlerMap<dyn DistributionEvaluator<ContextMap>>,
     allowed_file_root: Arc<RwLock<Option<PathBuf>>>,
     remote_transport: Arc<RwLock<Option<Arc<dyn FsmWireTransport>>>>,
 }
@@ -325,7 +327,8 @@ fn dispatch_op(
         .map_err(|_| VmError::new(ErrorKind::Host, "async FSM driver closed"))?;
         Ok(HostOutcome::Pending(token))
     } else {
-        let datum = work().map_err(|e| VmError::new(ErrorKind::Host, e))?;
+        let datum =
+            crate::execution::callback(work).map_err(|e| VmError::new(ErrorKind::Host, e))?;
         let root = ctx.import(&datum)?;
         Ok(HostOutcome::Done(vec![root]))
     }
@@ -360,7 +363,7 @@ fn build_library_inner(
             NativeFunction::new(1, 1, move |ctx, args| {
                 let path = datum_to_symbol_or_string(&ctx.export(&args[0])?)
                     .map_err(|e| VmError::new(ErrorKind::Type, e.to_string()))?;
-                let href = h.load_file_sandboxed(&path)?;
+                let href = crate::execution::callback(|| h.load_file_sandboxed(&path))?;
                 Ok(vec![ctx.import_reference(href)?])
             })?,
         );
@@ -875,18 +878,16 @@ fn build_library_inner(
                         cfg.action_mode = SimActionMode::PureContextActions;
                     }
                     if opts_val.get("mode").and_then(Value::as_str) == Some("repeat-until-terminal")
+                        && let Some(ev) = steps.first().cloned()
                     {
-                        if let Some(ev) = steps.first().cloned() {
-                            let max_steps = opts_val
-                                .get("max-steps")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(100)
-                                as usize;
-                            plan = SimulationPlan::RepeatUntilTerminal {
-                                event: ev,
-                                max_steps,
-                            };
-                        }
+                        let max_steps = opts_val
+                            .get("max-steps")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(100) as usize;
+                        plan = SimulationPlan::RepeatUntilTerminal {
+                            event: ev,
+                            max_steps,
+                        };
                     }
                 }
                 dispatch_op(ctx, &tx, move || {
@@ -913,10 +914,10 @@ fn build_library_inner(
                 );
                 // In R6RS Scheme, an empty map `{}` and empty list `[]` both normalize to `'()`.
                 // Coerce empty array `context: []` back to empty object `{}` for `InstanceSnapshot`.
-                if let Some(obj) = snap_val.as_object_mut() {
-                    if matches!(obj.get("context"), Some(Value::Array(a)) if a.is_empty()) {
-                        obj.insert("context".into(), Value::Object(serde_json::Map::new()));
-                    }
+                if let Some(obj) = snap_val.as_object_mut()
+                    && matches!(obj.get("context"), Some(Value::Array(a)) if a.is_empty())
+                {
+                    obj.insert("context".into(), Value::Object(serde_json::Map::new()));
                 }
                 let event = datum_to_symbol_or_string(&ctx.export(&args[2])?)
                     .map_err(|e| VmError::new(ErrorKind::Type, e.to_string()))?;
