@@ -347,7 +347,7 @@ impl Host {
         )
     }
 
-    /// Export metadata for a `parrot-scheme-rust` [`NativeLibrary`] via the official
+    /// Export metadata for a `parrot-scheme-rust` `NativeLibrary` via the official
     /// `parrot-scheme-host-metadata` crate (`HostMetadata::document`).
     pub fn export_native_library_metadata(
         library: &parrot_scheme_rust::NativeLibrary,
