@@ -1,6 +1,6 @@
 # API 稳定性与使用分级
 
-这张表是给应用负责人做依赖决策用的。它不把“公开导出”直接等同于“生产承诺”，而是同时检查门面、消费者、持久数据兼容和故障语义。版本基线为 `0.1.x`，源码库存绑定到 `7147ada0bf0a89458eb900cd0d3b6ec21d1b18c0`。
+这张表是给应用负责人做依赖决策用的。它不把“公开导出”直接等同于“生产承诺”，而是同时检查门面、消费者、持久数据兼容和故障语义。版本基线为 `0.1.x`，源码库存绑定到 `e3703381ef516adbbfb005123b8cce38aba8646f`。
 
 ## 分级
 
@@ -23,7 +23,7 @@
 | `parrot-workflow-*` | `WorkflowDefinition`、`ActivitySpec`、`TimerSpec`、`WaitEventSpec`、`SubflowSpec` | 锁版可用 | 领域对象和 lowering 可用。跨进程长任务恢复、补偿和有界并行按 D11 验收 |
 | `parrot-decision-*` | `RuleSet`、`DecisionTable`、`Predicate`、`DecisionResult`、`ConflictStrategy` | 锁版可用 | 规则、解释、事实快照和概率接口存在。外部事实、策略发布和概率回放按 D09 验收 |
 | `parrot-fsm-*` | `StateMachineEngine`、`StateMachineDefinition`、`FsmInstanceCmd`、`FsmInstanceReply` | 实验 / 慎用 | 可独立运行并可接 Decision。跨主机时钟、持久定时器和回放需要独立证据 |
-| `parrot-node::sharding` | `ShardHostPolicy`、`PartitionLayout`、`MemoryEntityFactory`、`ShardMigrationPlan` | 实验 / 慎用 | 单机和受管实体场景已验证。生产迁移、双机 fencing、反向迁移和容量压力仍开放 |
+| `parrot-node::sharding` | `ShardHostPolicy`、`PartitionLayout`、`MemoryEntityFactory`、`ShardMigrationPlan`、`ShardMigrationSnapshotStore` | 实验 / 慎用 | 单机和受管实体场景已验证。文件快照仅为单机参考，生产迁移、双机 fencing、反向迁移和容量压力仍开放 |
 | `parrot-orchestration-scheme-api` | `wire::*` | 稳定入口 | v2 是 VM-neutral ABI。compatibility 模块仅为迁移保留 |
 | `parrot-orchestration-scheme-adapter` | `SchemeNode`、`SchemeProjection`、`SchemeControl`、`SchemeContinuationAdmission` | 锁版可用 / resident 实验 | 复用 `parrot_scheme::Datum`。VM 生命周期和宿主能力必须按部署环境验证 |
 | `interop/scheme` | `Datum`、`HostReference`、`CapabilityRegistry`、`PendingToken`、`VmTemplate`、`SharedTemplate` | 锁版可用 | 原生 Scheme 体系是权威表示。阻塞回调、租户隔离和跨主机凭据仍需门禁 |
