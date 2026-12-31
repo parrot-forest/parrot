@@ -12,7 +12,7 @@ p.on('pageerror',e=>errors.push(e.message))
 p.on('requestfailed',r=>errors.push(r.url()))
 await p.goto(root.href)
 const links=await p.evaluate(()=>[...document.querySelectorAll('nav a')].map(x=>x.hash))
-assert.equal(links.length,31)
+assert.equal(links.length,38)
 assert.equal(new Set(links).size,links.length)
 const snap=async name=>{if(process.env.CAPTURES)await p.screenshot({path:process.env.CAPTURES+'/'+name+'.png'})}
 for(const width of [1440,390,320]){

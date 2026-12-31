@@ -26,6 +26,7 @@ const libs=Object.values(window.inventory.libs)
 const rows=libs.flatMap(lib=>lib.rows.map(row=>({row,lib,level:level(row),name:row[0].toLowerCase()})))
 rows.sort((a,b)=>a.level-b.level||a.name.localeCompare(b.name))
 function search(){
+ $('#revision').textContent=window.inventory.revision.slice(0,12)
  const pkg=$('#pkg'),risk=$('#risk'),q=$('#symbol')
  for(const lib of libs)pkg.add(new Option(lib.pkg,lib.pkg))
  let page=0

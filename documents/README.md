@@ -17,4 +17,4 @@
 
 ## 阅读基线
 
-本手册以 `e0b422ad` 的源码为准。稳定性建议按使用场景分级，详见 [API 分级](api/README.md)。HTML 版支持从本地文件打开，源码链接使用仓库相对位置。主仓的 `docs` 子模块包含设计与验收资料，`documents` 保存开发者手册。构建和更新方式见[维护说明](tools/README.md)。
+本手册的 API 库存由 `documents/tools/inventory.mjs` 从当前提交的 rustdoc JSON 生成。页面会显示库存提交和包版本，不能把旧的生成物当作当前源码承诺。稳定性建议按使用场景分级，详见 [API 分级](api/README.md)。HTML 版支持从本地文件打开，源码链接使用仓库相对位置。主仓的 `docs` 子模块包含设计与验收资料，`documents` 保存开发者手册。构建和更新方式见[维护说明](tools/README.md)。

@@ -25,4 +25,6 @@
 - [请求如何执行](execution.md) 覆盖入口、排队、执行、回执和关闭。
 - [故障与恢复](recovery.md) 说明分片、写权和持久执行。
 - [扩展与部署](extensions.md) 说明组件、互操作和新应用如何接入。
+- [部署拓扑与容量](deployment.md) 说明 Local、Connected 和 Durable 的选择以及共享运行时边界。
+- [分层边界](boundaries.md) 说明 Core、Runtime、应用和适配器的依赖方向。
 - [现行架构决策](../../docs/PARROT_PLATFORM_DECISIONS.md) · [分层检查脚本](../../tools/orchestration_layer_dependencies.sh) · [工作区清单](../../Cargo.toml)。

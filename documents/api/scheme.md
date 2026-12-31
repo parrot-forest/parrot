@@ -26,4 +26,6 @@ encoding 使用 ENCODING。设置 request_id、租户、应用、消息类型、
 
 **不要新用** compatibility 下的 SchemeDatum 和 InlineSchemeHost。JSON 只作显式投影。不要按请求创建 OS 线程与 Tokio Runtime。同步阻塞宿主需要隔离，协作式切片无法抢占任意阻塞操作。
 
+Scheme actor 的 `actor-spawn` 也不是开放式代码执行入口。生产宿主应通过 `ActorControls::grant_spawn` 预先绑定脚本、路径、能力和父级权限，调用时必须匹配已批准的脚本字节。每个授权只允许一次活动实例，重复创建和并发竞争返回明确错误，owner 撤销时会停止受管子 actor。没有显式 control host、脚本不匹配或目标不属于当前 owner 时，控制命令保持拒绝。阻塞调用隔离、缓存预算和多租户撤权仍属于分布式 D08 的未完成验收范围。
+
 [独立消费者](../../integration/parrot-scheme-rust-orchestration/README.md) · [原生示例](../../interop/scheme/examples/README.md) · [帧实现](../../crates/parrot-orchestration/parrot-orchestration-scheme-api/src/wire.rs)
