@@ -1,6 +1,6 @@
 # 分片、目录与写权
 
-**锁版可用** 的入口是 `ShardHostPolicy` 的安装校验。生产迁移和故障接管需要宿主、Directory 与外部存储一起验证。
+**锁版可用** 的入口是 `ShardHostPolicy` 的安装校验。版本化 `PartitionLayout` 已支持 Direct 和显式 Partitioned 路由，属于锁定源码后可用的布局契约。生产迁移、按分区的权威组切换和故障接管仍需要宿主、Directory 与外部存储一起验证。
 
 ## 首选 Scheme 配置
 
@@ -28,6 +28,39 @@ let router = node.install_shards_with_policy(config, factory, policy).await?;
 assert_eq!(router.host_policy(), policy);
 let path = router.path("item-42")?;
 ```
+
+## 版本化逻辑分区
+
+Direct 是默认值，保持历史的 `key -> physical ring` 规则。需要稳定逻辑桶时显式设置
+`PartitionLayout`。布局包含 `layout_id`、单调 `revision`、`partition_count`、`hash_seed`、
+`key_codec` 和可选的 `authority_group_map`。相同布局和键在 Rust、Scheme、TOML、JSON
+消费者中必须得到相同的分区编号。布局安装后不可热改，改变持久键映射必须走迁移。
+
+```rust
+use parrot_node::sharding::{PartitionKeyCodec, PartitionLayout, PartitionMode, ShardConfig};
+
+let layout = PartitionLayout {
+    layout_id: "orders".into(),
+    revision: 2,
+    mode: PartitionMode::Partitioned,
+    partition_count: 256,
+    hash_seed: 17,
+    key_codec: PartitionKeyCodec::LengthPrefixed,
+    authority_group_map: vec!["directory-a".into(); 256],
+    ..PartitionLayout::default()
+};
+let config = ShardConfig::new("orders", members, "directory-a", routes);
+let router = node
+    .install_partitioned_shards_with_policy(config, layout, factory, policy)
+    .await?;
+let partition = router.partition_for("customer-42")?;
+assert_eq!(router.partition_layout().partition_count, 256);
+```
+
+Serde 可直接读取同一结构的 TOML 或 JSON。启用 `parrot-node/scheme` 后，使用
+`PartitionLayout::from_sexp`、`from_scheme` 或 `from_scheme_datum` 读取原生 alist。
+这些入口只负责确定性布局和路由令牌，尚未替代 Directory 的写权事务，也不会自动完成
+实体钝化、迁移或多组切换。缺少这些能力时，应用必须拒绝声称已完成的分布式接管。
 
 只读关联表用 `from_sexp`，宿主已有 Datum 用 `from_scheme_datum`。Rust 直接构造或用 Serde 读 TOML、JSON 后调用 `validate(&config)`。静态配置见 [shard-policy.sexp](../../crates/parrot-node/examples/shard-policy.sexp)。未知字段、归一化重名和无效范围都应在安装前失败。
 

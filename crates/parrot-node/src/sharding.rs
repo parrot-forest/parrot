@@ -5,6 +5,7 @@
 //! routes and conditionally claim held generations on demand.
 pub(crate) mod fence;
 mod host;
+mod layout;
 pub(crate) mod owned;
 #[cfg(feature = "postgres")]
 pub mod postgres;
@@ -64,6 +65,7 @@ pub use capacity::{
     ShardCapacityPlan, ShardLoad, ShardMessageCost, ShardNodeCapacity, ShardNodePolicy,
 };
 mod policy;
+pub use layout::{PartitionHashAlgorithm, PartitionKeyCodec, PartitionLayout, PartitionMode};
 pub use policy::ShardHostPolicy;
 
 /// Operator-owned routing and resource limits. Members are exact authenticated
@@ -89,8 +91,8 @@ impl ShardConfig {
         directory_routes: Vec<NodeAddr>,
     ) -> Self {
         Self {
-            name: name.into(),
             members,
+            name: name.into(),
             directory_group: directory_group.into(),
             directory_routes,
             max_entities: 1024,
@@ -217,6 +219,7 @@ struct Placement {
     configured: Arc<HashRing>,
     ring: Arc<HashRing>,
     routes: Arc<BTreeMap<String, NodeAddr>>,
+    layout: PartitionLayout,
 }
 impl Placement {
     async fn new(
@@ -224,7 +227,9 @@ impl Placement {
         remote: &RemoteActorSystem,
         source: ShardMembership,
         policy: ShardHostPolicy,
+        layout: PartitionLayout,
     ) -> ActorResult<Self> {
+        layout.validate()?;
         if members.len() > policy.max_members {
             return Err(error(format!(
                 "at most {} shard members are supported",
@@ -266,10 +271,12 @@ impl Placement {
             ring: active,
             configured,
             routes: Arc::new(routes),
+            layout,
         })
     }
     fn route(&self, key: &str) -> Option<NodeAddr> {
-        self.routes.get(self.ring.node(key)?).cloned()
+        let routing_key = self.layout.routing_key(key).ok()?;
+        self.routes.get(self.ring.node(&routing_key)?).cloned()
     }
 }
 
@@ -401,8 +408,21 @@ impl ShardRouter {
     /// Empty membership drains all local entities. Fenced routers monitor only
     /// the endpoints in the latest operator-supplied membership.
     pub async fn update_members(&self, members: Vec<NodeAddr>) -> ActorResult<()> {
-        let replacement =
-            Placement::new(members, &self.0.remote, self.0.membership, self.0.policy).await?;
+        let layout = self
+            .0
+            .placement
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .layout
+            .clone();
+        let replacement = Placement::new(
+            members,
+            &self.0.remote,
+            self.0.membership,
+            self.0.policy,
+            layout,
+        )
+        .await?;
         self.0
             .control(|tx| Command::Rebalance(replacement, tx), false)
             .await
@@ -410,6 +430,21 @@ impl ShardRouter {
     /// Installation policy, retained across membership and reachability updates.
     pub fn host_policy(&self) -> ShardHostPolicy {
         self.0.policy
+    }
+
+    /// Immutable logical partition layout used by this router.
+    pub fn partition_layout(&self) -> PartitionLayout {
+        self.0
+            .placement
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .layout
+            .clone()
+    }
+
+    /// Return the logical partition selected for a validated entity key.
+    pub fn partition_for(&self, key: &str) -> ActorResult<usize> {
+        self.partition_layout().partition_for(key)
     }
 
     /// Close admission, drain accepted local work, retire children and release
@@ -450,6 +485,7 @@ impl ShardRouter {
         }
         None
     }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn start(
         thread: &Arc<ThreadActorSystem>,
         remote: Arc<RemoteActorSystem>,
@@ -457,11 +493,12 @@ impl ShardRouter {
         factory: owned::Owned<ShardFactory>,
         fencing: fence::Fencing,
         membership: ShardMembership,
+        layout: PartitionLayout,
         installation: capacity::Installation,
     ) -> ActorResult<Self> {
         let capacity::Installation { policy, budget } = installation;
         policy.validate(&config)?;
-        let placement = Placement::new(config.members, &remote, membership, policy).await?;
+        let placement = Placement::new(config.members, &remote, membership, policy, layout).await?;
         let authority = OwnershipClusterClient::new(
             remote.clone(),
             config.directory_group,

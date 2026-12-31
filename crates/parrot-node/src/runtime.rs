@@ -332,11 +332,42 @@ impl RunningNode {
         factory: crate::sharding::ShardFactory,
         policy: crate::sharding::ShardHostPolicy,
     ) -> parrot_api::types::BoxedFuture<'_, Result<crate::sharding::ShardRouter, NodeError>> {
+        let layout = crate::sharding::PartitionLayout::direct(config.name.clone());
         self.install_shard_host(
             config,
             factory,
             crate::sharding::fence::Fencing::Graceful,
             crate::sharding::ShardMembership::DirectProbes,
+            layout,
+            policy,
+        )
+    }
+
+    /// Install a shard family with a versioned logical partition layout.
+    /// Existing `install_shards*` methods retain direct key routing.
+    pub fn install_partitioned_shards(
+        &self,
+        config: crate::sharding::ShardConfig,
+        layout: crate::sharding::PartitionLayout,
+        factory: crate::sharding::ShardFactory,
+    ) -> parrot_api::types::BoxedFuture<'_, Result<crate::sharding::ShardRouter, NodeError>> {
+        self.install_partitioned_shards_with_policy(config, layout, factory, Default::default())
+    }
+
+    /// Install a partitioned shard family with explicit local capacity policy.
+    pub fn install_partitioned_shards_with_policy(
+        &self,
+        config: crate::sharding::ShardConfig,
+        layout: crate::sharding::PartitionLayout,
+        factory: crate::sharding::ShardFactory,
+        policy: crate::sharding::ShardHostPolicy,
+    ) -> parrot_api::types::BoxedFuture<'_, Result<crate::sharding::ShardRouter, NodeError>> {
+        self.install_shard_host(
+            config,
+            factory,
+            crate::sharding::fence::Fencing::Graceful,
+            crate::sharding::ShardMembership::DirectProbes,
+            layout,
             policy,
         )
     }
@@ -394,7 +425,8 @@ impl RunningNode {
             family: config.name.clone(),
             registered: Arc::default(),
         };
-        self.install_shard_host(config, factory, fencing, membership, policy)
+        let layout = crate::sharding::PartitionLayout::direct(config.name.clone());
+        self.install_shard_host(config, factory, fencing, membership, layout, policy)
     }
 
     fn install_shard_host(
@@ -403,6 +435,7 @@ impl RunningNode {
         factory: crate::sharding::ShardFactory,
         fencing: crate::sharding::fence::Fencing,
         membership: crate::sharding::ShardMembership,
+        layout: crate::sharding::PartitionLayout,
         policy: crate::sharding::ShardHostPolicy,
     ) -> parrot_api::types::BoxedFuture<'_, Result<crate::sharding::ShardRouter, NodeError>> {
         let factory = crate::sharding::owned::Owned::new(factory);
@@ -436,6 +469,7 @@ impl RunningNode {
                 factory,
                 fencing,
                 membership,
+                layout,
                 crate::sharding::capacity::Installation {
                     policy,
                     budget: self.shard_budget.clone(),
