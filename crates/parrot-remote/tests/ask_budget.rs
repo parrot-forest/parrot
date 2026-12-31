@@ -4,11 +4,13 @@ use parrot_api::{
     message::MessageOptions,
     types::{ActorResult, BoxedActorRef, BoxedFuture, BoxedMessage},
 };
+use parrot_remote::NodeAddr;
 use parrot_remote::{
     handshake::TopologyRole,
     topology::{TopologyConfig, TopologyMode},
     LocalLookup, RemoteActorSystem, RemoteConfig,
 };
+use std::process::{Child, Command};
 use std::{sync::Arc, time::Duration};
 
 #[derive(serde::Serialize, serde::Deserialize, parrot_api_derive::RemoteMessage)]
@@ -66,6 +68,112 @@ impl ActorRef for Echo {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+}
+
+struct Peer(Child);
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+const PEER_DIR: &str = "PARROT_ASK_BUDGET_PEER_DIR";
+
+async fn run_peer(dir: &std::path::Path) {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let target = RemoteActorSystem::new(
+        RemoteConfig::tcp("budget-peer", Some("127.0.0.1:0".parse().unwrap()))
+            .with_insecure_development(),
+        Arc::new(Echo(tx)),
+    )
+    .unwrap();
+    target.start().await.unwrap();
+    std::fs::write(
+        dir.join("port.tmp"),
+        target.local_addr().unwrap().to_string(),
+    )
+    .unwrap();
+    std::fs::rename(dir.join("port.tmp"), dir.join("port")).unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !dir.join("stop").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    target.shutdown().await.unwrap();
+    let remaining = rx.try_recv().unwrap().unwrap();
+    assert!(remaining > Duration::ZERO && remaining <= Duration::from_millis(2980));
+    assert!(rx.try_recv().is_err(), "expired request reached the target");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ask_budget_tcp_process_reconnect() {
+    if let Some(dir) = std::env::var_os(PEER_DIR) {
+        run_peer(std::path::Path::new(&dir)).await;
+        return;
+    }
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    let source = RemoteActorSystem::new(
+        RemoteConfig::tcp("budget-caller", None).with_insecure_development(),
+        Arc::new(Echo(tx)),
+    )
+    .unwrap();
+    source.start().await.unwrap();
+    let mut cached = None;
+    for value in [41, 42] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut peer = Peer(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "ask_budget_tcp_process_reconnect"])
+                .env(PEER_DIR, dir.path())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let address = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(text) = std::fs::read_to_string(dir.path().join("port")) {
+                    break text.parse().unwrap();
+                }
+                assert!(peer.0.try_wait().unwrap().is_none());
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        source
+            .connect(&NodeAddr::tcp("budget-peer", address))
+            .await
+            .unwrap();
+        let reference =
+            cached.get_or_insert_with(|| source.remote_ref("parrot://budget-peer/echo").unwrap());
+        let reply = reference
+            .ask_with_hop_budget(Box::new(Work(value)), Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(reply.downcast_ref::<Work>().unwrap().0, value);
+        assert!(reference
+            .ask_with_hop_budget(Box::new(Work(0)), Duration::from_millis(5))
+            .await
+            .is_err());
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        std::fs::write(dir.path().join("stop"), b"stop").unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(status) = peer.0.try_wait().unwrap() {
+                    break status;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(status.success(), "TCP peer failed: {status}");
+    }
+    source.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
