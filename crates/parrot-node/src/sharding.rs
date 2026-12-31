@@ -69,7 +69,10 @@ pub use capacity::{
 mod policy;
 pub use layout::{PartitionHashAlgorithm, PartitionKeyCodec, PartitionLayout, PartitionMode};
 pub use lifecycle::ShardLifecyclePolicy;
-pub use migration::{ShardMigrationPhase, ShardMigrationPlan};
+pub use migration::{
+    FileShardMigrationStore, ShardMigrationController, ShardMigrationPhase, ShardMigrationPlan,
+    ShardMigrationStore,
+};
 pub use policy::ShardHostPolicy;
 
 /// Operator-owned routing and resource limits. Members are exact authenticated

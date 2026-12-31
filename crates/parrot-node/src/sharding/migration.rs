@@ -8,6 +8,11 @@
 
 use super::{error, segment, ActorResult, PartitionLayout};
 use serde::{Deserialize, Serialize};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use tokio::io::AsyncWriteExt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -113,6 +118,14 @@ impl ShardMigrationPlan {
         Ok(())
     }
 
+    pub fn reset_for_retry(&mut self) -> ActorResult<()> {
+        if self.phase.is_terminal() {
+            return Err(error("terminal shard migration cannot be retried"));
+        }
+        self.phase = ShardMigrationPhase::Prepare;
+        Ok(())
+    }
+
     pub fn set_key_cursor(&mut self, cursor: impl Into<String>) -> ActorResult<()> {
         if !matches!(self.phase, ShardMigrationPhase::Transfer) {
             return Err(error("shard migration key cursor requires transfer phase"));
@@ -130,6 +143,150 @@ impl ShardMigrationPlan {
         }
         self.key_cursor = Some(cursor);
         Ok(())
+    }
+}
+
+/// Persistence boundary for migration plans.  Production deployments can
+/// implement this with their existing durable control plane.  The bundled file
+/// implementation is intentionally small and uses temp-write, fsync and rename
+/// so a controller restart sees either the old plan or the new complete JSON.
+#[async_trait::async_trait]
+pub trait ShardMigrationStore: Send + Sync {
+    async fn load(&self, family: &str) -> ActorResult<Option<ShardMigrationPlan>>;
+    async fn save(&self, plan: &ShardMigrationPlan) -> ActorResult<()>;
+}
+
+#[derive(Clone, Debug)]
+pub struct FileShardMigrationStore {
+    root: Arc<PathBuf>,
+}
+
+impl FileShardMigrationStore {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: Arc::new(root.into()),
+        }
+    }
+
+    fn path(&self, family: &str) -> ActorResult<PathBuf> {
+        if !segment(family, 64) {
+            return Err(error("invalid shard migration family"));
+        }
+        Ok(self.root.join(format!("{family}.migration.json")))
+    }
+
+    async fn atomic_write(path: &Path, bytes: &[u8]) -> ActorResult<()> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| error("migration journal has no parent directory"))?;
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| error(format!("create migration journal directory: {e}")))?;
+        let temp = parent.join(format!(
+            ".{}.{}.tmp",
+            path.file_name().unwrap().to_string_lossy(),
+            uuid::Uuid::new_v4()
+        ));
+        let result = async {
+            let mut file = tokio::fs::File::create(&temp)
+                .await
+                .map_err(|e| error(format!("create migration journal: {e}")))?;
+            file.write_all(bytes)
+                .await
+                .map_err(|e| error(format!("write migration journal: {e}")))?;
+            file.sync_all()
+                .await
+                .map_err(|e| error(format!("sync migration journal: {e}")))?;
+            tokio::fs::rename(&temp, path)
+                .await
+                .map_err(|e| error(format!("replace migration journal: {e}")))?;
+            Ok(())
+        }
+        .await;
+        if result.is_err() {
+            let _ = tokio::fs::remove_file(&temp).await;
+        }
+        result
+    }
+}
+
+#[async_trait::async_trait]
+impl ShardMigrationStore for FileShardMigrationStore {
+    async fn load(&self, family: &str) -> ActorResult<Option<ShardMigrationPlan>> {
+        let path = self.path(family)?;
+        let bytes = match tokio::fs::read(&path).await {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(io_error) => return Err(error(format!("read migration journal: {io_error}"))),
+        };
+        let plan: ShardMigrationPlan = serde_json::from_slice(&bytes)
+            .map_err(|e| error(format!("decode migration journal: {e}")))?;
+        plan.validate()?;
+        if plan.family != family {
+            return Err(error("migration journal family does not match its path"));
+        }
+        Ok(Some(plan))
+    }
+
+    async fn save(&self, plan: &ShardMigrationPlan) -> ActorResult<()> {
+        plan.validate()?;
+        let path = self.path(&plan.family)?;
+        let bytes = serde_json::to_vec_pretty(plan)
+            .map_err(|e| error(format!("encode migration journal: {e}")))?;
+        Self::atomic_write(&path, &bytes).await
+    }
+}
+
+/// Restart-safe coordinator for a single shard family.  The store is injected
+/// so applications can use PostgreSQL, a company control service, or the file
+/// journal without changing router semantics.
+#[derive(Clone)]
+pub struct ShardMigrationController<S> {
+    router: super::ShardRouter,
+    store: S,
+}
+
+impl<S> ShardMigrationController<S>
+where
+    S: ShardMigrationStore + Clone,
+{
+    pub fn new(router: super::ShardRouter, store: S) -> Self {
+        Self { router, store }
+    }
+
+    pub async fn prepare(&self, target: PartitionLayout) -> ActorResult<ShardMigrationPlan> {
+        let plan = self.router.prepare_layout_migration(target)?;
+        self.store.save(&plan).await?;
+        Ok(plan)
+    }
+
+    pub async fn apply(&self, plan: ShardMigrationPlan) -> ActorResult<ShardMigrationPlan> {
+        self.store.save(&plan).await?;
+        let completed = self.router.apply_layout_migration(plan).await?;
+        self.store.save(&completed).await?;
+        Ok(completed)
+    }
+
+    pub async fn resume(&self) -> ActorResult<ShardMigrationPlan> {
+        let family = self.router.name().to_owned();
+        let mut plan = self
+            .store
+            .load(&family)
+            .await?
+            .ok_or_else(|| error("no persisted shard migration plan"))?;
+        let current = self.router.partition_layout();
+        if current == plan.target {
+            plan.phase = ShardMigrationPhase::Complete;
+            self.store.save(&plan).await?;
+            return Ok(plan);
+        }
+        if current != plan.source {
+            return Err(error(
+                "persisted shard migration has an unknown current layout",
+            ));
+        }
+        plan.reset_for_retry()?;
+        self.apply(plan).await
     }
 }
 
@@ -177,5 +334,23 @@ mod tests {
         assert!(plan.set_key_cursor("key-1").is_err());
         assert!(plan.abort().is_ok());
         assert!(plan.advance().is_err());
+    }
+
+    #[tokio::test]
+    async fn file_store_is_atomic_and_validates_family() {
+        let root = tempfile::tempdir().unwrap();
+        let store = FileShardMigrationStore::new(root.path());
+        let (source, target) = layouts();
+        let plan = ShardMigrationPlan::new("orders", source, target).unwrap();
+        store.save(&plan).await.unwrap();
+        assert_eq!(store.load("orders").await.unwrap(), Some(plan));
+        assert!(store.load("../orders").await.is_err());
+        let path = root.path().join("orders.migration.json");
+        let mut bytes = tokio::fs::read(path).await.unwrap();
+        bytes.extend_from_slice(b"broken");
+        tokio::fs::write(root.path().join("orders.migration.json"), bytes)
+            .await
+            .unwrap();
+        assert!(store.load("orders").await.is_err());
     }
 }

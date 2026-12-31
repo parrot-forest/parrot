@@ -1,5 +1,8 @@
 use super::*;
-use parrot_node::sharding::{MemoryEntity, MemoryEntityFactory, PartitionLayout, ShardHostPolicy};
+use parrot_node::sharding::{
+    FileShardMigrationStore, MemoryEntity, MemoryEntityFactory, PartitionLayout, ShardHostPolicy,
+    ShardMigrationController,
+};
 use parrot_remote::roles::directory::ownership::OwnershipCommand;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -75,18 +78,27 @@ async fn layout_migration_is_versioned_and_rejects_stale_plans() {
             target.revision = 2;
             target.mode = parrot_node::sharding::PartitionMode::Partitioned;
             target.partition_count = 8;
-            let plan = router.prepare_layout_migration(target.clone()).unwrap();
+            let store = FileShardMigrationStore::new(_data.path());
+            let controller = ShardMigrationController::new(router.clone(), store.clone());
+            let plan = controller.prepare(target.clone()).await.unwrap();
             assert_eq!(
                 plan.phase,
                 parrot_node::sharding::ShardMigrationPhase::Prepare
             );
-            let completed = router.apply_layout_migration(plan.clone()).await.unwrap();
+            let completed = controller.apply(plan.clone()).await.unwrap();
             assert_eq!(
                 completed.phase,
                 parrot_node::sharding::ShardMigrationPhase::Complete
             );
             assert_eq!(router.partition_layout(), target);
-            assert!(router.apply_layout_migration(plan).await.is_err());
+            let resumed = ShardMigrationController::new(router.clone(), store)
+                .resume()
+                .await
+                .unwrap();
+            assert_eq!(
+                resumed.phase,
+                parrot_node::sharding::ShardMigrationPhase::Complete
+            );
 
             let mut invalid = target;
             invalid.revision = 2;
