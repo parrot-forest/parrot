@@ -27,6 +27,7 @@ pub(super) struct Permit {
 
 #[derive(Debug)]
 pub(super) struct Pending {
+    pub deadline: Option<tokio::time::Instant>,
     pub credit: Option<crate::transport::tell_window::ReturnCredit>,
     pub frame: Frame,
     pub permit: Permit,

@@ -2160,7 +2160,7 @@ impl Ingress {
         budget: Option<tokio::time::Instant>,
     ) {
         if frame.type_key == crate::ordered::ADMIT_KEY {
-            self.on_ordered_tell(frame, back).await;
+            self.on_ordered_tell(frame, back, budget).await;
             return;
         }
         if frame.type_key == crate::ordered::CONTROL_KEY {
@@ -3660,8 +3660,12 @@ impl Ingress {
             DEAD_TELL_DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        let Ok(deadline) = crate::ask_budget::take(&mut frame) else {
+            back.close();
+            return;
+        };
         if frame.type_key == crate::ordered::DATA_KEY {
-            self.on_ordered_tell(frame, back).await;
+            self.on_ordered_tell(frame, back, deadline).await;
             return;
         }
         let source = Self::business_source(&frame, back);
@@ -3682,7 +3686,7 @@ impl Ingress {
             Some(me) => target_node(&frame.path).map(|t| t == me).unwrap_or(true),
         };
         if seq == crate::frame::SEQ_NONE || !destined_here || frame.header.hop_count > 0 {
-            self.tell_deliver_or_relay(frame, back).await;
+            self.tell_from(frame, back, None, deadline).await;
             return;
         }
         // An idle worker may retire between sender acquisition and enqueue.
@@ -3696,15 +3700,17 @@ impl Ingress {
             };
             permit.map(|permit| ReorderPending {
                 frame,
+                deadline,
                 permit,
                 credit: Some(credit),
                 direct_source: authenticated,
             })
         } else {
-            self.charge_reorder(frame).map(|mut pending| {
-                pending.direct_source = authenticated;
-                pending
-            })
+            self.charge_reorder_until(frame, deadline)
+                .map(|mut pending| {
+                    pending.direct_source = authenticated;
+                    pending
+                })
         };
         let Some(mut pending) = pending else {
             self.reject_reorder(back, None);
@@ -3729,11 +3735,26 @@ impl Ingress {
         }
     }
 
+    #[cfg(test)]
     fn charge_reorder(&self, frame: Frame) -> Option<ReorderPending> {
-        let bytes = frame.validate_size(crate::frame::MAX_FRAME_LEN).ok()? as usize + 4;
+        self.charge_reorder_until(frame, None)
+    }
+
+    fn charge_reorder_until(
+        &self,
+        frame: Frame,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Option<ReorderPending> {
+        let trailer = if deadline.is_some() {
+            crate::ask_budget::WIDTH
+        } else {
+            0
+        };
+        let bytes = frame.validate_size(crate::frame::MAX_FRAME_LEN).ok()? as usize + 4 + trailer;
         let permit = self.reorder_budget.frame(bytes)?;
         Some(ReorderPending {
             frame,
+            deadline,
             permit,
             credit: None,
             direct_source: false,
@@ -3990,6 +4011,7 @@ impl Ingress {
     async fn deliver_reordered(&self, pending: ReorderPending, source: &str) {
         let ReorderPending {
             mut frame,
+            deadline,
             permit,
             direct_source,
             credit,
@@ -4003,23 +4025,31 @@ impl Ingress {
             frame,
             &FrameSender::detached(),
             direct_source.then_some(source),
+            deadline,
         )
         .await;
         drop(permit);
         drop(credit);
     }
 
+    #[cfg(test)]
     async fn tell_deliver_or_relay(&self, frame: Frame, back: &FrameSender) {
-        self.tell_from(frame, back, None).await;
+        self.tell_from(frame, back, None, None).await;
     }
 
-    async fn tell_from(&self, frame: Frame, back: &FrameSender, queued_source: Option<&str>) {
+    async fn tell_from(
+        &self,
+        frame: Frame,
+        back: &FrameSender,
+        queued_source: Option<&str>,
+        deadline: Option<tokio::time::Instant>,
+    ) {
         tokio::select! {
             biased;
             _ = self.reorder_cancel.cancelled() => {},
             _ = async {
                 let cleanup = Cleanup::default();
-                if unwind::run(&cleanup, || Box::pin(self.tell_deliver_open(frame, back, queued_source))).await.is_err() {
+                if unwind::run(&cleanup, || Box::pin(self.tell_deliver_open(frame, back, queued_source, deadline))).await.is_err() {
                     DEAD_TELL_DROPPED.fetch_add(1, Ordering::Relaxed);
                 }
             } => {},
@@ -4031,6 +4061,7 @@ impl Ingress {
         mut frame: Frame,
         back: &FrameSender,
         queued_source: Option<&str>,
+        deadline: Option<tokio::time::Instant>,
     ) {
         let Ok(context) = self.request_context(&mut frame) else {
             back.close();
@@ -4038,22 +4069,45 @@ impl Ingress {
         };
         parrot_api::trace::scope(
             context,
-            self.tell_deliver_scoped(frame, back, true, None, queued_source),
+            self.tell_deliver_scoped(frame, back, true, None, queued_source, deadline),
         )
         .await;
     }
 
     async fn tell_deliver_scoped(
         &self,
+        frame: Frame,
+        back: &FrameSender,
+        forward: bool,
+        pinned: Option<ordered::PinnedActor>,
+        queued_source: Option<&str>,
+        deadline: Option<tokio::time::Instant>,
+    ) {
+        // Run only after consuming the serial, including for expired work.
+        let delivery = self.tell_until(frame, back, forward, pinned, queued_source, deadline);
+        if let Some(at) = deadline {
+            if tokio::time::Instant::now() >= at
+                || tokio::time::timeout_at(at, delivery).await.is_err()
+            {
+                DEAD_TELL_DROPPED.fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            delivery.await;
+        }
+    }
+
+    async fn tell_until(
+        &self,
         mut frame: Frame,
         back: &FrameSender,
         forward: bool,
         pinned: Option<ordered::PinnedActor>,
         queued_source: Option<&str>,
+        deadline: Option<tokio::time::Instant>,
     ) {
         let source_mirror = self.prepare_application(&mut frame, forward);
         if self.is_remote_target(&frame.path) {
-            if !self.try_relay_tell(&frame, back, queued_source) {
+            if !self.try_relay_tell(&frame, back, queued_source, deadline) {
                 DEAD_TELL_DROPPED.fetch_add(1, Ordering::Relaxed);
             }
             return;
@@ -4089,15 +4143,23 @@ impl Ingress {
         match target {
             Ok(Some(target)) => {
                 let mut target = cleanup.owned(target);
-                let result = if cleanup.failed() {
+                let timeout =
+                    deadline.map(|at| at.saturating_duration_since(tokio::time::Instant::now()));
+                let result = if cleanup.failed() || timeout.is_some_and(|time| time.is_zero()) {
                     Err(())
                 } else {
                     unwind::run(&cleanup, || {
-                        if frame.header.flags & crate::frame::flags::URGENT != 0 {
+                        let urgent = frame.header.flags & crate::frame::flags::URGENT != 0;
+                        if urgent || deadline.is_some() {
                             target.value().deliver_with_options(
                                 decoded.take(),
                                 parrot_api::message::MessageOptions {
-                                    priority: parrot_api::message::MessagePriority::HIGH,
+                                    timeout,
+                                    priority: if urgent {
+                                        parrot_api::message::MessagePriority::HIGH
+                                    } else {
+                                        Default::default()
+                                    },
                                     ..Default::default()
                                 },
                             )
@@ -4123,7 +4185,7 @@ impl Ingress {
                 decoded.retire();
                 failed = cleanup.failed()
                     || !forward
-                    || !self.try_relay_tell(&frame, back, queued_source);
+                    || !self.try_relay_tell(&frame, back, queued_source, deadline);
             }
             Err(()) => failed = true,
         }
@@ -4139,6 +4201,7 @@ impl Ingress {
         frame: &Frame,
         back: &FrameSender,
         queued_source: Option<&str>,
+        deadline: Option<tokio::time::Instant>,
     ) -> bool {
         let Ok(next_hop) = hop_forward(frame.header.hop_count, frame.header.hop_limit) else {
             return false;
@@ -4178,9 +4241,15 @@ impl Ingress {
             .then(|| queued_source.or_else(|| Self::business_source(frame, back)))
             .flatten();
         fwd.forward_actor_origin(source);
-        let Ok(fwd) = sender.trace_request(fwd) else {
+        let Ok(mut fwd) = sender.trace_request(fwd) else {
             return false;
         };
+        if let Some(at) = deadline {
+            if !sender.supports_hop_budget(&fwd) || crate::ask_budget::append(&mut fwd, at).is_err()
+            {
+                return false;
+            }
+        }
         if sender.send_frame_sync(fwd).is_err() {
             return false;
         }
@@ -4201,7 +4270,7 @@ impl Ingress {
             Box::pin(async {
                 self.resolve_application_path(&mut frame);
                 if self.is_remote_target(&frame.path) {
-                    self.try_relay_tell(&frame, &FrameSender::detached(), None);
+                    self.try_relay_tell(&frame, &FrameSender::detached(), None, None);
                     return;
                 }
                 if let Ok(Some(target)) =
@@ -4419,6 +4488,47 @@ mod tests {
             tokio::task::yield_now().await;
         }
         panic!("reorder worker did not consume admitted frames");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tell_budget_expiry_consumes_serial_and_returns_entire_window() {
+        use crate::transport::tell_window::{Limits, Window};
+        let (ingress, sink) = recording_ingress();
+        let tx = reorder_at(&ingress, 1);
+        let (writer, _rx) = tokio::sync::mpsc::channel(4);
+        let mut back = FrameSender::anon(writer);
+        back.tell_budget = true;
+        let mut delayed = seq_tell(2, 2);
+        crate::ask_budget::append(
+            &mut delayed,
+            tokio::time::Instant::now() + Duration::from_millis(10),
+        )
+        .unwrap();
+        delayed.header.flags |= crate::frame::flags::TELL_WINDOW;
+        let bytes = delayed.validate_size(crate::frame::MAX_FRAME_LEN).unwrap() + 4;
+        let window = Window::for_test(Limits { frames: 1, bytes });
+        back.tell_window = Some(window.clone());
+        ingress.dispatch(delayed, &back, "wrap-source").await;
+        reorder_queue_consumed(&tx).await;
+        assert_eq!(ingress.reorder_budget.usage(), (1, 1, bytes as usize));
+        tokio::time::advance(Duration::from_millis(20)).await;
+        for seq in [3, 1] {
+            ingress
+                .dispatch(seq_tell(seq.into(), seq), &back, "wrap-source")
+                .await;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(*sink.lock().unwrap(), [1, 3]);
+        assert_eq!(ingress.reorder_budget.usage(), (1, 0, 0));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(1), window.returned_credit())
+                .await
+                .unwrap(),
+            1_u64 << 32 | u64::from(bytes)
+        );
+        assert!(!back.is_closed());
+        ingress.close();
+        ingress.wait_closed().await;
     }
 
     #[tokio::test(start_paused = true)]

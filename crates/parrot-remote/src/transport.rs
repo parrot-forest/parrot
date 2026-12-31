@@ -58,6 +58,7 @@ pub struct FrameSender {
     pub(crate) direct_serial: bool,
     pub(crate) ask_budget: bool,
     pub(crate) completion_budget: bool,
+    pub(crate) tell_budget: bool,
     pub(crate) membership_record_digest: bool,
     pub(crate) tell_window: Option<Arc<tell_window::Window>>,
     pub(crate) component_receipts: bool,
@@ -139,6 +140,7 @@ impl FrameSender {
             direct_serial: false,
             ask_budget: false,
             completion_budget: false,
+            tell_budget: false,
             membership_record_digest: false,
             tell_window: None,
             component_receipts: false,
@@ -373,6 +375,12 @@ impl FrameSender {
     pub(crate) fn supports_hop_budget(&self, frame: &Frame) -> bool {
         match frame.header.frame_type {
             frame_type::ASK => self.ask_budget,
+            frame_type::TELL if frame.type_key == crate::ordered::ADMIT_KEY => {
+                self.tell_budget && self.supports_ordered_admission()
+            }
+            frame_type::TELL if frame.header.flags & crate::frame::flags::TELL_ACK == 0 => {
+                self.tell_budget
+            }
             frame_type::TELL => {
                 self.completion_budget
                     && self.negotiated_capabilities & crate::handshake::caps::TELL_COMPLETION != 0
@@ -1013,6 +1021,7 @@ where
                 if owner.is_some() {
                     crate::handshake::offer_direct_serial(&mut body);
                     crate::handshake::offer_ask_budget(&mut body);
+                    crate::handshake::offer_tell_budget(&mut body);
                     if local_handshake.capabilities & crate::handshake::caps::TELL_COMPLETION != 0 {
                         crate::handshake::offer_completion_budget(&mut body);
                     }
@@ -1163,6 +1172,9 @@ where
                 {
                     crate::handshake::offer_completion_budget(&mut body);
                 }
+                if extensions.tell_budget && owner.is_some() {
+                    crate::handshake::offer_tell_budget(&mut body);
+                }
                 if extensions.ask_budget && owner.is_some() {
                     crate::handshake::offer_ask_budget(&mut body);
                 }
@@ -1255,6 +1267,7 @@ where
             extensions.direct_serial && owner.is_some(),
             extensions.ask_budget && owner.is_some(),
             extensions.completion_budget && owner.is_some(),
+            extensions.tell_budget && owner.is_some(),
             local_window.zip(extensions.tell_window),
             extensions.component_receipts && mtls && owner.is_some(),
             extensions.instance_shadow && mtls && owner.is_some(),
@@ -1277,6 +1290,7 @@ where
         direct_serial,
         ask_budget,
         completion_budget,
+        tell_budget,
         tell_window,
         component_receipts,
         instance_shadow,
@@ -1341,6 +1355,7 @@ where
     back_sender.direct_serial = direct_serial;
     back_sender.ask_budget = ask_budget;
     back_sender.completion_budget = completion_budget;
+    back_sender.tell_budget = tell_budget;
     back_sender.membership_record_digest = membership_record_digest;
     back_sender.tell_window =
         tell_window.map(|(local, peer)| Arc::new(tell_window::Window::new(local, peer)));

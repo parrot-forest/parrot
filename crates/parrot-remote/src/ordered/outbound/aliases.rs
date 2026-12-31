@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-use super::{Attempt, Lane, LaneError, Outbound};
+use super::{Attempt, Lane, LaneError, Outbound, TellOptions};
 use crate::{
     error::ErrCode, frame::Frame, ordered::OrderedEndpoint, ref_::RemoteInner,
     transport::FrameSender,
@@ -127,13 +127,13 @@ impl Outbound {
         sender: &FrameSender,
         inner: &RemoteInner,
         frame: Frame,
-        required: bool,
+        options: TellOptions,
     ) -> ActorResult<Option<Frame>> {
         crate::transport::notify_safely(async {
             tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => Err(ActorError::Stopped),
-                result = self.dispatch_reference(destination, sender, inner, frame, required) => result,
+                result = self.dispatch_reference(destination, sender, inner, frame, options) => result,
             }
         }).await
     }
@@ -144,7 +144,7 @@ impl Outbound {
         sender: &FrameSender,
         inner: &RemoteInner,
         mut frame: Frame,
-        required: bool,
+        options: TellOptions,
     ) -> ActorResult<Option<Frame>> {
         if let Some(journal) = &self.journal {
             journal
@@ -163,7 +163,7 @@ impl Outbound {
             .contains_key(&alias_key)
         {
             match self
-                .send_open(destination, sender, &inner.callbacks, frame, required, None)
+                .send_open(destination, sender, &inner.callbacks, frame, options, None)
                 .await?
             {
                 Attempt::Delivered => return Ok(None),
@@ -234,7 +234,10 @@ impl Outbound {
                 &route,
                 &inner.callbacks,
                 frame,
-                true,
+                TellOptions {
+                    required: true,
+                    ..options
+                },
                 Some((&alias, &endpoint)),
             )
             .await?

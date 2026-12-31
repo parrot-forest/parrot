@@ -59,6 +59,16 @@ impl Reservation<'_> {
 }
 
 impl Window {
+    #[cfg(test)]
+    pub(crate) fn for_test(limits: Limits) -> Arc<Self> {
+        Arc::new(Self::new(limits, limits))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn returned_credit(&self) -> u64 {
+        self.credit_frame().await.header.correlation_id
+    }
+
     pub(super) fn new(local: Limits, peer: Limits) -> Self {
         Self {
             frames: Semaphore::new(peer.frames as usize),

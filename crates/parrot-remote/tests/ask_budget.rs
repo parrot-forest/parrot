@@ -20,7 +20,7 @@ impl parrot_api::Message for Work {
 }
 
 #[derive(Debug, Clone)]
-struct Echo(tokio::sync::mpsc::Sender<Option<Duration>>);
+struct Echo(tokio::sync::mpsc::Sender<(u64, Option<Duration>)>);
 #[async_trait::async_trait]
 impl LocalLookup for Echo {
     async fn lookup(&self, _: &str) -> Option<BoxedActorRef> {
@@ -46,12 +46,25 @@ impl ActorRef for Echo {
         timeout: Option<Duration>,
     ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
         Box::pin(async move {
-            self.0.try_send(timeout).unwrap();
+            self.0
+                .try_send((msg.downcast_ref::<Work>().unwrap().0, timeout))
+                .unwrap();
             Ok(msg)
         })
     }
     fn deliver<'a>(&'a self, _: BoxedMessage) -> BoxedFuture<'a, ActorResult<()>> {
         panic!("unexpected tell")
+    }
+    fn deliver_with_options<'a>(
+        &'a self,
+        msg: BoxedMessage,
+        options: MessageOptions,
+    ) -> BoxedFuture<'a, ActorResult<()>> {
+        Box::pin(async move {
+            let value = msg.downcast_ref::<Work>().unwrap().0;
+            self.0.try_send((value, options.timeout)).unwrap();
+            Ok(())
+        })
     }
     fn stop<'a>(&'a self) -> BoxedFuture<'a, ActorResult<()>> {
         Box::pin(async { Ok(()) })
@@ -83,12 +96,15 @@ const PEER_DIR: &str = "PARROT_ASK_BUDGET_PEER_DIR";
 
 async fn run_peer(dir: &std::path::Path) {
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-    let target = RemoteActorSystem::new(
-        RemoteConfig::tcp("budget-peer", Some("127.0.0.1:0".parse().unwrap()))
-            .with_insecure_development(),
-        Arc::new(Echo(tx)),
-    )
-    .unwrap();
+    let mut config = RemoteConfig::tcp("budget-peer", Some("127.0.0.1:0".parse().unwrap()))
+        .with_insecure_development();
+    if let Some(directory) = std::env::var_os("PARROT_BUDGET_STATE") {
+        config = config.with_ordered_receiver_state(parrot_config::OrderedReceiverState {
+            directory: directory.into(),
+            realm: "budget-recovery".into(),
+        });
+    }
+    let target = RemoteActorSystem::new(config, Arc::new(Echo(tx))).unwrap();
     target.start().await.unwrap();
     std::fs::write(
         dir.join("port.tmp"),
@@ -104,8 +120,15 @@ async fn run_peer(dir: &std::path::Path) {
     .await
     .unwrap();
     target.shutdown().await.unwrap();
-    for _ in 0..2 {
-        let remaining = rx.try_recv().unwrap().unwrap();
+    let expected = if dir.join("no-tell").exists() { 2 } else { 3 };
+    let value = std::env::var("PARROT_BUDGET_VALUE")
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    for i in 0..expected {
+        let (received, timeout) = rx.try_recv().unwrap();
+        assert_eq!(received, if i == 2 { value + 100 } else { value });
+        let remaining = timeout.unwrap();
         assert!(remaining > Duration::ZERO && remaining <= Duration::from_millis(2980));
     }
     assert!(rx.try_recv().is_err(), "expired request reached the target");
@@ -117,6 +140,13 @@ async fn ask_budget_tcp_process_reconnect() {
         run_peer(std::path::Path::new(&dir)).await;
         return;
     }
+    for mode in ["persistent", "close", "unproven"] {
+        restart_pair(mode).await;
+    }
+}
+
+async fn restart_pair(mode: &str) {
+    let state = tempfile::tempdir().unwrap();
     let (tx, _rx) = tokio::sync::mpsc::channel(1);
     let source = RemoteActorSystem::new(
         RemoteConfig::tcp("budget-caller", None).with_insecure_development(),
@@ -127,8 +157,14 @@ async fn ask_budget_tcp_process_reconnect() {
     let mut cached = None;
     for value in [41, 42] {
         let dir = tempfile::tempdir().unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.env_remove("PARROT_BUDGET_STATE");
+        command.env("PARROT_BUDGET_VALUE", value.to_string());
+        if mode == "persistent" {
+            command.env("PARROT_BUDGET_STATE", state.path());
+        }
         let mut peer = Peer(
-            Command::new(std::env::current_exe().unwrap())
+            command
                 .args(["--exact", "ask_budget_tcp_process_reconnect"])
                 .env(PEER_DIR, dir.path())
                 .stdout(std::process::Stdio::null())
@@ -161,6 +197,23 @@ async fn ask_budget_tcp_process_reconnect() {
             .deliver_with_ack_and_hop_budget(Box::new(Work(value)), Duration::from_secs(3))
             .await
             .unwrap();
+        let result = reference
+            .deliver_with_hop_budget(Box::new(Work(value + 100)), Duration::from_secs(3))
+            .await;
+        if mode == "unproven" && value == 42 {
+            let error = result.unwrap_err();
+            assert!(
+                error.to_string().contains("retirement identity differs"),
+                "{error}"
+            );
+            std::fs::write(dir.path().join("no-tell"), b"").unwrap();
+        } else {
+            result.unwrap();
+            reference
+                .deliver_with_hop_budget(Box::new(Work(0)), Duration::from_millis(10))
+                .await
+                .unwrap();
+        }
         assert!(reference
             .deliver_with_ack_and_hop_budget(Box::new(Work(0)), Duration::from_millis(5))
             .await
@@ -169,7 +222,13 @@ async fn ask_budget_tcp_process_reconnect() {
             .ask_with_hop_budget(Box::new(Work(0)), Duration::from_millis(5))
             .await
             .is_err());
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        if mode == "close" {
+            reference
+                .close_ordered_session(Duration::from_secs(3))
+                .await
+                .unwrap();
+        }
         std::fs::write(dir.path().join("stop"), b"stop").unwrap();
         let status = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -217,7 +276,9 @@ async fn ask_budget_negotiates_through_hub_and_charges_destination_lookup() {
         .await
         .unwrap();
     assert_eq!(reply.downcast_ref::<Work>().unwrap().0, 42);
-    let received = rx.try_recv().unwrap().unwrap();
+    let (id, timeout) = rx.try_recv().unwrap();
+    assert_eq!(id, 42);
+    let received = timeout.unwrap();
     assert!(
         received > Duration::ZERO && received <= ttl - Duration::from_millis(20),
         "{received:?}"
@@ -226,8 +287,23 @@ async fn ask_budget_negotiates_through_hub_and_charges_destination_lookup() {
         .deliver_with_ack_and_hop_budget(Box::new(Work(6)), ttl)
         .await
         .unwrap();
-    let remaining = rx.try_recv().unwrap().unwrap();
+    let (id, timeout) = rx.try_recv().unwrap();
+    assert_eq!(id, 6);
+    let remaining = timeout.unwrap();
     assert!(remaining > Duration::ZERO && remaining <= ttl - Duration::from_millis(20));
+    for (reference, value) in [
+        (source.remote_ref("parrot://budget-hub/echo").unwrap(), 8),
+        (source.remote_ref("parrot://budget-target/echo").unwrap(), 9),
+    ] {
+        reference
+            .deliver_with_hop_budget(Box::new(Work(value)), ttl)
+            .await
+            .unwrap();
+        let (id, timeout) = tokio::time::timeout(ttl, rx.recv()).await.unwrap().unwrap();
+        assert_eq!(id, value);
+        let remaining = timeout.unwrap();
+        assert!(remaining > Duration::ZERO && remaining <= ttl - Duration::from_millis(20));
+    }
     assert!(reference
         .deliver_with_ack_and_hop_budget(Box::new(Work(7)), Duration::from_millis(5))
         .await
@@ -243,7 +319,7 @@ async fn ask_budget_negotiates_through_hub_and_charges_destination_lookup() {
         .await
         .unwrap();
     assert_eq!(legacy.downcast_ref::<Work>().unwrap().0, 3);
-    assert_eq!(rx.try_recv().unwrap(), None);
+    assert_eq!(rx.try_recv().unwrap(), (3, None));
     for system in [&source, &target, &hub] {
         system.shutdown().await.unwrap();
     }

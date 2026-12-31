@@ -24,6 +24,40 @@ mod retirement;
 use super::recovery::sender::{Journal, Ticket};
 use retirement::{LaneEntry, SenderLane};
 
+#[derive(Clone, Copy)]
+pub(crate) struct TellOptions {
+    pub required: bool,
+    pub budget: Option<Instant>,
+}
+
+impl TellOptions {
+    pub(crate) fn attach(self, sender: &FrameSender, frame: &mut Frame) -> ActorResult<()> {
+        if let Some(at) = self.budget {
+            if !sender.tell_budget {
+                return Err(
+                    ErrCode::NotRemotable.to_actor_error("one-way TELL budget unavailable".into())
+                );
+            }
+            if at.saturating_duration_since(Instant::now()) < Duration::from_millis(1) {
+                return Err(ActorError::Timeout);
+            }
+            crate::ask_budget::append(frame, at)
+                .map_err(|error| error.to_errcode().to_actor_error(error.to_string()))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn refresh(self, frame: &mut Frame) -> ActorResult<()> {
+        if self
+            .budget
+            .is_some_and(|at| !crate::ask_budget::refresh(frame, at))
+        {
+            return Err(ActorError::Timeout);
+        }
+        Ok(())
+    }
+}
+
 enum Attempt {
     Delivered,
     Legacy(Frame),
@@ -475,7 +509,7 @@ impl Outbound {
             tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => Err(ActorError::Stopped),
-                result = self.send_open(destination, sender, callbacks, frame, required, None) => match result? {
+                result = self.send_open(destination, sender, callbacks, frame, TellOptions { required, budget: None }, None) => match result? {
                     Attempt::Delivered => Ok(None),
                     Attempt::Legacy(frame) => Ok(Some(frame)),
                     Attempt::Alias(_) => Err(ErrCode::NotRemotable.to_actor_error(super::OPEN_ALIAS.into())),
@@ -492,9 +526,15 @@ impl Outbound {
         sender: &FrameSender,
         callbacks: &CallbackRegistry,
         frame: Frame,
-        required: bool,
+        options: TellOptions,
         binding: Option<(&str, &super::OrderedEndpoint)>,
     ) -> ActorResult<Attempt> {
+        let required = options.required;
+        if options.budget.is_some() && !sender.tell_budget {
+            return Err(
+                ErrCode::NotRemotable.to_actor_error("one-way TELL budget unavailable".into())
+            );
+        }
         let routed = destination != sender.node_id();
         if self.source.contains('@') && !sender.supports_sender_sessions() {
             return Err(ErrCode::NotRemotable
@@ -749,7 +789,10 @@ impl Outbound {
                         sender,
                         callbacks,
                         destination,
-                        routed || (required && sender.supports_ordered_admission()),
+                        TellOptions {
+                            required: routed || (required && sender.supports_ordered_admission()),
+                            ..options
+                        },
                     )
                     .await?
                 {
@@ -782,8 +825,9 @@ impl Outbound {
         sender: &FrameSender,
         callbacks: &CallbackRegistry,
         destination: &str,
-        confirm_admission: bool,
+        options: TellOptions,
     ) -> ActorResult<Admission> {
+        let confirm_admission = options.required;
         let mut frame = original.clone();
         let grant = state.grant.as_ref().expect("confirmed grant");
         let receipt = grant.receipt;
@@ -815,9 +859,10 @@ impl Outbound {
         }
         .map_err(|detail| ErrCode::ProtocolViolation.to_actor_error(detail))?;
         frame.header.seq = 0;
-        let frame = sender
+        let mut frame = sender
             .trace_request(frame)
             .map_err(|error| error.to_actor_error())?;
+        options.attach(sender, &mut frame)?;
         let permit = sender
             .reserve(&frame)
             .await
@@ -835,6 +880,7 @@ impl Outbound {
         if self.sender_retired() {
             return Err(ActorError::Stopped);
         }
+        options.refresh(&mut frame)?;
         state.sequence = sequence;
         state.sent_ordered = true;
         permit.send(frame);

@@ -299,7 +299,13 @@ impl Ingress {
         path: &str,
         parent: Option<parrot_api::trace::TraceParent>,
         cid: u64,
+        deadline: Option<Instant>,
     ) -> Result<(PinnedActor, tokio::sync::RwLockReadGuard<'a, ()>), ErrCode> {
+        let limit = Instant::now() + Duration::from_secs(5);
+        let at = deadline.map_or(limit, |at| at.min(limit));
+        if at <= Instant::now() {
+            return Err(ErrCode::Timeout);
+        }
         let guard = lease.lookups.try_read().map_err(|_| ErrCode::Stopped)?;
         let cleanup = Cleanup::default();
         let lookup = parrot_api::trace::scope(
@@ -309,7 +315,7 @@ impl Ingress {
         let found = tokio::select! {
             biased;
             _ = lease.cancel.cancelled() => return Err(ErrCode::Stopped),
-            result = tokio::time::timeout(Duration::from_secs(5), lookup) =>
+            result = tokio::time::timeout_at(at, lookup) =>
                 result.map_err(|_| ErrCode::Timeout)?.map_err(|_| ErrCode::ProtocolViolation)?,
         };
         let actor = found.map(|target| PinnedActor(Some(target)));
@@ -952,7 +958,12 @@ impl Ingress {
         Ok(lease.receipt(false))
     }
 
-    pub(super) async fn on_ordered_tell(self: &Arc<Self>, mut frame: Frame, back: &FrameSender) {
+    pub(super) async fn on_ordered_tell(
+        self: &Arc<Self>,
+        mut frame: Frame,
+        back: &FrameSender,
+        deadline: Option<Instant>,
+    ) {
         let (parent, payload) = match frame.split_trace_parent() {
             Ok(parts) => parts,
             Err(_) => {
@@ -1025,8 +1036,9 @@ impl Ingress {
             };
             parrot_api::trace::scope(context, async {
                 if admission.is_some() {
-                    self.try_relay_request(&frame, back, cid).await;
-                } else if !self.try_relay_tell(&frame, back, None) {
+                    self.relay_request_with_budget(&frame, back, cid, deadline)
+                        .await;
+                } else if !self.try_relay_tell(&frame, back, None, deadline) {
                     DEAD_TELL_DROPPED.fetch_add(1, Ordering::Relaxed);
                 }
             })
@@ -1108,7 +1120,7 @@ impl Ingress {
             }
             return;
         }
-        let Some(frame) = self.charge_reorder(frame) else {
+        let Some(frame) = self.charge_reorder_until(frame, deadline) else {
             let reply = admission
                 .map(|id| Frame::reply_err(cid, "", ErrCode::Overloaded, &id.capacity_error()));
             self.reject_reorder(back, reply);
@@ -1116,7 +1128,7 @@ impl Ingress {
         };
         let (actor, _lookup_guard) = if let Some(id) = admission {
             match self
-                .pin_ordered_actor(&lease, &frame.frame.path, parent, cid)
+                .pin_ordered_actor(&lease, &frame.frame.path, parent, cid, deadline)
                 .await
             {
                 Ok((actor, guard)) => (Some(actor), Some(guard)),
@@ -1146,6 +1158,19 @@ impl Ingress {
         let admitted = tokio::select! {
             biased;
             _ = lease.cancel.cancelled() => false,
+            _ = async {
+                if let Some(at) = deadline {
+                    tokio::time::sleep_until(at).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if admission.is_some() && deadline.is_some() => {
+                DEAD_TELL_DROPPED.fetch_add(1, Ordering::Relaxed);
+                if let Some(id) = admission {
+                    back.send_reply(Frame::reply_err(cid, "", ErrCode::Timeout, &id.endpoint_error()));
+                }
+                return;
+            },
             sent = lease.tx.send(pending) => sent.is_ok(),
         };
         if !admitted {
@@ -1163,7 +1188,10 @@ impl Ingress {
 
     async fn deliver_ordered(&self, pending: Pending) {
         let ReorderPending {
-            mut frame, permit, ..
+            mut frame,
+            permit,
+            deadline,
+            ..
         } = pending.frame;
         let cleanup = Cleanup::default();
         let result = unwind::run(&cleanup, || {
@@ -1185,6 +1213,7 @@ impl Ingress {
                         false,
                         pending.actor,
                         None,
+                        deadline,
                     ),
                 )
                 .await;

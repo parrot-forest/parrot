@@ -760,6 +760,7 @@ impl Frame {
                 || self.header.seq == SEQ_NONE
                 || self.header.flags
                     & !(flags::TELL_WINDOW
+                        | flags::HOP_BUDGET
                         | flags::DIRECT_SERIAL
                         | flags::URGENT
                         | flags::TRACE_CONTEXT)
@@ -776,6 +777,7 @@ impl Frame {
                 || !(u64::from(u32::MAX) + 1..u64::MAX).contains(&self.header.correlation_id)
                 || self.header.flags
                     & !(flags::DIRECT_SERIAL
+                        | flags::HOP_BUDGET
                         | flags::URGENT
                         | flags::TRACE_CONTEXT
                         | flags::TELL_WINDOW)
@@ -804,6 +806,7 @@ impl Frame {
                             | flags::URGENT
                             | flags::TRACE_CONTEXT
                             | flags::TELL_ACK
+                            | flags::HOP_BUDGET
                             | flags::BATCH)
                         != 0))
             || (self.type_key == crate::ordered::DATA_KEY
@@ -811,7 +814,11 @@ impl Frame {
                     || self.header.seq != 0
                     || self.header.correlation_id != 0
                     || self.header.flags
-                        & !(flags::TRACING | flags::URGENT | flags::TRACE_CONTEXT | flags::BATCH)
+                        & !(flags::TRACING
+                            | flags::URGENT
+                            | flags::TRACE_CONTEXT
+                            | flags::HOP_BUDGET
+                            | flags::BATCH)
                         != 0))
         {
             return Err(FrameError::UnsupportedFlags {
@@ -1088,7 +1095,7 @@ impl BatchLayout {
             || frame.path != first.path
             || frame.type_key != first.type_key
             || frame.header.flags != first.header.flags
-            || frame.header.flags & (flags::BATCH | flags::URGENT) != 0
+            || frame.header.flags & (flags::BATCH | flags::URGENT | flags::HOP_BUDGET) != 0
             || frame.header.version != PROTOCOL_VERSION
             || frame.header.seq != SEQ_NONE
         {

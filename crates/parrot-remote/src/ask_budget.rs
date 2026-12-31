@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Opt-in ASK and completion TELL trailer. Routing and trace prefixes are unchanged.
+//! Opt-in ASK and TELL trailer. Routing and trace prefixes are unchanged.
 use crate::frame::{flags, frame_type, Frame, FrameError};
 use bytes::{BufMut, BytesMut};
 use std::time::Duration;
 use tokio::time::Instant;
 
-const WIDTH: usize = 4;
+pub(crate) const WIDTH: usize = 4;
 
 fn invalid(frame: &Frame) -> FrameError {
     FrameError::UnsupportedFlags {
@@ -20,27 +20,35 @@ fn millis(frame: &Frame) -> Option<u32> {
 
 pub(crate) fn validate(frame: &Frame) -> Result<(), FrameError> {
     use crate::{component_instance, roles::directory};
-    let completion = frame.header.flags & flags::TELL_ACK != 0;
+    let ack = frame.header.flags & flags::TELL_ACK != 0;
+    let one_way = frame.header.frame_type == frame_type::TELL && !ack;
+    let wide = frame.header.flags & flags::DIRECT_SERIAL != 0;
+    let direct_flags = if one_way {
+        flags::DIRECT_SERIAL | flags::TELL_WINDOW
+    } else {
+        0
+    };
     let payload_size = match frame.header.frame_type {
-        frame_type::ASK if !completion => frame.borrowed_ask_payload()?.len(),
-        frame_type::TELL if completion => frame.split_trace_parent()?.1.len(),
+        frame_type::ASK if !ack => frame.borrowed_ask_payload()?.len(),
+        frame_type::TELL => frame.split_trace_parent()?.1.len(),
         _ => return Err(invalid(frame)),
     };
-    if frame.header.correlation_id == 0
-        || frame.header.seq != crate::frame::SEQ_NONE
+    if (frame.header.correlation_id != 0) != (!one_way || wide)
+        || (!one_way && frame.header.seq != crate::frame::SEQ_NONE)
         || frame.header.flags
             & !(flags::HOP_BUDGET
+                | direct_flags
                 | flags::TELL_ACK
                 | flags::URGENT
                 | flags::TRACE_CONTEXT
                 | flags::ACTOR_ORIGIN
                 | flags::TRACING)
             != 0
+        || (frame.type_key == crate::ordered::DATA_KEY && !one_way)
+        || (frame.type_key == crate::ordered::ADMIT_KEY && !ack)
         || matches!(
             frame.type_key.as_str(),
             crate::ordered::CONTROL_KEY
-                | crate::ordered::DATA_KEY
-                | crate::ordered::ADMIT_KEY
                 | crate::durable::DURABLE_KEY
                 | component_instance::KEY
                 | component_instance::receipts::QUERY
@@ -111,6 +119,26 @@ pub(crate) fn refresh(frame: &mut Frame, deadline: Instant) -> bool {
 mod tests {
     use super::*;
     use bytes::Bytes;
+
+    #[tokio::test]
+    async fn tell_budget_supports_wide_serial_and_rejects_batches_and_false_correlations() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut frame = Frame::tell("/echo", "business", Bytes::from_static(b"job"));
+        append(&mut frame, deadline).unwrap();
+        assert!(Frame::batch(&[frame.clone(), frame.clone()]).is_err());
+        frame.header.correlation_id = 9;
+        assert!(frame.validate_payload_flags().is_err());
+        frame.header.flags |= flags::DIRECT_SERIAL | flags::TELL_WINDOW;
+        frame.header.seq = 1;
+        assert!(frame.validate_payload_flags().is_err());
+        frame.header.correlation_id = u64::from(u32::MAX) + 1;
+        frame.validate_payload_flags().unwrap();
+        frame.header.hop_count = 1;
+        assert!(frame.validate_payload_flags().is_err());
+        frame.header.hop_count = 0;
+        assert!(take(&mut frame).unwrap().is_some());
+        assert_eq!(frame.payload.as_ref(), b"job");
+    }
 
     #[tokio::test]
     async fn completion_budget_needs_both_receipts_and_specific_negotiation() {

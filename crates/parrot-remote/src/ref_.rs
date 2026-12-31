@@ -20,6 +20,7 @@ use crate::durable::timing::{Phase, TARGET};
 use crate::error::ErrCode;
 use crate::frame::Frame;
 use crate::node::NodeStatus;
+use crate::ordered::outbound::TellOptions;
 use crate::registry::{CallbackRegistry, ReplyPayload};
 use crate::transport::FrameSender;
 
@@ -307,7 +308,27 @@ impl RemoteActorRef {
         msg: BoxedMessage,
         options: MessageOptions,
     ) -> BoxedFuture<'a, ActorResult<()>> {
-        self.deliver_mode(msg, options, true)
+        self.deliver_mode(msg, options, true, false)
+    }
+
+    /// Send a one-way TELL with a relative admission budget at each hop.
+    /// Uses the same direct serial or ordered session as ordinary delivery.
+    /// A successful return does not prove execution or even final delivery.
+    /// An unsupported downstream link may dead-letter an unacknowledged TELL.
+    pub fn deliver_with_hop_budget(
+        &self,
+        msg: BoxedMessage,
+        timeout: Duration,
+    ) -> BoxedFuture<'_, ActorResult<()>> {
+        self.deliver_mode(
+            msg,
+            MessageOptions {
+                timeout: Some(timeout),
+                ..Default::default()
+            },
+            false,
+            true,
+        )
     }
 
     /// Cancel this destination's session and wait for its actual receiver worker
@@ -355,6 +376,7 @@ impl RemoteActorRef {
         msg: BoxedMessage,
         options: MessageOptions,
         required: bool,
+        hop_budget: bool,
     ) -> BoxedFuture<'a, ActorResult<()>> {
         let mut input = OutboundInput(Some(msg));
         let actor = parrot_api::sender::ActorSender::current();
@@ -367,6 +389,10 @@ impl RemoteActorRef {
                     return Err(ActorError::Stopped);
                 }
                 let deadline = request_deadline(started, options.timeout)?;
+                let tell = TellOptions {
+                    required,
+                    budget: deadline.filter(|_| hop_budget),
+                };
                 let (key, payload) = self.encode_outgoing(input.value())?;
                 check_deadline(deadline)?;
                 let delivery = async {
@@ -406,7 +432,7 @@ impl RemoteActorRef {
                         });
                         let session = owner.as_ref().unwrap_or(&outbound);
                         match session
-                            .send_reference(&self.node_id, &sender, &self.inner, frame, required)
+                            .send_reference(&self.node_id, &sender, &self.inner, frame, tell)
                             .await?
                         {
                             None => return Ok(()),
@@ -420,6 +446,7 @@ impl RemoteActorRef {
                     frame = sender
                         .trace_request(frame)
                         .map_err(|error| error.to_actor_error())?;
+                    tell.attach(&sender, &mut frame)?;
                     let peer = sender.known_node_id().unwrap_or(&self.node_id);
                     let direct = crate::ingress::target_node(&frame.path)
                         .is_none_or(|target| target == peer);
@@ -444,6 +471,7 @@ impl RemoteActorRef {
                     if direct {
                         let mut sequences = self.inner.seq_counters.lock().unwrap();
                         check_deadline(deadline)?;
+                        tell.refresh(&mut frame)?;
                         let serial =
                             sequences
                                 .next_wire(peer, sender.direct_serial)
@@ -466,6 +494,8 @@ impl RemoteActorRef {
                             permit.send(frame);
                             return Ok(());
                         }
+                    } else {
+                        tell.refresh(&mut frame)?;
                     }
                     permit.send(frame);
                     Ok(())
@@ -1015,7 +1045,7 @@ impl ActorRef for RemoteActorRef {
         msg: BoxedMessage,
         options: MessageOptions,
     ) -> BoxedFuture<'a, ActorResult<()>> {
-        self.deliver_mode(msg, options, false)
+        self.deliver_mode(msg, options, false, false)
     }
 
     fn stop<'a>(&'a self) -> BoxedFuture<'a, ActorResult<()>> {
@@ -1648,6 +1678,47 @@ mod tests {
             assert!(matches!(result, Err(ActorError::TimeoutDetail(_))));
             assert!(inner.callbacks.is_empty());
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tell_budget_refuses_old_link_and_preserves_serial_after_queue_timeout() {
+        let (mut inner, mut rx) = test_inner_with_sender();
+        let work = || Box::new(CompletionPayload(1)) as BoxedMessage;
+        let ttl = Duration::from_millis(100);
+        let sender = &mut Arc::get_mut(&mut inner).unwrap().nodes[0].1;
+        sender.ask_budget = true;
+        sender.completion_budget = true;
+        let old = RemoteActorRef::new("/x", "n1", inner.clone());
+        assert!(old.deliver_with_hop_budget(work(), ttl).await.is_err());
+        assert!(rx.try_recv().is_err());
+        drop(old);
+        Arc::get_mut(&mut inner).unwrap().nodes[0].1.tell_budget = true;
+        let reference = RemoteActorRef::new("/x", "n1", inner.clone());
+        let expired = reference.deliver_with_hop_budget(work(), ttl);
+        tokio::time::advance(ttl).await;
+        assert!(matches!(expired.await, Err(ActorError::Timeout)));
+        for _ in 0..rx.max_capacity() {
+            inner.nodes[0].1.send(Frame::heartbeat()).await.unwrap();
+        }
+        assert!(matches!(
+            reference.deliver_with_hop_budget(work(), ttl).await,
+            Err(ActorError::Timeout)
+        ));
+        let at = tokio::time::Instant::now() + ttl;
+        let mut pending = reference.deliver_with_hop_budget(work(), ttl);
+        assert!(futures::poll!(&mut pending).is_pending());
+        tokio::time::advance(Duration::from_millis(23)).await;
+        for _ in 0..rx.max_capacity() {
+            rx.try_recv().unwrap();
+        }
+        pending.await.unwrap();
+        let mut frame = rx.try_recv().unwrap();
+        assert_eq!(frame.header.seq, 1);
+        assert_eq!(crate::ask_budget::take(&mut frame).unwrap(), Some(at));
+        reference.deliver(work()).await.unwrap();
+        let mut frame = rx.try_recv().unwrap();
+        assert_eq!(frame.header.seq, 2);
+        assert_eq!(crate::ask_budget::take(&mut frame).unwrap(), None);
     }
 
     #[tokio::test]
