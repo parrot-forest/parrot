@@ -256,6 +256,85 @@ async fn managed_memory_entities_are_serial_and_retire_without_actor_children() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn managed_memory_entity_fairness_pressure_keeps_independent_keys_live() {
+    run_node_scenario(
+        "concurrency::managed_memory_entity_fairness_pressure_keeps_independent_keys_live",
+        async {
+            let (_data, mut directory, node, routes) = isolated(30000).await;
+            let events = new_events();
+            let dropped = Arc::new(AtomicUsize::new(0));
+            let config = ShardConfig::new(
+                "managed-fairness",
+                vec![NodeAddr::mem("capacity-host")],
+                "full-capacity",
+                routes,
+            );
+            let factory: MemoryEntityFactory = {
+                let events = events.clone();
+                Arc::new(move |entity| {
+                    events.created.lock().unwrap().push((
+                        entity.key.clone(),
+                        entity.generation,
+                        entity.value.as_ref().map(|v| v.value.to_vec()),
+                    ));
+                    Ok(Box::new(ManagedCounter {
+                        _entity: entity,
+                        total: 0,
+                        dropped: dropped.clone(),
+                    }))
+                })
+            };
+            let router = node
+                .install_memory_shards_with_options(
+                    config,
+                    PartitionLayout::partitioned("managed-fairness-layout", 32),
+                    factory,
+                    ShardHostPolicy::default(),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+            let slow: Arc<dyn ActorRef> = Arc::from(reference(&node, &router, "slow").await);
+            let slow_call = tokio::spawn(async move {
+                slow.send_with_timeout(Box::new(NSlowEcho(1_000)), Some(WAIT))
+                    .await
+                    .unwrap()
+                    .downcast::<NEchoed>()
+                    .unwrap()
+                    .0
+            });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let mut fast = Vec::new();
+            for index in 0..64_u64 {
+                let actor: Arc<dyn ActorRef> =
+                    Arc::from(reference(&node, &router, &format!("fast-{index}")).await);
+                fast.push(tokio::spawn(async move {
+                    actor
+                        .send_with_timeout(Box::new(NEcho(index)), Some(WAIT))
+                        .await
+                        .unwrap()
+                        .downcast::<NEchoed>()
+                        .unwrap()
+                        .0
+                }));
+            }
+            tokio::time::timeout(Duration::from_millis(500), async {
+                for (index, task) in fast.into_iter().enumerate() {
+                    assert_eq!(task.await.unwrap(), index as u64);
+                }
+            })
+            .await
+            .expect("independent keys starved behind a slow key");
+            assert_eq!(slow_call.await.unwrap(), 1_000);
+            router.close().await.unwrap();
+            node.shutdown().await.unwrap();
+            directory.close().await.unwrap();
+        },
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn idle_retirement_defers_work_and_restores_state() {
     use parrot_node::sharding::{PartitionLayout, ShardLifecyclePolicy};
     run_node_scenario(
