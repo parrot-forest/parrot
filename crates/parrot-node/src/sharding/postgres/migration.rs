@@ -30,6 +30,7 @@ pub struct SnapshotRoute {
 }
 
 impl SnapshotRoute {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         tenant: impl Into<String>,
         application: impl Into<String>,
@@ -163,7 +164,7 @@ impl PostgresShardMigrationSnapshotStore {
         snapshot: &ShardMigrationSnapshot,
     ) -> Result<String, Error> {
         let digest = hex::decode(&snapshot.payload_sha256)
-            .map_err(|error| Error::Protocol(error.to_string().into()))?;
+            .map_err(|error| Error::Protocol(error.to_string()))?;
         let generation = snapshot.source_generation.to_string();
         let query = sqlx::query(
             "SELECT parrot_shard.transfer_migration_snapshot(\
@@ -238,7 +239,7 @@ impl PostgresShardMigrationSnapshotStore {
             layout_revision,
             payload,
         )
-        .map_err(|error| Error::Protocol(error.to_string().into()))
+        .map_err(|error| Error::Protocol(error.to_string()))
         .and_then(|snapshot| {
             if snapshot.payload_sha256 != payload_sha256 {
                 Err(Error::Protocol("migration snapshot digest mismatch".into()))
