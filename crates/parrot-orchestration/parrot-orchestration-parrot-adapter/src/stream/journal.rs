@@ -708,6 +708,52 @@ mod tests {
         assert_eq!(*sink.0.lock().await, vec![chunk(0)]);
     }
 
+    #[tokio::test]
+    async fn terminal_summary_and_outbox_effect_share_one_commit() {
+        let store = Arc::new(MemoryAtomicDurableStore::default());
+        let journal = ActorStreamJournal::new(store.clone());
+        let id = id();
+        journal.begin(&id, u64::MAX).await.unwrap();
+        journal
+            .append(&id, 0, Value::Integer(42), true)
+            .await
+            .unwrap();
+        let sink = Arc::new(Sink::default());
+        let receiver = journal
+            .subscribe(id.clone(), "consumer", sink.clone())
+            .unwrap();
+        receiver
+            .send(StreamChunk {
+                is_final: true,
+                ..chunk(0)
+            })
+            .await
+            .unwrap();
+        let effect = OutboxRecord {
+            outbox_id: "stream-terminal-effect".into(),
+            tenant_id: id.tenant_id.clone(),
+            operation_id: id.operation_id.clone(),
+            payload: Value::Text("apply-terminal".into()),
+            attempts: 0,
+            delivered: false,
+        };
+        receiver.close_with_outbox(effect.clone()).await.unwrap();
+        assert_eq!(
+            parrot_orchestration_runtime::OutboxStore::pending(store.as_ref(), &id.tenant_id, 8)
+                .await
+                .unwrap(),
+            vec![effect]
+        );
+        let cursor = store
+            .load(&key_for(&id, "consumer").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cursor.checkpoint_version, 1);
+        assert_eq!(cursor.output, Some(Value::Integer(42)));
+        assert_eq!(sink.0.lock().await.len(), 1);
+    }
+
     #[derive(Default)]
     pub(super) struct LoseReply {
         inner: MemoryAtomicDurableStore,
