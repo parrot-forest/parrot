@@ -82,6 +82,17 @@ impl MemoryEntity for ManagedCounter {
             if message.is::<NGetTotal>() {
                 return Ok(Box::new(NTotal(self.total)) as BoxedMessage);
             }
+            if message.is::<NSlowEcho>() {
+                let value = message
+                    .downcast::<NSlowEcho>()
+                    .expect("checked message type");
+                tokio::time::sleep(Duration::from_millis(value.0)).await;
+                return Ok(Box::new(NEchoed(value.0)) as BoxedMessage);
+            }
+            if message.is::<NEcho>() {
+                let value = message.downcast::<NEcho>().expect("checked message type");
+                return Ok(Box::new(NEchoed(value.0)) as BoxedMessage);
+            }
             Err(ActorError::MessageHandlingError(
                 "managed counter: unhandled".into(),
             ))
@@ -126,7 +137,7 @@ async fn managed_memory_entities_are_serial_and_retire_without_actor_children() 
                 )
                 .await
                 .unwrap();
-            let first = reference(&node, &router, "memory-key").await;
+            let first: Arc<dyn ActorRef> = Arc::from(reference(&node, &router, "memory-key").await);
             for value in [1, 2, 3, 4] {
                 let total = first
                     .send_with_timeout(Box::new(NInc(value)), Some(WAIT))
@@ -137,6 +148,51 @@ async fn managed_memory_entities_are_serial_and_retire_without_actor_children() 
                 assert_eq!(total.0, [1, 3, 6, 10][(value - 1) as usize]);
             }
             assert_eq!(created.load(Ordering::SeqCst), 1);
+            let mut concurrent = Vec::new();
+            for _ in 0..8 {
+                let actor = first.clone();
+                concurrent.push(tokio::spawn(async move {
+                    actor
+                        .send_with_timeout(Box::new(NInc(1)), Some(WAIT))
+                        .await
+                        .unwrap()
+                        .downcast::<NTotal>()
+                        .unwrap()
+                        .0
+                }));
+            }
+            for task in concurrent {
+                task.await.unwrap();
+            }
+            let total = first
+                .send_with_timeout(Box::new(NGetTotal), Some(WAIT))
+                .await
+                .unwrap()
+                .downcast::<NTotal>()
+                .unwrap();
+            assert_eq!(total.0, 18);
+            let slow: Arc<dyn ActorRef> = Arc::from(reference(&node, &router, "slow-key").await);
+            let fast: Arc<dyn ActorRef> = Arc::from(reference(&node, &router, "fast-key").await);
+            let slow_call = tokio::spawn(async move {
+                slow.send_with_timeout(Box::new(NSlowEcho(250)), Some(WAIT))
+                    .await
+                    .unwrap()
+                    .downcast::<NEchoed>()
+                    .unwrap()
+                    .0
+            });
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let fast_result = tokio::time::timeout(
+                Duration::from_millis(100),
+                fast.send_with_timeout(Box::new(NEcho(7)), Some(WAIT)),
+            )
+            .await
+            .expect("a slow memory entity blocked an unrelated key")
+            .unwrap()
+            .downcast::<NEchoed>()
+            .unwrap();
+            assert_eq!(fast_result.0, 7);
+            assert_eq!(slow_call.await.unwrap(), 250);
             router.passivate("memory-key").await.unwrap();
             assert_eq!(dropped.load(Ordering::SeqCst), 1);
             let second = reference(&node, &router, "memory-key").await;
@@ -147,9 +203,9 @@ async fn managed_memory_entities_are_serial_and_retire_without_actor_children() 
                 .downcast::<NTotal>()
                 .unwrap();
             assert_eq!(total.0, 0);
-            assert_eq!(created.load(Ordering::SeqCst), 2);
+            assert_eq!(created.load(Ordering::SeqCst), 4);
             node.shutdown().await.unwrap();
-            assert_eq!(dropped.load(Ordering::SeqCst), 2);
+            assert_eq!(dropped.load(Ordering::SeqCst), 4);
             directory.close().await.unwrap();
         },
     )
