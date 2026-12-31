@@ -76,6 +76,7 @@ pub struct FrameSender {
 
 #[derive(Default)]
 struct PeerState {
+    local_generation: std::sync::OnceLock<[u8; 16]>,
     directory_replicas: std::sync::OnceLock<crate::handshake::DirectoryReplicas>,
     node: std::sync::OnceLock<String>,
     closed: std::sync::atomic::AtomicBool,
@@ -91,6 +92,13 @@ impl ConnectionIdentity {
 }
 
 impl FrameSender {
+    pub(crate) fn local_generation(&self) -> [u8; 16] {
+        *self
+            .peer_node
+            .local_generation
+            .get_or_init(|| *uuid::Uuid::new_v4().as_bytes())
+    }
+
     #[cfg(test)]
     pub(crate) fn capability_test_sender(
         tx: mpsc::Sender<Frame>,

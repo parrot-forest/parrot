@@ -19,6 +19,12 @@ impl parrot_api::Message for Work {
     type Result = ();
 }
 
+#[derive(serde::Serialize, serde::Deserialize, parrot_api_derive::RemoteMessage)]
+struct Seen(String, String, [u8; 16], u64);
+impl parrot_api::Message for Seen {
+    type Result = ();
+}
+
 #[derive(Debug, Clone)]
 struct Echo(tokio::sync::mpsc::Sender<(u64, Option<Duration>)>);
 #[async_trait::async_trait]
@@ -46,6 +52,16 @@ impl ActorRef for Echo {
         timeout: Option<Duration>,
     ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
         Box::pin(async move {
+            if let Some(call) = msg.downcast_ref::<parrot_remote::ConnectionRequest>() {
+                let value = call.message().downcast_ref::<Work>().unwrap().0;
+                assert!(timeout.is_some() && !call.is_closed());
+                return Ok(Box::new(Seen(
+                    call.peer().into(),
+                    call.path().into(),
+                    call.generation(),
+                    value,
+                )) as BoxedMessage);
+            }
             self.0
                 .try_send((msg.downcast_ref::<Work>().unwrap().0, timeout))
                 .unwrap();
@@ -84,6 +100,53 @@ impl ActorRef for Echo {
 }
 
 struct Peer(Child);
+
+#[tokio::test]
+async fn connection_bound_ask_rejects_replacement_and_preserves_peer_scope() {
+    let new = |name| {
+        RemoteActorSystem::new(
+            RemoteConfig::mem(name),
+            Arc::new(Echo(tokio::sync::mpsc::channel(1).0)),
+        )
+        .unwrap()
+    };
+    let source = new("link-source");
+    source.start().await.unwrap();
+    let target = new("link-target");
+    target.start().await.unwrap();
+    source.connect_mem_pair(&target).await.unwrap();
+    let reference = source.remote_ref("parrot://link-target/echo").unwrap();
+    let old = reference.bind_connection().unwrap();
+    let receive = async |client: &parrot_remote::BoundActorRef, id| {
+        let response = client
+            .ask(Box::new(Work(id)), Duration::from_secs(2))
+            .await
+            .unwrap();
+        let Seen(peer, path, generation, value) = *response.downcast::<Seen>().unwrap();
+        assert_eq!(peer, "link-source");
+        assert_eq!(path, "parrot://link-target/echo");
+        assert_eq!(value, id);
+        generation
+    };
+    let first = receive(&old, 1).await;
+    assert_eq!(first, receive(&old.clone(), 2).await);
+    target.shutdown().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), old.closed())
+        .await
+        .unwrap();
+    let replacement = new("link-target");
+    replacement.start().await.unwrap();
+    source.connect_mem_pair(&replacement).await.unwrap();
+    assert!(old
+        .ask(Box::new(Work(3)), Duration::from_secs(1))
+        .await
+        .is_err());
+    let current = reference.bind_connection().unwrap();
+    assert_ne!(old.generation(), current.generation());
+    assert_ne!(first, receive(&current, 4).await);
+    source.shutdown().await.unwrap();
+    replacement.shutdown().await.unwrap();
+}
 
 impl Drop for Peer {
     fn drop(&mut self) {
@@ -188,6 +251,10 @@ async fn restart_pair(mode: &str) {
             .unwrap();
         let reference =
             cached.get_or_insert_with(|| source.remote_ref("parrot://budget-peer/echo").unwrap());
+        assert!(
+            reference.bind_connection().is_err(),
+            "plaintext TCP cannot bind"
+        );
         let reply = reference
             .ask_with_hop_budget(Box::new(Work(value)), Duration::from_secs(3))
             .await
@@ -270,6 +337,10 @@ async fn ask_budget_negotiates_through_hub_and_charges_destination_lookup() {
     source.connect_mem_pair(&hub).await.unwrap();
     target.connect_mem_pair(&hub).await.unwrap();
     let reference = source.remote_ref("parrot://budget-target/echo").unwrap();
+    assert!(
+        reference.bind_connection().is_err(),
+        "relay cannot impersonate the endpoint"
+    );
     let ttl = Duration::from_secs(3);
     let reply = reference
         .ask_with_hop_budget(Box::new(Work(42)), ttl)

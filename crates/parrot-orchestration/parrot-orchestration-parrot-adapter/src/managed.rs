@@ -333,6 +333,12 @@ pub struct ManagedActorNode {
 }
 
 impl ManagedActorNode {
+    #[cfg(feature = "remote")]
+    pub fn with_stream_window(mut self, window: ActorStreamWindow) -> Self {
+        self.adapter = self.adapter.with_stream_window(window);
+        self
+    }
+
     /// Validate each incremental value before handing it to the consumer.
     pub fn with_stream_value_limits(
         mut self,

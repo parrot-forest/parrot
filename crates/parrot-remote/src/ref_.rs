@@ -151,6 +151,110 @@ impl std::fmt::Debug for RemoteActorRef {
     }
 }
 
+pub(crate) const CONNECTION_KEY: &str = "bin:parrot_remote::ConnectionRequest#v1";
+
+/// A direct authenticated ASK. The receiver assigns the local generation
+/// from its actual driver. The application must authorize the peer and scope.
+pub struct ConnectionRequest {
+    link: FrameSender,
+    path: String,
+    message: BoxedMessage,
+}
+
+impl ConnectionRequest {
+    pub fn peer(&self) -> &str {
+        self.link.node_id()
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Local to this endpoint and different after reconnect.
+    pub fn generation(&self) -> [u8; 16] {
+        self.link.local_generation()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.link.is_closed()
+    }
+
+    pub fn closed(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let link = self.link.clone();
+        async move { link.closed().await }
+    }
+
+    pub fn message(&self) -> &BoxedMessage {
+        &self.message
+    }
+
+    pub fn into_message(self) -> BoxedMessage {
+        self.message
+    }
+
+    pub(crate) fn decode(
+        link: &FrameSender,
+        path: &str,
+        data: &[u8],
+    ) -> Result<BoxedMessage, ErrCode> {
+        let (len, rest) = data
+            .split_first_chunk::<2>()
+            .ok_or(ErrCode::ProtocolViolation)?;
+        let (key, payload) = rest
+            .split_at_checked(usize::from(u16::from_le_bytes(*len)))
+            .ok_or(ErrCode::ProtocolViolation)?;
+        let key = std::str::from_utf8(key).map_err(|_| ErrCode::ProtocolViolation)?;
+        if key.is_empty() || key == CONNECTION_KEY || link.is_closed() {
+            return Err(ErrCode::ProtocolViolation);
+        }
+        let message = CodecRegistry::global().decode_incoming(key, payload)?;
+        Ok(Box::new(Self {
+            link: link.clone(),
+            path: path.to_owned(),
+            message,
+        }))
+    }
+}
+
+/// Direct connection-bound reference for protocols that must renegotiate
+/// on every link replacement. It cannot transparently change routes.
+#[derive(Clone)]
+pub struct BoundActorRef {
+    actor: RemoteActorRef,
+    link: FrameSender,
+}
+
+impl BoundActorRef {
+    pub fn ask(
+        &self,
+        msg: BoxedMessage,
+        timeout: Duration,
+    ) -> BoxedFuture<'_, ActorResult<BoxedMessage>> {
+        self.actor.ask_from(
+            msg,
+            MessageOptions {
+                timeout: Some(timeout),
+                ..Default::default()
+            },
+            tokio::time::Instant::now(),
+            true,
+            Some(&self.link),
+        )
+    }
+
+    pub fn generation(&self) -> [u8; 16] {
+        self.link.local_generation()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.link.is_closed()
+    }
+
+    pub async fn closed(&self) {
+        self.link.closed().await;
+    }
+}
+
 struct ReceiptExpectation<'a> {
     hop_budget: bool,
     dispatch_cid: Option<u64>,
@@ -161,6 +265,29 @@ struct ReceiptExpectation<'a> {
     shadow: bool,
 }
 impl RemoteActorRef {
+    /// Bind to an already connected mTLS or in-process peer. A service
+    /// receives a ConnectionRequest and must explicitly accept its protocol.
+    pub fn bind_connection(&self) -> ActorResult<BoundActorRef> {
+        let link = self.inner.sender_of(&self.node_id).ok_or_else(|| {
+            ErrCode::ConnectionLost.to_actor_error("missing direct connection".into())
+        })?;
+        self.check_peer(&link)?;
+        if link.is_closed()
+            || link.node_id() != self.node_id
+            || !link.ask_budget
+            || self.component.is_some()
+            || crate::ingress::target_node(&self.path) != Some(self.node_id.as_str())
+            || link.authentication() == crate::PeerAuthentication::Unauthenticated
+        {
+            return Err(ErrCode::NotRemotable
+                .to_actor_error("direct authenticated budgeted ASK required".into()));
+        }
+        Ok(BoundActorRef {
+            actor: self.clone(),
+            link,
+        })
+    }
+
     pub(crate) fn same_component_connection(&self, other: &Self) -> bool {
         matches!((&self.inner.nodes[..], &other.inner.nodes[..]),
             ([(_, a, _)], [(_, b, _)]) if a.same_connection(b))
@@ -865,6 +992,7 @@ impl RemoteActorRef {
             },
             tokio::time::Instant::now(),
             true,
+            None,
         )
     }
 
@@ -874,6 +1002,7 @@ impl RemoteActorRef {
         options: MessageOptions,
         started: tokio::time::Instant,
         require_budget: bool,
+        bound: Option<&'a FrameSender>,
     ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
         let mut input = OutboundInput(Some(msg));
         Box::pin(parrot_api::trace::capture(async move {
@@ -883,6 +1012,16 @@ impl RemoteActorRef {
             let deadline = request_deadline(started, options.timeout)?;
             let urgent = options.priority.value() >= 70;
             let (key, payload) = self.encode_outgoing(input.value())?;
+            let (key, payload) = if bound.is_some() {
+                let len = u16::try_from(key.len()).map_err(|_| Self::capability_error("connection key too long"))?;
+                let mut bytes = Vec::with_capacity(2 + key.len() + payload.len());
+                bytes.extend_from_slice(&len.to_le_bytes());
+                bytes.extend_from_slice(key.as_bytes());
+                bytes.extend_from_slice(&payload);
+                (CONNECTION_KEY.to_owned(), bytes.into())
+            } else {
+                (key, payload)
+            };
             // Encoding is synchronous. Once it returns, an exhausted budget
             // must fail before callback allocation or transport admission.
             check_deadline(deadline)?;
@@ -899,6 +1038,9 @@ impl RemoteActorRef {
                     })?;
                 self.check_peer(&sender)?;
                 check_deadline(deadline)?;
+                if bound.is_some_and(|link| link.is_closed() || !link.same_connection(&sender)) {
+                    return Err(ErrCode::ConnectionLost.to_actor_error("bound connection changed".into()));
+                }
                 if require_budget && !sender.ask_budget {
                     return Err(ErrCode::NotRemotable.to_actor_error("ASK budget not negotiated".into()));
                 }
@@ -1005,7 +1147,7 @@ impl ActorRef for RemoteActorRef {
         let mut input = OutboundInput(Some(msg));
         Box::pin(parrot_api::trace::capture(async move {
             actor
-                .ask_from(input.0.take().unwrap(), options, started, false)
+                .ask_from(input.0.take().unwrap(), options, started, false, None)
                 .await
         }))
     }
@@ -1033,7 +1175,7 @@ impl ActorRef for RemoteActorRef {
         msg: BoxedMessage,
         options: MessageOptions,
     ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
-        self.ask_from(msg, options, tokio::time::Instant::now(), false)
+        self.ask_from(msg, options, tokio::time::Instant::now(), false, None)
     }
 
     fn deliver<'a>(&'a self, msg: BoxedMessage) -> BoxedFuture<'a, ActorResult<()>> {

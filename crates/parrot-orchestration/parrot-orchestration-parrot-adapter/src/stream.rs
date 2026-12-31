@@ -8,7 +8,26 @@ use parrot_orchestration_core::ValueLimits;
 use std::num::NonZeroUsize;
 use tokio::sync::{mpsc, oneshot, Mutex};
 
+#[cfg(feature = "remote")]
+pub(super) mod credit;
 pub(super) mod journal;
+
+#[derive(Clone, Eq, PartialEq)]
+struct SessionScope {
+    generation: [u8; 16],
+    endpoint: [u8; 16],
+    path: String,
+    frame_bytes: u32,
+    #[cfg(feature = "remote")]
+    grant: ActorStreamGrant,
+    #[cfg(feature = "remote")]
+    expires_ms: u64,
+}
+
+struct SessionLink {
+    scope: SessionScope,
+    closed: parrot_api::types::BoxedFuture<'static, ()>,
+}
 
 /// The invocation nonce fences late frames and cancellations from another attempt.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -105,6 +124,7 @@ struct Demand {
 }
 
 struct Session {
+    scope: Option<SessionScope>,
     pulls: mpsc::Sender<Demand>,
     credit: Arc<tokio::sync::Semaphore>,
     cancel: CancellationHandle,
@@ -163,6 +183,19 @@ impl ActorStreamServer {
     where
         S: Stream<Item = ActorStreamItem> + Send + 'static,
     {
+        self.handle_scoped(command, open, None).await
+    }
+
+    async fn handle_scoped<S>(
+        &self,
+        command: ActorStreamCommand,
+        open: impl FnOnce(ActorNodeRequest) -> S + Send + 'static,
+        link: Option<SessionLink>,
+    ) -> ActorStreamFrame
+    where
+        S: Stream<Item = ActorStreamItem> + Send + 'static,
+    {
+        let scope = link.as_ref().map(|link| link.scope.clone());
         let (id, sequence, request) = match command {
             ActorStreamCommand::Open { nonce, request } => {
                 let limit = CallDeadline::for_request(&request, self.max_lifetime);
@@ -174,7 +207,13 @@ impl ActorStreamServer {
             }
             ActorStreamCommand::Next { id, sequence } => (id, sequence, None),
             ActorStreamCommand::Cancel { id } => {
-                if let Some(session) = self.sessions.lock().await.get(&id) {
+                if let Some(session) = self
+                    .sessions
+                    .lock()
+                    .await
+                    .get(&id)
+                    .filter(|s| s.scope == scope)
+                {
                     session.cancel.cancel();
                 }
                 return ActorStreamFrame {
@@ -213,6 +252,7 @@ impl ActorStreamServer {
                 sessions.insert(
                     id.clone(),
                     Session {
+                        scope: scope.clone(),
                         pulls,
                         credit: Arc::new(tokio::sync::Semaphore::new(1)),
                         cancel: cancel.clone(),
@@ -221,7 +261,15 @@ impl ActorStreamServer {
                 let owner = Arc::downgrade(&self.sessions);
                 let key = id.clone();
                 let journal = self.journal.clone();
-                let value_limits = self.value_limits;
+                let value_limits = match scope.as_ref() {
+                    Some(scope) => {
+                        let mut limits = self.value_limits.unwrap_or_default();
+                        limits.max_encoded_bytes =
+                            limits.max_encoded_bytes.min(scope.frame_bytes as usize);
+                        Some(limits)
+                    }
+                    None => self.value_limits,
+                };
                 request.deadline_unix_ms = Some(expires);
                 tokio::spawn(async move {
                     let stopped = || cancel.is_cancelled() || limit.expired();
@@ -338,6 +386,12 @@ impl ActorStreamServer {
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => {},
+                        _ = async {
+                            match link {
+                                Some(link) => link.closed.await,
+                                None => std::future::pending().await,
+                            }
+                        } => {},
                         _ = limit.wait(futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(run))) => {},
                     }
                     if let Some(sessions) = owner.upgrade() {
@@ -345,7 +399,7 @@ impl ActorStreamServer {
                     }
                 });
             }
-            let Some(session) = sessions.get(&id) else {
+            let Some(session) = sessions.get(&id).filter(|s| s.scope == scope) else {
                 return frame(FrameBody::Unknown("missing stream session".into()));
             };
             // A queue slot becomes available as soon as the worker receives
@@ -416,6 +470,8 @@ impl StreamSink for ChannelStreamSink {
 }
 
 struct Cleanup {
+    #[cfg(feature = "remote")]
+    negotiated: Option<Arc<credit::Negotiated>>,
     actor: BoxedActorRef,
     sink: Arc<dyn StreamSink>,
     id: ActorStreamId,
@@ -423,9 +479,17 @@ struct Cleanup {
 
 impl Cleanup {
     async fn cancel(self) {
-        let cancel = self
-            .actor
-            .deliver(Box::new(ActorStreamCommand::Cancel { id: self.id }));
+        let cancel = async {
+            #[cfg(feature = "remote")]
+            if let Some(binding) = self.negotiated {
+                binding.cancel().await;
+                return;
+            }
+            let _ = self
+                .actor
+                .deliver(Box::new(ActorStreamCommand::Cancel { id: self.id }))
+                .await;
+        };
         let cleanup =
             futures::future::join(cancel, self.sink.cancel("incremental stream interrupted"));
         let _ = tokio::time::timeout(Duration::from_millis(50), cleanup).await;
@@ -544,6 +608,7 @@ impl ActorNodeAdapter {
         cancellation: &CancellationHandle,
         nonce: [u8; 16],
         limit: CallDeadline,
+        #[cfg(feature = "remote")] negotiated: Option<Arc<credit::Negotiated>>,
     ) -> Result<NodeOutcome, NodeError> {
         let id = ActorStreamId::new(&request, nonce);
         let unknown = |reason: String| {
@@ -559,12 +624,24 @@ impl ActorNodeAdapter {
             return Err(NodeError::Cancelled);
         }
         let mut sink = self.checked_stream_sink(factory(&id));
+        #[cfg(feature = "remote")]
+        if let Some(binding) = &negotiated {
+            sink = Arc::new(CheckedSink {
+                inner: sink,
+                limits: ValueLimits {
+                    max_encoded_bytes: binding.frame_bytes() as usize,
+                    ..Default::default()
+                },
+            });
+        }
         if let Some(subscription) = &self.durable {
             sink = subscription
                 .subscribe(&id, sink)
                 .map_err(|e| NodeError::NonRetryable(e.to_string()))?;
         }
         let mut guard = Guard(Some(Cleanup {
+            #[cfg(feature = "remote")]
+            negotiated: negotiated.clone(),
             actor: self.actor.clone_boxed(),
             sink: sink.clone(),
             id: id.clone(),
@@ -583,7 +660,26 @@ impl ActorNodeAdapter {
                 if left.is_zero() {
                     return unknown("stream deadline elapsed".into());
                 }
-                let reply = match self.pull_stream(command, left).await {
+                #[cfg(feature = "remote")]
+                let _permits = match &negotiated {
+                    Some(binding) => match binding.reserve().await {
+                        Ok(permits) => Some(permits),
+                        Err(e) => return unknown(e.to_string()),
+                    },
+                    None => None,
+                };
+                let left = limit.remaining().unwrap_or_default();
+                if left.is_zero() {
+                    return unknown("stream credit deadline elapsed".into());
+                }
+                let pull = async {
+                    #[cfg(feature = "remote")]
+                    if let Some(binding) = &negotiated {
+                        return binding.pull(command, left).await;
+                    }
+                    self.pull_stream(command, left).await
+                };
+                let reply = match pull.await {
                     Ok(reply) => reply,
                     Err(error)
                         if sequence == 0
@@ -661,6 +757,13 @@ impl ActorNodeAdapter {
         let result = tokio::select! {
             biased;
             _ = cancellation.cancelled() => Err(NodeError::Cancelled),
+            _ = async {
+                #[cfg(feature = "remote")]
+                if let Some(binding) = &negotiated {
+                    return binding.closed().await;
+                }
+                std::future::pending::<()>().await
+            } => unknown("stream connection closed".into()),
             result = limit.wait(run) => result.unwrap_or_else(|| unknown("stream delivery or backpressure timed out".into())),
         };
         if !matches!(result, Ok(NodeOutcome::Completed { .. })) {

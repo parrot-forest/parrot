@@ -69,7 +69,7 @@ pub use frame::{golden_vectors, Frame, FrameError, FrameHeader, GoldenVector};
 pub use handshake::{negotiate_caps, HandshakeAckBody, HandshakeBody, TopologyRole};
 pub use ingress::{LocalLookup, RelayMetrics, DEAD_TELL_DROPPED};
 pub use node::{NodeAddr, NodeEndpoint, NodeId, NodeState, NodeStatus, NodeTable};
-pub use ref_::{RemoteActorRef, RemoteInner};
+pub use ref_::{BoundActorRef, ConnectionRequest, RemoteActorRef, RemoteInner};
 pub use registry::{CallbackRegistry, ReplyPayload};
 pub use system::prefix_routes::MAX_ROUTE_PREFIXES;
 pub use system::{RemoteActorSystem, RemoteConfig, RemoteGatewayImpl};

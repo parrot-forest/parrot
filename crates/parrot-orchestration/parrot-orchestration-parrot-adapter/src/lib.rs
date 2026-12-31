@@ -32,6 +32,8 @@ pub use managed::{
 pub use profile::DedicatedActorConfig;
 pub use trace::trace_execution;
 mod stream;
+#[cfg(feature = "remote")]
+pub use stream::credit::{ActorStreamEndpoint, ActorStreamGrant, ActorStreamWindow};
 mod tell;
 pub use stream::journal::{
     ActorStreamJournal, ActorStreamManifest, ActorStreamOutcome, ActorStreamProgress,
@@ -538,6 +540,8 @@ impl ReceiptSource {
 }
 
 pub struct ActorNodeAdapter {
+    #[cfg(feature = "remote")]
+    receive_window: Option<ActorStreamWindow>,
     stream_value_limits: Option<parrot_orchestration_core::ValueLimits>,
     #[cfg(feature = "remote")]
     stream_hop_budget: bool,
@@ -555,6 +559,8 @@ pub struct ActorNodeAdapter {
 impl Clone for ActorNodeAdapter {
     fn clone(&self) -> Self {
         Self {
+            #[cfg(feature = "remote")]
+            receive_window: self.receive_window.clone(),
             stream_value_limits: self.stream_value_limits,
             #[cfg(feature = "remote")]
             stream_hop_budget: self.stream_hop_budget,
@@ -574,6 +580,8 @@ impl Clone for ActorNodeAdapter {
 impl ActorNodeAdapter {
     pub fn new(actor: BoxedActorRef) -> Self {
         Self {
+            #[cfg(feature = "remote")]
+            receive_window: None,
             stream_value_limits: None,
             #[cfg(feature = "remote")]
             stream_hop_budget: false,
@@ -945,10 +953,25 @@ impl ActorNodeAdapter {
                 reason: "actor request deadline expired before mailbox admission".into(),
             });
         }
-        let nonce = self
-            .incremental
-            .as_ref()
-            .map(|_| *parrot_api::message::MessageId::new_v4().as_bytes());
+        #[cfg(feature = "remote")]
+        let negotiated = match &self.receive_window {
+            Some(window) => {
+                let probe = self.negotiate_stream(window, &context, &operation_id, limit);
+                Some(tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return Err(NodeError::Cancelled),
+                    result = limit.wait(Box::pin(probe)) => result.ok_or_else(||NodeError::Failed("stream negotiation timed out".into()))??,
+                })
+            }
+            None => None,
+        };
+        let nonce = self.incremental.as_ref().map(|_| {
+            #[cfg(feature = "remote")]
+            if let Some(binding) = &negotiated {
+                return binding.nonce();
+            }
+            *parrot_api::message::MessageId::new_v4().as_bytes()
+        });
         if let Some(subscription) = &self.durable {
             let uncertain = || {
                 Ok(NodeOutcome::Unknown {
@@ -1021,7 +1044,15 @@ impl ActorNodeAdapter {
         }
         if let (Some(factory), Some(nonce)) = (&self.incremental, nonce) {
             return self
-                .run_stream(request, factory.as_ref(), cancellation, nonce, limit)
+                .run_stream(
+                    request,
+                    factory.as_ref(),
+                    cancellation,
+                    nonce,
+                    limit,
+                    #[cfg(feature = "remote")]
+                    negotiated,
+                )
                 .await;
         }
         let mut offered = None;

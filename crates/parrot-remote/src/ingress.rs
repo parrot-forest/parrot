@@ -2307,6 +2307,28 @@ impl Ingress {
             ));
             return;
         }
+        let connection_request = frame.type_key == crate::ref_::CONNECTION_KEY;
+        if connection_request
+            && (budget.is_none()
+                || frame.header.frame_type != frame_type::ASK
+                || frame.header.hop_count != 0
+                || frame.header.flags & crate::frame::flags::ACTOR_ORIGIN != 0
+                || back.authentication() == crate::PeerAuthentication::Unauthenticated
+                || self.is_remote_target(&frame.path)
+                || target_node(&frame.path).is_none()
+                || self
+                    .local
+                    .forwarding_target(local_path(&frame.path))
+                    .is_some())
+        {
+            back.send_reply(Frame::reply_err(
+                frame.header.correlation_id,
+                &frame.path,
+                ErrCode::Forbidden,
+                "direct authenticated ASK required",
+            ));
+            return;
+        }
         let mut source_mirror = None;
         if shadow {
             let path = local_path(&frame.path);
@@ -2330,7 +2352,7 @@ impl Ingress {
                 ));
                 return;
             }
-        } else if !bound {
+        } else if !bound && !connection_request {
             source_mirror = self.prepare_application(&mut frame, true);
         }
         let cid = frame.header.correlation_id;
@@ -2489,7 +2511,13 @@ impl Ingress {
         let pinned = self
             .pin_mirror_source(source_mirror.as_ref(), &frame, None, &cleanup)
             .await;
-        let decoded = match cleanup.call(|| CodecRegistry::global().decode_incoming(key, data)) {
+        let decoded = match cleanup.call(|| {
+            if connection_request {
+                crate::ref_::ConnectionRequest::decode(back, &frame.path, data)
+            } else {
+                CodecRegistry::global().decode_incoming(key, data)
+            }
+        }) {
             Ok(Ok(message)) => message,
             outcome => {
                 let (code, detail) = match outcome {

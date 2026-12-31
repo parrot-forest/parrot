@@ -25,6 +25,8 @@ use std::time::Duration;
 use tokio::sync::Notify;
 #[path = "remote/attempt.rs"]
 mod attempt;
+#[path = "remote/window.rs"]
+mod window;
 
 struct Gateway(parrot_remote::RemoteGatewayImpl);
 impl parrot::system::RemoteGateway for Gateway {
@@ -38,6 +40,7 @@ impl parrot::system::RemoteGateway for Gateway {
 
 #[derive(Clone)]
 struct Service {
+    window: Option<window::Handler>,
     budgets: Arc<std::sync::Mutex<Vec<Option<Duration>>>>,
     attempts: Option<attempt::Endpoint>,
     calls: Arc<AtomicUsize>,
@@ -54,6 +57,7 @@ impl std::fmt::Debug for Service {
 impl Service {
     fn new(calls: Arc<AtomicUsize>, polls: Arc<AtomicUsize>) -> Self {
         Self {
+            window: None,
             budgets: Default::default(),
             attempts: None,
             calls,
@@ -123,6 +127,9 @@ impl ActorRef for Service {
 
     fn send<'a>(&'a self, message: BoxedMessage) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
         Box::pin(async move {
+            if let Some(handler) = &self.window {
+                return handler.respond(message).await;
+            }
             if let Some(endpoint) = &self.attempts {
                 return endpoint.respond(message).await;
             }
