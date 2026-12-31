@@ -26,6 +26,23 @@ encoding 使用 ENCODING。设置 request_id、租户、应用、消息类型、
 
 **不要新用** compatibility 下的 SchemeDatum 和 InlineSchemeHost。JSON 只作显式投影。不要按请求创建 OS 线程与 Tokio Runtime。同步阻塞宿主需要隔离，协作式切片无法抢占任意阻塞操作。
 
-Scheme actor 的 `actor-spawn` 也不是开放式代码执行入口。生产宿主应通过 `ActorControls::grant_spawn` 预先绑定脚本、路径、能力和父级权限，调用时必须匹配已批准的脚本字节。每个授权只允许一次活动实例，重复创建和并发竞争返回明确错误，owner 撤销时会停止受管子 actor。没有显式 control host、脚本不匹配或目标不属于当前 owner 时，控制命令保持拒绝。阻塞调用隔离、缓存预算和多租户撤权仍属于分布式 D08 的未完成验收范围。
+生产宿主通过 `ActorControls::grant_spawn` 预先绑定脚本、路径、能力和父级权限，调用时必须匹配已批准的脚本字节。每个授权只允许一次活动实例，重复创建和并发竞争返回明确错误，owner 撤销时会停止受管子 actor。没有显式 control host、脚本不匹配或目标不属于当前 owner 时，控制命令保持拒绝。
+
+## 限制宿主资源
+
+**实验慎用**。每个租户的每代授权单独构建 Host。以下配置最多保留 32 个编译结果，所代表的源码合计不超过 1 MiB。
+
+```rust
+use parrot_scheme::{HostOptions, Registry};
+
+let options = HostOptions { cache_capacity: 32, ..Default::default() };
+let host = Registry::new().for_tenant_with_cache_budget("tenant-a", options, 1 << 20)?;
+let usage = host.compiled_cache_usage();
+assert_eq!(usage.max_source_bytes, 1 << 20);
+```
+
+默认共享模板模式每个宿主保留至多 256 项、16 MiB。按程序名、源码、附加库名和库源码的 UTF-8 字节计量。条目数或字节预算为零时禁用保留。超过缓存预算的合法程序可执行但不留存。单次编译还受 `limits.source_bytes` 限制，超限直接拒绝。观察 `usage.stats.evictions` 和 `usage.source_bytes` 调整配额。原生编译对象的实际堆占用需要独立测量。
+
+远程求值用 `ParrotEvalService::with_cache_budget(config, bytes)`，从请求进入开始计时。同步阻塞操作用 `Registry::blocking_function`，等待工作线程期间到期的回调不会启动。已经运行的回调占用配额直到退出，不能强制中止。收到 `OutcomeUnknown` 要先查账。撤权并等待本代任务退出用 `Host::cancel_and_wait`。本机验证见[资源边界测试](../../interop/scheme/tests/resource_limits.rs)，跨主机撤权仍待验证。
 
 [独立消费者](../../integration/parrot-scheme-rust-orchestration/README.md) · [原生示例](../../interop/scheme/examples/README.md) · [帧实现](../../crates/parrot-orchestration/parrot-orchestration-scheme-api/src/wire.rs)
