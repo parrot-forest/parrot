@@ -46,3 +46,15 @@ Scheme 执行使用 `parrot_scheme::Datum` 作为原生值，`parrot-orchestrati
 纯内存值、Schema 注册和媒体引用的边界测试属于 Core 的可验证契约。实际对象存储、转码、病毒扫描和跨租户媒体授权不由 Core 自动提供。需要这些能力时注入 `MediaStore` 或应用服务，并把读取回执和失败原因记录到业务审计中。
 
 [值模型源码](../../crates/parrot-orchestration/parrot-orchestration-core/src/value.rs) · [Schema 源码](../../crates/parrot-orchestration/parrot-orchestration-core/src/schema.rs) · [Schema 注册表](../../crates/parrot-orchestration/parrot-orchestration-core/src/schema_registry.rs) · [Scheme 投影](../../crates/parrot-orchestration/parrot-orchestration-scheme-adapter/src/native.rs)
+
+## 媒体值的选择
+
+小文本和小字节可以内嵌。图片、音频、视频和大文件应使用 MediaReference。引用包含媒体类型、资源身份、大小摘要和有效期。真正读取时重新校验租户、能力、格式和字节预算。
+
+## Schema 和媒体
+
+Schema 不仅检查字段，还应检查媒体类型、最大字节、尺寸、时长和来源。ProviderCapabilities 决定供应商能否接收某种媒体，不代表它能输出同类媒体。
+
+## 恢复
+
+媒体引用在等待和恢复期间可能过期。过期应进入补件或人工路径，不把媒体替换为空值。转码、抽帧和 OCR 作为独立节点，保存源媒体摘要和处理参数。

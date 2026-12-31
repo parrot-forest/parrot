@@ -29,4 +29,16 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 
 故障注入必须保存原始日志、退出码、平台、候选提交和报告摘要。修复后生成新的报告，不覆盖失败原件。长稳、真实 PostgreSQL、真实企业 RPC、原生 Windows 和公开 registry 是额外门禁，当前手册不会把本地替身测试标成它们的通过证据。
 
-[总体验收计划](../../docs/DEV_README.md) · [功能门禁](../../docs/API-FUNCTIONAL-GATES.md) · [外部消费者](../../integration/parrot-actor-orchestration/README.md) · [项目进度](../../docs/progress/PROJECT_TODO.html)
+[外部消费者](../../integration/parrot-actor-orchestration/README.md) · [发布说明](release.md) · [生命周期诊断](lifecycle.md)
+
+## 测试层次
+
+Core 测试值、Schema 和图。Runtime 测试调度、预算、取消、Join 和恢复。Durable 测试 CAS、fencing、Timer、Outbox、游标和幂等。Actor、Provider、MCP、Workflow、Decision、FSM 和 Scheme 各自测试适配器，再用场景测试组合。
+
+## 故障窗口
+
+明确测试派发前、接收后、业务完成后、检查点提交前和提交后回复丢失。sleep 不能证明命中了窗口，应使用测试 hook、网络代理或数据库锁。
+
+## 验收结果
+
+通过、失败、环境阻塞和已实现待验证分别记录。跨平台、真实 PostgreSQL、企业 RPC、原生 Windows 和 registry 发布不能用本地内存替代。

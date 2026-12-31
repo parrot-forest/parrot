@@ -38,6 +38,6 @@
 
 ## 与仓库其他文档的关系
 
-本目录提供循序渐进的用户教程。配套的 [Websearch 说明](../../../apps/websearch/README.md)、[源码架构说明](../../../apps/websearch/docs/ARCHITECTURE.md)、[能力使用说明](../../../apps/websearch/docs/PARROT_USAGE.md) 和 [运维说明](../../../apps/websearch/docs/OPERATIONS.md) 已按当前源码统一核对。源码是行为定义的唯一依据；实际组件地址和端口取本次部署回执，文档不将示意名称当作固定实例地址。
+本目录提供循序渐进的用户教程。配套的 WebSearch 源码、配置和启动脚本已经按当前源码统一核对。源码是行为定义的唯一依据；实际组件地址和端口取本次部署回执，文档不将示意名称当作固定实例地址。
 
 学习框架整体结构可继续阅读[仓库 README](../../../README.md)。Websearch 只演示其实际使用的能力，不能据此推断所有引擎、协议、集群能力都已经经过同等验证。

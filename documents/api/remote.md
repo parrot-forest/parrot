@@ -25,7 +25,7 @@ let remote = source.remote_ref("parrot://target.test/target")?;
 | 要求远端确认 | RemoteActorRef::deliver_with_ack | 明确确认点，确认丢失不等于业务失败 |
 | 有序大结果 | [增量流适配](adapters.md) | 按块预算处理，追踪连续已消费序号 |
 
-Wire 1.0 的帧版本、路由和业务消息版本各自演进。`Frame::try_route_hint` 对过长输入返回错误。两端用相同编码、type key 和固定向量测试。连接恢复后重新核验对端能力与授权。按 [Wire 契约](../../docs/WIRE_INTEROP_CONTRACT.md) 检查方向、帧长和协议限制。
+Wire 1.0 的帧版本、路由和业务消息版本各自演进。`Frame::try_route_hint` 对过长输入返回错误。两端用相同编码、type key 和固定向量测试。连接恢复后重新核验对端能力与授权。按 [Wire 测试](testing.md) 检查方向、帧长和协议限制。
 
 ## 调用端期限
 
@@ -70,7 +70,7 @@ pending.await?;
 | 有序会话 | 会话建立、刷新和再次尝试共用一个截止点。接收端等待和目标查找继续扣时 | 取决于会话。即使确认接收队列已接纳，也可能在业务执行前过期 |
 | 完成回执 | 使用上节的 TLV 27，等待处理器返回 | 收到了远端处理成功的确认。持久化仍由业务约定 |
 
-三种逐跳预算均不覆盖批量、持久消息或控制帧。相对预算不能精确扣除网络在途时间，已开始的操作可能继续执行。见[协议细节](../../docs/WIRE_INTEROP_CONTRACT.md#relative-one-way-tell-budget)及[三节点内存场景](../../crates/parrot-remote/tests/ask_budget.rs)。
+三种逐跳预算均不覆盖批量、持久消息或控制帧。相对预算不能精确扣除网络在途时间，已开始的操作可能继续执行。见[测试与验收](testing.md)及[三节点内存场景](../../crates/parrot-remote/tests/ask_budget.rs)。
 
 ### 重启与有序会话
 
@@ -94,3 +94,19 @@ cargo test --locked -p parrot-orchestration-parrot-adapter --features remote --t
 ```
 
 [远程测试](../../crates/parrot-orchestration/parrot-orchestration-parrot-adapter/tests/remote.rs) 展示内存、TCP、QUIC 和临时 CA 下的 mTLS 流程。临时证书用例无法证明目标环境 CA 管理与轮换策略。
+
+## RemoteActorRef 的完成含义
+
+Ask 等待类型化回复。普通 tell 只等待发送接纳。deliver_with_ack 等待约定的完成回执。不同方法的成功语义不相同，应用 API 要明确向用户解释。
+
+## Wire 和期限
+
+Wire 帧版本、路由提示、业务消息版本和 hop budget 分开演进。每一跳扣减同一个绝对期限。中继不支持所需能力时拒绝，而不是静默降级。
+
+## 远程 Unknown
+
+连接超时、回复丢失或远端重启都可能产生 Unknown。保留 request_id 和 operation_id，使用远端的 receipt 或业务查询确认。远程引用重连后重新检查能力、授权和目标版本。
+
+## 关闭与会话
+
+Ordered session 关闭时停止新发送，等待必要回执，再释放会话。接收端重启要使用持久身份和独占目录。仅仅同名重新上线不能证明旧会话已退役。

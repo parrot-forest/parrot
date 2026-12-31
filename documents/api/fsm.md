@@ -62,3 +62,19 @@ let builder = StateMachine::builder::<OrderState>("order-flow")
 Actor 投影由 parrot-fsm-actor 负责。图节点用 `FsmNode::new(backend)` 注入 `Arc<dyn FsmBackend>`。实现 execute、按需提供 reconcile 和时态查询。持久化场景需核对状态版本、转移回执与外部效果。对账前不要重放不可逆动作。`FsmRequest`、`DynEngineBackend`、文件布局和跨进程投影宜留在适配边界。
 
 Scheme 入口复用 `parrot-fsm-scheme` 的 SchemeFsmLoader、SchemeFsmHost 与处理器绑定。[进程内消费者](../../integration/parrot-fsm-orchestration/README.md) · [跨进程消费者](../../integration/parrot-fsm-process-orchestration/README.md)
+
+## 先决定 FSM 是否独立
+
+如果业务只需要验证状态转移，直接使用 FSM。若业务需要把状态、概率或时序作为规则输入，再通过 Decision adapter 接入。不要为了使用 Decision 的解释能力而把所有状态机强制放进决策引擎。
+
+## 定义状态和事件
+
+状态集合、事件集合、guard、action、默认事件策略和 definition_version 组成机器定义。实例保存 machine_id、definition_version、instance_id、current_state 和最后事件序号。非法事件要明确拒绝、保持状态或进入错误状态。
+
+## 确定性与概率
+
+确定性 transition 不调用随机源。Distribution、Belief 和 Simulate 显式使用 seed、samples 和预算。概率结果是估计，不是已经发生的业务事实。Decision 使用概率时保存 replay_digest。
+
+## Action 与恢复
+
+状态写入和外部 action 最好分成 intent、dispatch、receipt、settlement 四步。Action 未知时进入等待查证，不重新计算另一条 transition。Actor、Scheme 和 Workflow 都应沿用相同 operation_id。

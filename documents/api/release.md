@@ -24,4 +24,16 @@ python3 scripts/check_r5_release_gates.py --root .
 | 实验 / 慎用 | 远程、生产 Durable、真实 Provider、MCP 跨机、动态组件 | 目标平台和服务的独立证据 |
 | 不要新用 | deprecated、compatibility、测试专用和内部存储布局 | 使用替代门面迁移 |
 
-[API 分级](README.md) · [包矩阵](../../docs/API-PACKAGE-MATRIX.md) · [发布门禁](../../docs/R5-RELEASE-GATES.md) · [发布脚本](../../scripts/release_orchestration.py)
+[API 分级](README.md) · [测试与验收](testing.md) · [发布脚本](../../scripts/release_orchestration.py)
+
+## 发布前的消费者
+
+从归档制品创建最小消费者，验证公开路径、feature、许可证、锁文件和运行结果。不能只在 workspace 内编译，因为 workspace 可能提供额外路径依赖和 feature。
+
+## 版本策略
+
+补丁版本仍要复验错误、枚举和默认行为。次版本升级检查结构体字段、序列化和存量数据。涉及 wire、检查点、operation_id 或 Scheme Datum 的变化要有迁移和回滚方案。
+
+## 发布与回滚
+
+先发布可读旧数据的新版本，再切换新写入。灰度观察 Unknown、Fenced、Conflict、预算拒绝和延迟。回滚前停止新版本领取，清点未决操作，确认旧程序不会重复派发。

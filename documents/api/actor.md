@@ -85,4 +85,24 @@ cargo run --manifest-path first-counter/Cargo.toml
 
 已有 `Message` 与 `TypedReceive` 的实现可以沿用原协议。为每条消息声明其关联结果，使用 `ref_for` 缩小可发送的类型集合。已有动态接收器继续通过 `ActorRefExt::ask` 和 `tell` 调用，运行时需额外处理类型不符。仅确实需要动态接线时才转换成擦除引用，转换后复核请求期限。
 
-[手工与派生版本](../../docs/COUNTER-OPTIONS.md) · [方法宏限制](../../docs/ACTOR-METHODS.md) · [完整 API 示例](../../crates/parrot/examples/api_showcase.rs)
+[完整 API 示例](../../crates/parrot/examples/api_showcase.rs) · [生命周期诊断](lifecycle.md) · [测试与验收](testing.md)
+
+## 什么时候用 ask、tell 和 stream
+
+Ask 适合需要一个类型化结果的请求。Tell 适合只需要把命令交给目标的请求。Stream 适合结果天然分段、接收方可以逐块处理的请求。选择模式时先定义业务完成条件，而不是看方法名。
+
+Ask 超时后可能已经执行。Tell 的 accepted 只代表接纳。Stream 没有终帧时不能自动完成。三种模式都需要稳定 request_id，涉及外部写入时还需要 operation_id。
+
+## 消息类型的设计
+
+消息结构包含业务字段、版本和幂等身份。不要把 tenant 或权限放在用户可修改的正文中。Actor adapter 从受信调用上下文注入这些字段，并在接收端再次核对。
+
+回复类型也要版本化。旧客户端收到新字段时可以忽略可选字段，但不能把未知的关键字段当成默认值继续执行。
+
+## 关闭和重启
+
+正常关闭先停止新消息，再等待需要完成的 Ask、Tell receipt 和 Stream 终帧。被强制中断的请求进入可查证状态。Actor 重启后从 Journal 或业务账本恢复，不从最后一条内存消息猜测状态。
+
+## 最小验收
+
+测试参数错误、邮箱满、目标重启、Ask 回复丢失、Tell accepted 后退出、Stream 缺块和取消竞态。每个测试都检查业务副作用次数。

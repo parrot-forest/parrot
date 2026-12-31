@@ -20,4 +20,22 @@
 
 共享运行时的注册表按 `tenant_id`、`application_id` 和 `runtime_id` 隔离。借用方只能取消和关闭自己提交的工作。专用实例由创建方负责健康探测、排空、停止和升级。适配器不应持有宿主的全局关闭句柄。
 
-[运行时共享设计](../../docs/PARROT_ORCHESTRATION_ARCHITECTURE.md) · [分布式实施计划](../../docs/PARROT_DISTRIBUTED_IMPLEMENTATION_PLAN.md) · [分片配置](../api/sharding.md)
+[分片配置](../api/sharding.md) · [架构边界](boundaries.md) · [请求执行](execution.md)
+
+## 从 Local 到 Durable 的升级路径
+
+Local 档位用内存图和内存事件验证业务逻辑。Connected 档位加入 Actor、Remote、Directory 和 Wire，验证跨进程的身份、期限和回执。Durable 档位加入检查点、Timer、Outbox、租约和外部账本，验证重启和接管。
+
+升级时一次只增加一个变量。先保持节点逻辑不变，只替换存储。再保持存储不变，只接入远程 Actor。最后加入模型、工具或 Scheme。这样出现问题时能定位是哪条边界引入了变化。
+
+## 容量模型
+
+容量至少拆成运行数量、活动步骤、并行宽度、消息字节、媒体字节、Provider token、MCP 调用、Actor mailbox、Outbox 积压、Timer 数量和 EventStore 增长。一个“最大并发”参数无法覆盖这些资源。
+
+每个租户和应用都有自己的额度。共享 Runtime 还要有全局上限，避免多个租户同时把宿主打满。预算拒绝应在接纳阶段发生，并说明具体维度。
+
+## 扩容和缩容
+
+扩容前先确认瓶颈是 CPU、队列、数据库、外部服务还是锁冲突。只增加 Worker 可能放大 CAS 冲突和下游限流。缩容先停止 claim，再等待已领取操作结算或进入 Unknown。
+
+部署期间保留旧版本的恢复路径。新 Worker 不应领取旧版本无法理解的图或检查点。

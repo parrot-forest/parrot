@@ -21,3 +21,23 @@
 ## 对照实际系统
 
 [WebSearch 拓扑](../cases/websearch/03-websearch-architecture.md) 展示 Rust 装配与多语言处理器的分工。[应用装配](../api/host.md) 和[跨语言](../api/interop.md) 说明哪些职责可以复用。新增业务模型和业务专用协议应留在应用仓。
+
+## 新应用的扩展流程
+
+新增应用先写领域模型，再决定哪些动作需要成为节点。只把跨应用共享的字段放进 Core。应用专属属性留在自己的 NodeSpec、配置或 registry 中。
+
+应用实现 NodeExecutor 时要提供输入输出 Schema、能力声明、预算消耗、副作用分类、取消和恢复策略。只实现 execute 而没有 resolution_proof 的外部写节点，应被标记为无法安全恢复。
+
+## 组合根的职责
+
+组合根负责创建 Runtime、注册执行器、选择存储、绑定 Actor、装配 Provider、安装 MCP 工具和建立 Scheme host。业务节点不在执行过程中动态修改这些注册表。
+
+启动流程推荐是：加载配置、校验版本清单、创建基础 runtime、安装应用 registry、执行能力探测、打开 Durable、恢复未完成运行、最后开放新请求。关闭按相反顺序执行。
+
+## 扩展的测试合同
+
+每个扩展都要有纯内存测试、真实适配器测试、恢复测试、边界测试和独立消费者测试。扩展不能只提供成功路径。至少要测试未派发、已派发未知、重复回执、取消竞态和版本不匹配。
+
+## Scheme 扩展
+
+Scheme 适配必须复用原生 Datum、HostReference、CapabilityRegistry、PendingToken 和 resident runtime。JSON 只作为明确的 projection。新的 Scheme 组件不能再定义第二套值系统或第二个 capability registry。

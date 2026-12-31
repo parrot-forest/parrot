@@ -27,4 +27,34 @@
 
 对上层图，节点返回 Waiting 后要保存等待原因，返回 Unknown 后要保存操作号。并行 Join 等待所有必需输入，合并顺序应由图显式决定。切勿用任务完成先后决定非交换的业务更新。
 
-[首个 Actor](../api/actor.md) · [请求事件](../../docs/REQUEST-EVENTS.md) · [线程与并发](../../docs/ACTOR-CONCURRENCY.md) · [期限实现](../../crates/parrot-orchestration/parrot-orchestration-parrot-adapter/src/deadline.rs)
+[首个 Actor](../api/actor.md) · [线程与并发](../api/testing.md) · [期限实现](../../crates/parrot-orchestration/parrot-orchestration-parrot-adapter/src/deadline.rs)
+
+## 请求如何跨越边界
+
+请求执行可以分成接纳、派发、执行、结算四个阶段。接纳回答“系统愿不愿意接这个请求”，派发回答“工作是否交给了执行者”，执行回答“业务代码是否运行”，结算回答“结果是否安全地写回”。
+
+这四个阶段分别可能失败。接纳失败通常没有业务副作用。派发后断开可能已经有副作用。执行成功但结算失败需要通过 operation_id 查账。结算成功但响应丢失只需要重新读取，不应重新执行业务。
+
+## 节点执行上下文
+
+NodeContext 是节点唯一可信的运行上下文。它包含租户、应用、运行、流程版本、节点、尝试、输入、状态、预算、能力、deadline 和 trace。节点不应该从环境变量或全局 singleton 获取这些信息。
+
+外部客户端需要 deadline 时，取 context 中的绝对截止点或剩余时间。客户端不能延长父 deadline。需要子超时的节点可以更早结束，但不能把一个已经过期的请求交给下游。
+
+## 调度 profile
+
+Inline 适合短小纯函数。TokioTask 适合异步但可传输的工作。ParrotActor 适合需要 Actor 生命周期、邮箱和监督的节点。DedicatedActorRuntime 适合资源或故障域必须独立的应用。
+
+ExecutionProfile 只是部署意图，不会自动创建对应的 runtime。启动时要检查 dispatcher 是否真正提供了所选 profile。缺少能力应在接纳阶段拒绝，而不是在节点执行到一半才报错。
+
+## Join 和顺序
+
+并行节点完成顺序由调度器决定，业务归约顺序由图定义决定。Join 需要保存来源节点、输入摘要和选择策略。恢复时不能仅凭“收到两个结果”判断是哪两个分支。
+
+非交换操作必须显式排序。例如余额变更、库存预留和补偿动作不能用线程完成顺序合并。若应用确实允许任意顺序，仍建议把最终顺序记录进事件，方便重放。
+
+## 取消竞态
+
+取消命令可能在节点接纳前到达，也可能在外部请求已经发出后到达。Runtime 停止等待并保存取消意图，但不能假设外部服务已经停止。已经派发的操作走查询或补偿路径。
+
+取消与完成同时发生时，按 revision 和业务合同裁定。先提交完成的操作通常保留完成结果，取消只影响后续未开始节点。这个规则要在应用 API 中向用户解释清楚。

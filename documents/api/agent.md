@@ -31,4 +31,20 @@ ProviderRouter 负责具体选择与用量。会话按 Session 与 Turn 隔离�
 
 **实验 / 慎用** 包括真实供应商限额、跨机接管、并行工具、媒体读取和账务对账。MCP 提供工具与上下文，模型路由由 Provider 负责。
 
-[场景矩阵](../../crates/parrot-agent/parrot-agent/examples/scenario_matrix.rs) · [MCP 消费者](../../integration/parrot-mcp-orchestration/README.md) · [CLI](../../crates/parrot-agent/parrot-agent-cli/Cargo.toml) · [Agent 手册](../../docs/PARROT_AGENT_GUIDE.md)
+[场景矩阵](../../crates/parrot-agent/parrot-agent/examples/scenario_matrix.rs) · [MCP 消费者](../../integration/parrot-mcp-orchestration/README.md) · [CLI](../../crates/parrot-agent/parrot-agent-cli/Cargo.toml) · [Agent 适配器](adapters.md)
+
+## 从一次模型调用开始
+
+先创建 ModelRequest，再根据 ProviderCapabilities 检查文字、图片、音频、视频、结构化输出和工具调用能力。请求中保存 request_id、model、messages、tools、output_schema 和 metadata。响应中保存 provider_id、finish_reason 和 usage。
+
+## 供应商与公司网关
+
+Provider API 只定义编排需要的合同。供应商认证、HTTP、流协议和扣费查询放在实现中。公司公共模型网关也实现同一个 Provider，不应让业务代码区分两套客户端。
+
+## 工具循环
+
+模型返回工具请求后，先校验工具名和参数，再检查 capability、租户资源、预算和 operation_id。工具完成后把结构化结果追加到 Session，重新调用模型。工具未知时暂停并查账，不重跑整轮。
+
+## 会话版本
+
+Session 的 version 用于外层 CAS。begin_turn 和 complete_turn 都会修改版本。重复 turn id 返回已有状态，不产生第二次模型调用。长会话压缩时保存摘要范围和版本，不能让摘要替代工具事实。

@@ -40,4 +40,20 @@ match executor.execute(ctx).await? {
 
 这些行为会丢失可对账事实。使用事件、回执、检查点和外部账本的组合证据进行裁定。
 
-[NodeOutcome](../../crates/parrot-orchestration/parrot-orchestration-core/src/lib.rs) · [RuntimeError](../../crates/parrot-orchestration/parrot-orchestration-runtime/src/lib.rs) · [期限适配](../../crates/parrot-orchestration/parrot-orchestration-parrot-adapter/src/deadline.rs) · [请求失败契约](../../docs/REQUEST-FAILURES.md)
+[NodeOutcome](../../crates/parrot-orchestration/parrot-orchestration-core/src/lib.rs) · [RuntimeError](../../crates/parrot-orchestration/parrot-orchestration-runtime/src/lib.rs) · [期限适配](../../crates/parrot-orchestration/parrot-orchestration-parrot-adapter/src/deadline.rs) · [恢复教程](../orchestration/02-durable-recovery.md)
+
+## 错误分类
+
+InvalidInput 和 UnsupportedCapability 通常发生在派发前。NotDispatched 可以在确认没有发出时重试。Timeout、Unavailable 和 Protocol 在已经派发或观察到输出时可能是 Unknown。BudgetExceeded 需要业务决定等待、升级额度或人工处理。
+
+## deadline 传播
+
+父 deadline 是硬上限。连接、排队、执行、回执和 checkpoint 写回都从同一个剩余时间扣减。重试沿用原 deadline，不为每次尝试重新计时。
+
+## Unknown 的用户界面
+
+用户看到的是正在确认、需要人工处理或稍后查询。平台日志保留 operation_id 和错误 code。不要把 Unknown 显示成失败，也不要给用户一个会自动重复扣款的重试按钮。
+
+## 取消
+
+取消停止本地等待并发出远端取消请求。远端是否停止要看它自己的回执。已经发生的业务动作需要补偿，而不是依靠取消方法回滚。

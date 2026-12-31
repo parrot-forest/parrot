@@ -2,6 +2,8 @@
 
 从应用需要的最小契约开始。Actor 应用先看 `parrot::stable` 与 `parrot_api::stable`，纯内存图直接依赖 Core 和 Runtime。涉及持久化、跨进程或 VM 时，在应用的装配入口注入具体实现。
 
+平台级完成条件和仍开放的生产门禁见[全局目标索引](../../docs/PARROT_PLATFORM_GOAL_INDEX.md)。本页只裁定当前源码中接口的使用等级，不把“有公开符号”解释成“所有部署形态都已验收”。
+
 <!-- inventory -->
 
 ## 分级规则
@@ -55,4 +57,22 @@
 
 页面按 rustdoc 的公开路径收录库入口、重导出、公开字段、枚举分支、trait 成员与固有方法。别名可能重复。跨库通配重导出在定义库检索。未展开所有 trait 实现、宏调用生成的业务类型与隐藏项。特性列表表示该包提供的开关，具体路径按全特性构建可见性记录。签名摘录用于定位，完整约束见对应源码。未逐项验证的接口默认慎用。
 
-[稳定门面源码](../../crates/parrot/src/stable.rs) · [协议门面源码](../../crates/parrot-api/src/stable.rs) · [兼容基线](../../docs/API-SURFACE.md) · [独立消费者矩阵](../../docs/API-PACKAGE-MATRIX.md) · [发布要求](../../docs/R5-RELEASE-GATES.md)
+[稳定门面源码](../../crates/parrot/src/stable.rs) · [协议门面源码](../../crates/parrot-api/src/stable.rs) · [测试与验收](testing.md) · [发布要求](release.md)
+
+## 从业务问题选择 API
+
+不要从 crate 名称开始选 API，先写清业务问题。需要一个短小纯函数时只用 Core 和 Runtime。需要在重启后继续等待时加入 Durable。需要消息顺序和生命周期时加入 Actor adapter。需要模型和工具时加入 Provider、Session 与 MCP。需要业务规则时加入 Decision。需要状态转移时加入 FSM。需要脚本宿主时最后加入 Scheme adapter。
+
+这种选择方式可以控制依赖范围，也能让测试从最小层开始。应用不应为了使用一个 MemoryNode 而安装 Actor、数据库和 VM。
+
+## 稳定性判断的四个维度
+
+接口是否公开只是第一步。还要看类型是否出现在 stable 门面、是否有独立消费者、是否有持久数据兼容要求、是否依赖具体后端。一个公开的 PostgreSQL helper 仍可能比一个 trait 契约更容易变化。
+
+升级前固定 Cargo.lock、feature、目标平台和样例请求。对枚举增加分支、结构体增加字段、错误分类变化和默认实现变化分别做复验。版本号不能代替行为测试。
+
+## API 使用的共同规则
+
+所有外部调用都保留 tenant、run、step、attempt 和 operation_id。所有等待都保存 waiting key、deadline 和恢复入口。所有 Unknown 都先查证，不直接重试。所有媒体、工具、Actor 和 Scheme 引用都在实际消费时重新做权限检查。
+
+这些规则贯穿所有页面。后面的章节会给出各个组件的具体写法。

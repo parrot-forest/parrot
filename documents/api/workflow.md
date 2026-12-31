@@ -30,4 +30,16 @@ let result = runtime.run_durable(key, run_id, input, checkpoints, idempotency).a
 
 相同业务请求复用 key 和 run_id。出现待确认结果后，由可信来源核实真实输出，再调用 `resolve_durable(key, run_id, operation_id, output, checkpoints, idempotency)`。不同部署版本之间先检查 WorkflowVersionRegistry 与 MigrationPlan。不要直接修改 ActivityNode、TimerNode 或 WaitEventNode 的内部状态来跳过等待。
 
-[领域定义](../../crates/parrot-workflow/parrot-workflow-core/src/lib.rs) · [执行入口](../../crates/parrot-workflow/parrot-workflow-runtime/src/lib.rs) · [流程教程](../../docs/PARROT_ORCHESTRATION_TUTORIAL.md)
+[领域定义](../../crates/parrot-workflow/parrot-workflow-core/src/lib.rs) · [执行入口](../../crates/parrot-workflow/parrot-workflow-runtime/src/lib.rs) · [Workflow 教程](../orchestration/05-workflow-nodes.md)
+
+## Workflow 的六类节点
+
+Activity 执行业务工作。Timer 等待时间。WaitEvent 等待外部事件。HumanTask 等待人。Subflow 等待子流程。Compensation 撤销已经生效的动作。每类节点都有自己的存储和恢复凭据，不要用一个 sleep 节点代替全部等待。
+
+## lower 与 runtime
+
+WorkflowDefinition.lower 负责把领域定义变成图并进行静态检查。WorkflowRuntime 负责执行、等待和恢复。registry 要注册活动执行器以及 Timer、事件、人工任务和子流程支持。
+
+## 版本和补偿
+
+旧运行固定流程版本。迁移需要显式 MigrationPlan。Activity 已产生外部效果后马上登记补偿。Unknown 先查账，不能直接进入补偿。父子流程保存关系、版本、输入摘要和取消策略。

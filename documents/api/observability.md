@@ -25,4 +25,16 @@ Runtime `Metrics::response` 只在已认证的 `can_scrape` 为真时返回 `/me
 
 建立告警时优先关注 Unknown 增长、租约丢失、检查点冲突、队列持续满和消费游标停滞。不要把一次短暂的等待当作故障，也不要把指标归零当作数据已经清理。
 
-[EventBus 与 RunResult](../../crates/parrot-orchestration/parrot-orchestration-runtime/src/lib.rs) · [Metrics 实现](../../crates/parrot-orchestration/parrot-orchestration-runtime/src/metrics.rs) · [Trace 契约](../../docs/TRACE.md) · [观测设计](../../docs/OBSERVABILITY.md)
+[EventBus 与 RunResult](../../crates/parrot-orchestration/parrot-orchestration-runtime/src/lib.rs) · [Metrics 实现](../../crates/parrot-orchestration/parrot-orchestration-runtime/src/metrics.rs) · [生命周期诊断](lifecycle.md) · [测试与验收](testing.md)
+
+## 事件、追踪和指标的分工
+
+EventStore 是可重放历史，Trace 是一次请求的调用链，Metrics 是聚合数量，Audit 是策略与权限决定。业务账本是外部动作事实。任何一个都不能替代另一个。
+
+## 统一关联字段
+
+日志和事件至少包含 tenant、application、runtime、flow、run、step、attempt、operation、request 和 trace。高基数身份放在日志，不要全部放进指标标签。
+
+## 隐私
+
+媒体、模型提示词、工具原文、认证信息和审批理由默认脱敏。调试详情通过受保护的 operation 查询，而不是扩大普通日志权限。

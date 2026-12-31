@@ -23,6 +23,30 @@ Directory 记录资源归属和代次。成员活性、哈希环和路由缓存�
 
 ## 容量与演进
 
-单个宿主的活跃实体数决定驻留压力。Directory 对已释放资源保留历史代次，目录容量还要计算曾经接触过的键。监督扇出、哈希环虚拟节点数和持久分区数是三个不同的量。[分片安装策略](../api/sharding.md)可选择逻辑分区放置和按族空闲钝化。当前仍按实体申请写权。暂存输入的持久恢复、受管分区迁移和多权威组在线切换按[独立实施计划](../../docs/PARROT_DISTRIBUTED_IMPLEMENTATION_PLAN.md)验收。布局版本改变持久键映射时必须先做迁移计划，不能直接热改。
+单个宿主的活跃实体数决定驻留压力。Directory 对已释放资源保留历史代次，目录容量还要计算曾经接触过的键。监督扇出、哈希环虚拟节点数和持久分区数是三个不同的量。[分片安装策略](../api/sharding.md)可选择逻辑分区放置和按族空闲钝化。当前仍按实体申请写权。布局版本改变持久键映射时必须先做迁移计划，不能直接热改。
 
-[写入围栏](../../docs/SHARD_POSTGRES_FENCE.md) · [持久目录](../../docs/DURABLE_DIRECTORY.md) · [编排存储](../api/durable.md)
+[编排存储](../api/durable.md) · [分片配置](../api/sharding.md) · [测试与验收](../api/testing.md)
+
+## 恢复不是重新运行
+
+恢复器先读取检查点，再读取活动步骤和 operation binding，最后为每个步骤选择恢复策略。纯函数节点可以重新执行，外部写节点只能查证，等待节点重新建立等待，已经完成的节点直接复用输出。
+
+恢复器不应调用整个流程入口。入口会重新做接纳、分配新 run 或生成新 operation_id，容易导致重复业务。恢复必须从持久身份继续。
+
+## CAS 与 fencing 的配合
+
+CAS 保护 revision，fencing 保护写权。两个 Worker 可能读取同一 revision，只有一个能成功 CAS。旧 Worker 即使 revision 恰好没有变化，也会因为 token 过期被拒绝。
+
+恢复提交必须同时检查 namespace、run、expected_revision、fencing_token 和 lease。任意一项不匹配就停止写入并重新读取当前状态。
+
+## Unknown 的处理
+
+Unknown 是恢复流程的一个明确状态。它保留操作号、请求摘要、供应商或目标服务、尝试号、预算预留和最后事件。恢复器查询原操作，收到匹配成功或失败回执后再生成 ResolutionProof。
+
+没有回执时不要自动重试。回执摘要不匹配时不要接受。查账接口本身超时也不改变 Unknown 的含义，只安排下一次查询或人工处理。
+
+## Durable 组件的关系
+
+CheckpointStore 保存当前快照。EventStore 保存追加历史。TimerStore 保存到期工作。OutboxStore 保存外发消息。LeaseStore 保存写权。IdempotencyStore 防止同一操作重复执行。
+
+这些组件可以在同一数据库中实现，也可以由公司级 Durable Service 提供。Runtime 只依赖它们的合同，不依赖表结构。应用需要在启动时检查后端是否提供生产所需的能力组合。

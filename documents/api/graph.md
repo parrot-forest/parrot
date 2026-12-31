@@ -82,3 +82,23 @@ async fn normalize() -> Result<(), Box<dyn std::error::Error>> {
 ## 状态与事件
 
 `RunRequest` 发起运行，`RunCommand` 控制生命周期。读取 `RunResult` 的状态后再使用输出。区分取消、可恢复等待和需要对账的未知结果。EventBus 面向订阅，持久回放应使用有游标的 EventStore。不要把运行时内部检查点当业务 DTO。
+
+## 最小图与生产图
+
+最小图使用 SchemaDescriptor::any、MemoryNode 和 InlineRuntime，适合学习和单元测试。生产图使用版本化 Schema、明确能力、预算、timeout、重试和存储。两者的 API 一样，但生产配置不能继续依赖 any schema。
+
+## FlowDefinition
+
+FlowDefinition 的 id 和 version 固定流程身份。input_schema、state_schema 和 output_schema 分别描述入口、内部状态和最终结果。nodes 描述位置，transitions 描述路由，policies 描述执行限制。
+
+## NodeSpec
+
+NodeSpec 的 kind 和 version 选择执行器。execution 选择 dispatcher profile。required_capabilities 控制准入。max_attempts 只说明允许尝试次数，不代表外部副作用可以安全重试，副作用分类仍要单独声明。
+
+## 条件、Join 和循环
+
+TransitionCondition 应引用结构化输出、状态路径或事件类型。JoinPolicy 明确等待哪些前驱。循环必须有 LoopPolicy、计数键和上限。构建时做静态校验，恢复时再次校验版本摘要。
+
+## 运行结果
+
+RunResult 先看 status，再看 output。Waiting 和 Unknown 都需要下一步动作。Completed 才能把 output 交给业务 API。失败结果保留节点、错误 code 和 operation_id，便于排障。

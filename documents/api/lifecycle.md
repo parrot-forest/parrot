@@ -40,3 +40,15 @@ if let Err(err) = client.ask_diagnosed(message, limit.wait_policy()).await {
 | 超时 | [operation_timeouts](../../crates/parrot/examples/operation_timeouts.rs) | 业务结果与等待超时的区别 |
 
 从仓库根目录执行 `cargo run --locked -p parrot-actor --example typed_supervision`。其余示例替换末尾名字。
+
+## 生命周期状态
+
+创建、启动、运行、等待、暂停、完成、失败、未知和关闭是不同阶段。Actor 的停止、Runtime 的取消、Provider 的连接关闭和 Scheme VM 的关停不能用一个布尔值代替。
+
+## 请求诊断
+
+诊断接口只读，返回状态、版本、活动步骤、最后事件、等待原因、预算和未决操作摘要。它不应该触发恢复、重试或 resolve。控制命令通过独立接口提交。
+
+## 关停顺序
+
+停止新接纳，停止 claim，等待已派发工作，保存未决操作，关闭外部连接，最后释放 Runtime。强制关停后由恢复器检查 lease 和 operation receipt。

@@ -35,3 +35,15 @@ let plan = plan_with_limits(&app, topology, &limits)?;
 | Scheme | 宿主 scheme | 注册原生能力和可调用入口，逐个验证权限与超时 |
 
 生命周期钩子失败也要完成资源释放。不要跨实例缓存原生指针或 Wasm 句柄。用 [record_replay](../../crates/parrot-app/examples/record_replay.rs) 验证录制与回放，外部副作用必须在回放边界隔离。
+
+## 组合根是唯一装配位置
+
+配置加载、Schema 注册、NodeRegistry、Runtime、Durable、Actor、Provider、MCP 和 Scheme host 都在组合根创建。业务节点收到的是已经绑定的客户端，不应在 execute 中读配置文件或创建线程池。
+
+## 配置分层
+
+静态部署配置包含版本、后端、资源上限和能力策略。租户配置包含路由、预算和工具许可。运行请求只能缩小能力和预算，不能提高部署上限。配置变更需要版本和审计。
+
+## 插件边界
+
+插件提供明确 trait 和版本，不直接读宿主内部状态。加载失败在启动阶段暴露，不能等第一笔业务请求才发现。插件关闭时要停止新任务并释放自己的资源。

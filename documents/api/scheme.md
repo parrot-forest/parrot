@@ -46,3 +46,19 @@ assert_eq!(usage.max_source_bytes, 1 << 20);
 远程求值用 `ParrotEvalService::with_cache_budget(config, bytes)`，从请求进入开始计时。同步阻塞操作用 `Registry::blocking_function`，等待工作线程期间到期的回调不会启动。已经运行的回调占用配额直到退出，不能强制中止。收到 `OutcomeUnknown` 要先查账。撤权并等待本代任务退出用 `Host::cancel_and_wait`。本机验证见[资源边界测试](../../interop/scheme/tests/resource_limits.rs)，跨主机撤权仍待验证。
 
 [独立消费者](../../integration/parrot-scheme-rust-orchestration/README.md) · [原生示例](../../interop/scheme/examples/README.md) · [帧实现](../../crates/parrot-orchestration/parrot-orchestration-scheme-api/src/wire.rs)
+
+## Scheme v2 的三层关系
+
+parrot_scheme::Datum 是原生值。scheme-api::wire 是 VM-neutral 的编排帧。scheme-adapter 连接真实 VM、HostReference、CapabilityRegistry、PendingToken 和 resident runtime。不要在编排 API 再造第二套 Datum。
+
+## 编解码检查
+
+先检查帧长度、协议版本、encoding、digest、flow_version、租户、能力和预算，再交给 VM。digest 只检测损坏，不能替代认证。超过 header 或 payload 限制在进入 VM 前拒绝。
+
+## PendingToken
+
+token 绑定 run、node、operation、flow version、VM template version、capability generation 和 deadline。恢复时逐项核对。token 可解析不代表有权限继续。Resume 成功后 token 只能消费一次。
+
+## JSON projection
+
+JSON 只用于 UI、HTTP 或简单日志。符号、精确数、字节、宿主引用和 continuation 使用原生 Datum 或受保护记录。projection 带版本，不能把 JSON 字符串当作 authoritative value。

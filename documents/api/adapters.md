@@ -88,3 +88,19 @@ let adapter = remote_stream(remote, consume).with_stream_value_limits(limits);
 `AgentActivity::new(Arc<GraphRunner>)` 连接图与模型运行器。按部署注入 `with_child_run_store`、`with_journal` 和 `with_media_store`，用 `with_media_uri_policy` 限定来源。对同一运行的多个步骤使用 `inspect_step`、`pause_step`、`resume_step`、`cancel_step`，避免控制其他子运行。恢复时 `reconcile_child` 对齐子状态、费用与外部效果，再决定父步骤结果。
 
 [Actor 独立消费者](../../integration/parrot-actor-orchestration/README.md) · [Agent 适配器](../../crates/parrot-orchestration/parrot-orchestration-agent-adapter/src/lib.rs)
+
+## adapter 负责转换，不负责改变语义
+
+Actor adapter 把 Parrot Actor 的 ask、tell、stream 转成编排节点。AgentActivity 把 Provider 或工具调用转成活动节点。adapter 可以增加连接、重试和协议字段，但不能把 Unknown 改成 Failed，也不能把 accepted 改成 completed。
+
+## AgentActivity 的输入输出
+
+AgentActivity 输入通常包含模型请求、工具清单、媒体引用、Session turn 和预算。输出应包含结构化结果、Usage、provider_id、finish_reason 和可选的 operation receipt。模型输出先过 Schema，再交给业务节点。
+
+## 取消和恢复
+
+适配器实现 execute_with_cancel，把取消传到下游。已经派发的调用实现 interrupted_operation_id 和 resolution_proof。恢复只查询原操作，不重新建立一个新模型请求或工具调用。
+
+## 测试 adapter
+
+纯单测验证映射。集成测试验证真实 Actor、Provider 或 MCP。故障测试验证首字节后断线、回执丢失、取消晚到、版本不匹配和租约过期。adapter 的测试不能只断言错误字符串。

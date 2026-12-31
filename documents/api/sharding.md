@@ -77,7 +77,7 @@ assert_eq!(router.lifecycle_policy(), idle);
 
 示例在最后一次业务处理结束十分钟后允许回收，每秒检查一次，每批至多 16 个。TTL 允许 1 到 604800000 毫秒，扫描间隔允许 10 到 60000 毫秒，批量允许 1 到 1024。省略 TTL 或传 Scheme `#f` 可以关闭。Rust、TOML、JSON 使用下划线字段，并调用 `validate()`。
 
-回收期间，同键新请求保留在途额度和已经启用的字节计量，等旧代释放且工作线程对应的 Actor 退出后按序派发。停止失败会拒绝暂存请求，应查明原因后显式重试退役。慢停止会延后同族的下一批扫描及控制操作。已提交到 Directory 的值可以重新载入。业务内存状态需在应用侧持久化，暂存消息没有进程崩溃恢复保证。详见[分片宿主说明](../../docs/SHARD_ROUTER.md#optional-idle-retirement)。
+回收期间，同键新请求保留在途额度和已经启用的字节计量，等旧代释放且工作线程对应的 Actor 退出后按序派发。停止失败会拒绝暂存请求，应查明原因后显式重试退役。慢停止会延后同族的下一批扫描及控制操作。已提交到 Directory 的值可以重新载入。业务内存状态需在应用侧持久化，暂存消息没有进程崩溃恢复保证。详见[分片与写权](../architecture/boundaries.md)和[测试与验收](testing.md)。
 
 只读关联表用 `from_sexp`，宿主已有 Datum 用 `from_scheme_datum`。Rust 直接构造或用 Serde 读 TOML、JSON 后调用 `validate(&config)`。静态配置见 [shard-policy.sexp](../../crates/parrot-node/examples/shard-policy.sexp)。未知字段、归一化重名和无效范围都应在安装前失败。
 
@@ -90,3 +90,19 @@ assert_eq!(router.lifecycle_policy(), idle);
 成员变化通过 `update_members`，单键退役通过 `passivate`，宿主退出时 `close`。旧资源释放后仍可能占用目录记录。检查剩余资源槽、快照字节和迁移期间新旧键的并集。读取所有权后在受保护写事务中复核票据，失败则停止旧代写入。
 
 [分片寄存器](../../crates/parrot-node/examples/sharded_register.rs) · [目录读](../../crates/parrot-remote/examples/directory_read.rs) · [持久目录](../../crates/parrot-remote/examples/durable_directory.rs) · [围栏 SQL](../../deploy/postgres-shards/001_fence.sql)
+
+## 目录、分区和写权
+
+Directory 负责发现和代次，PartitionLayout 负责逻辑键到分区的稳定映射，目标存储负责真正的写权。成员健康和路由缓存都不能代替数据库或业务存储的 fencing。
+
+## 布局迁移
+
+layout_id、revision、partition_count、hash_seed 和 key_codec 共同决定映射。改变其中任一项都要排空、迁移和复核。旧布局和新布局不能同时对同一写入提供权威答案。
+
+## 空闲钝化
+
+钝化只适合可恢复或可重建的实体。停止旧 Actor 后才释放目录记录。业务内存状态需要应用自己持久化，暂存消息没有自动跨进程恢复保证。
+
+## 容量
+
+max_entities、max_inflight、max_members、vnodes_per_member、workers_per_supervisor 和 probe_parallelism 分别控制不同资源。调大一个参数不能解决另一个资源的瓶颈。

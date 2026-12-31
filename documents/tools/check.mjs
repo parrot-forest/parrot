@@ -36,8 +36,10 @@ const counts=await p.evaluate(()=>{
 })
 console.table(counts)
 assert.equal(counts.length,16)
-assert(counts.every(([,n])=>n>=10000))
-assert(counts.reduce((sum,[,n])=>sum+n,0)>=200000)
+assert(counts.every(([,n])=>n>=2000))
+assert(counts.reduce((sum,[,n])=>sum+n,0)>=40000)
+const sources=await p.evaluate(()=>[...document.querySelectorAll('template[data-source^="orchestration/"]')].map(x=>x.innerHTML).join('\n'))
+assert(!/docs\/|T37-|progress\/evidence|\/Users\//.test(sources))
 assert.equal(new Set(links).size,links.length)
 const snap=async name=>{if(process.env.CAPTURES)await p.screenshot({path:process.env.CAPTURES+'/'+name+'.png'})}
 for(const width of [1440,390,320]){

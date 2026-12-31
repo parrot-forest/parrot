@@ -25,4 +25,20 @@ let result = rules.evaluate_with_budget(&input, strategy, 512, 24)?;
 
 **实验 / 慎用** 涵盖外部事实、评分校准、概率采样、时序、灰度、实验分流和审计后端。影子评估只读。缓存键包含租户、策略和事实版本。概率回放还须保存分布与采样。要根据上一次状态决定下一步时交给 [FSM](fsm.md)。
 
-[决策组件清单](../../docs/PARROT_DECISION_ENGINE.md) · [规则实现](../../crates/parrot-decision/parrot-decision-core/src/lib.rs) · [运行适配](../../crates/parrot-decision/parrot-decision-runtime/src/lib.rs)
+[规则实现](../../crates/parrot-decision/parrot-decision-core/src/lib.rs) · [运行适配](../../crates/parrot-decision/parrot-decision-runtime/src/lib.rs) · [编排专题](../orchestration/06-decision-rules.md)
+
+## RuleSet 的生命周期
+
+策略先编译和校验，再注册不可变版本。运行接纳时固定 policy_id、policy_version、输入 Schema、事实版本和实验选择。后续求值不能偷偷读取最新策略。
+
+## FirstMatch 与优先级
+
+FirstMatch 按声明顺序。HighestPriority 按优先级。ErrorOnTie 在无法区分时停止。把策略选择写入审计，避免维护者看到结果却不知道规则如何排序。
+
+## 事实和时间
+
+FactRequest 绑定租户、主体、事实名称、截止时间和请求身份。事实响应带来源、版本、观察时间、摘要和 TTL。TemporalRule 使用逻辑时间，重启和回放不能依赖当前墙钟。
+
+## 解释和回放
+
+DecisionExplanation 给用户看，DecisionAuditRecord 给审计查。回放使用原策略、输入摘要、事实快照、逻辑时间和随机源。回放不重新调用有副作用的事实服务。
