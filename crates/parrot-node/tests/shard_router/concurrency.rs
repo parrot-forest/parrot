@@ -1,10 +1,22 @@
 use super::*;
 use parrot_node::sharding::{
     FileShardMigrationSnapshotStore, FileShardMigrationStore, MemoryEntity, MemoryEntityFactory,
-    PartitionLayout, ShardHostPolicy, ShardMigrationController, ShardMigrationSnapshot,
-    ShardMigrationStore,
+    PartitionLayout, ShardAuthorityGroups, ShardHostPolicy, ShardMigrationController,
+    ShardMigrationSnapshot, ShardMigrationStore,
 };
 use parrot_remote::roles::directory::ownership::OwnershipCommand;
+
+#[test]
+fn authority_groups_keep_explicit_route_sets() {
+    let first = NodeAddr::mem("directory-a");
+    let second = NodeAddr::mem("directory-b");
+    let mut groups = ShardAuthorityGroups::new();
+    assert!(groups.insert("a", vec![first.clone()]).is_none());
+    assert!(groups.insert("b", vec![second.clone()]).is_none());
+    assert_eq!(groups.get("a"), Some([first].as_slice()));
+    assert_eq!(groups.get("b"), Some([second].as_slice()));
+    assert_eq!(groups.get("missing"), None);
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn partition_destination_matches_dispatch_and_drain() {
@@ -53,6 +65,97 @@ async fn partition_destination_matches_dispatch_and_drain() {
             assert_eq!(router.partition_layout(), layout);
             node.shutdown().await.unwrap();
             disposed(&events);
+            directory.close().await.unwrap();
+        },
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn partitioned_family_uses_multiple_directory_authorities() {
+    run_node_scenario(
+        "concurrency::partitioned_family_uses_multiple_directory_authorities",
+        async {
+            let (_data, mut directory, node, routes) = isolated(30000).await;
+            let secondary_data = tempfile::tempdir().unwrap();
+            let mut secondary = NetworkDirectory::start_with_timing(
+                secondary_data.path(),
+                "second-capacity",
+                RemoteConfig::mem("second-authority"),
+                vec![],
+                Arc::new(Empty),
+                DirectoryTiming {
+                    election_ms: 100,
+                    heartbeat_ms: 20,
+                    rpc_timeout_ms: 500,
+                },
+            )
+            .await
+            .unwrap();
+            tokio::time::timeout(WAIT, async {
+                while secondary.handle().observation().role != Role::Leader {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            let events = new_events();
+            let factory: MemoryEntityFactory = Arc::new(move |entity| {
+                Ok(Box::new(ManagedCounter {
+                    _entity: entity,
+                    total: 0,
+                    dropped: Arc::new(AtomicUsize::new(0)),
+                }))
+            });
+            let mut layout = PartitionLayout::partitioned("multi-authority", 2);
+            layout.authority_group_map = vec!["full-capacity".into(), "second-capacity".into()];
+            let mut authorities = ShardAuthorityGroups::new();
+            authorities.insert("second-capacity", vec![NodeAddr::mem("second-authority")]);
+            let config = ShardConfig::new(
+                "multi-authority",
+                vec![NodeAddr::mem("capacity-host")],
+                "full-capacity",
+                routes,
+            );
+            let mut invalid_authorities = authorities.clone();
+            invalid_authorities.insert("unused-capacity", vec![NodeAddr::mem("unused")]);
+            let invalid = node
+                .install_memory_shards_with_authorities(
+                    config.clone(),
+                    layout.clone(),
+                    factory.clone(),
+                    Default::default(),
+                    Default::default(),
+                    invalid_authorities,
+                )
+                .await;
+            assert!(invalid.is_err());
+            let router = node
+                .install_memory_shards_with_authorities(
+                    config,
+                    layout.clone(),
+                    factory,
+                    Default::default(),
+                    Default::default(),
+                    authorities,
+                )
+                .await
+                .unwrap();
+            let key = (0..100)
+                .map(|i| format!("authority-key-{i}"))
+                .find(|key| layout.partition_for(key).unwrap() == 1)
+                .unwrap();
+            let actor = reference(&node, &router, &key).await;
+            let reply = actor
+                .send_with_timeout(Box::new(NInc(1)), Some(WAIT))
+                .await
+                .unwrap()
+                .downcast::<NTotal>()
+                .unwrap();
+            assert_eq!(reply.0, 1);
+            node.shutdown().await.unwrap();
+            disposed(&events);
+            secondary.close().await.unwrap();
             directory.close().await.unwrap();
         },
     )

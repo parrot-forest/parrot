@@ -91,6 +91,46 @@ pub struct ShardConfig {
     /// Bounds authority requests and connection establishment, not actor work.
     pub authority_timeout: Duration,
 }
+
+/// Additional Directory authorities for a partitioned shard family.
+///
+/// The legacy [`ShardConfig`] keeps one default Directory group. This
+/// collection is an opt-in installation input for layouts that map partitions
+/// to multiple groups. A group name must occur in the layout's
+/// `authority_group_map`, and each group is constructed with its own route
+/// set. The map is immutable after installation.
+#[derive(Clone, Debug, Default)]
+pub struct ShardAuthorityGroups {
+    groups: BTreeMap<String, Vec<NodeAddr>>,
+}
+
+impl ShardAuthorityGroups {
+    /// Create an empty group map. The default `ShardConfig` group is added by
+    /// the installation helper when no explicit map is supplied for it.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add or replace a group's authenticated Directory routes.
+    pub fn insert(
+        &mut self,
+        group: impl Into<String>,
+        routes: Vec<NodeAddr>,
+    ) -> Option<Vec<NodeAddr>> {
+        self.groups.insert(group.into(), routes)
+    }
+
+    /// Return the configured routes for a group.
+    pub fn get(&self, group: &str) -> Option<&[NodeAddr]> {
+        self.groups.get(group).map(Vec::as_slice)
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &[NodeAddr])> {
+        self.groups
+            .iter()
+            .map(|(name, routes)| (name.as_str(), routes.as_slice()))
+    }
+}
 impl ShardConfig {
     pub fn new(
         name: impl Into<String>,
@@ -654,18 +694,49 @@ impl ShardRouter {
             budget,
             layout,
             lifecycle,
+            authorities,
         } = installation;
         policy.validate(&config)?;
         lifecycle.validate()?;
         layout.validate()?;
-        if layout
-            .authority_group_map
-            .iter()
-            .any(|group| group != &config.directory_group)
-        {
-            return Err(error(
-                "partition authority differs from installed Directory group",
-            ));
+        let mut authority_routes = BTreeMap::new();
+        authority_routes.insert(
+            config.directory_group.clone(),
+            config.directory_routes.clone(),
+        );
+        if let Some(groups) = authorities {
+            for (group, routes) in groups.iter() {
+                if authority_routes
+                    .insert(group.to_owned(), routes.to_vec())
+                    .is_some()
+                {
+                    return Err(error("duplicate shard Directory authority group"));
+                }
+            }
+        }
+        for group in authority_routes.keys() {
+            if group != &config.directory_group
+                && !layout
+                    .authority_group_map
+                    .iter()
+                    .any(|mapped| mapped == group)
+            {
+                return Err(error(format!(
+                    "shard Directory authority group is not referenced by the layout: {group}"
+                )));
+            }
+        }
+        for group in &layout.authority_group_map {
+            let Some(routes) = authority_routes.get(group) else {
+                return Err(error(format!(
+                    "partition authority group is not configured: {group}"
+                )));
+            };
+            if routes.is_empty() {
+                return Err(error(format!(
+                    "partition authority group has no routes: {group}"
+                )));
+            }
         }
         let placement = Placement::new(
             config.members,
@@ -675,12 +746,27 @@ impl ShardRouter {
             Arc::new(layout),
         )
         .await?;
+        let default_group = config.directory_group.clone();
         let authority = OwnershipClusterClient::new(
             remote.clone(),
             config.directory_group,
             config.directory_routes,
         )
         .map_err(|e| error(e.to_string()))?;
+        let mut authorities = BTreeMap::new();
+        authorities.insert(default_group.clone(), authority.clone());
+        for (group, routes) in authority_routes {
+            if authorities.contains_key(&group) {
+                continue;
+            }
+            authorities.insert(
+                group.clone(),
+                OwnershipClusterClient::new(remote.clone(), group, routes)
+                    .map_err(|e| error(e.to_string()))?,
+            );
+        }
+        let authorities = Arc::new(authorities);
+        let default_authority_group: Arc<str> = Arc::from(default_group.as_str());
         let shared_placement = Arc::new(RwLock::new(placement));
         let drained = Arc::new(AtomicBool::new(false));
         let monitor = fencing.allows_takeover();
@@ -693,7 +779,8 @@ impl ShardRouter {
                         .map(|b| (b.clone(), Arc::from(config.name.as_str()))),
                     node: remote.config.node_id.clone(),
                     prefix: format!("/shards/{}/", config.name),
-                    authority,
+                    authorities,
+                    default_authority_group,
                     factory,
                     fencing: fencing.clone(),
                     placement: shared_placement.clone(),
@@ -978,7 +1065,8 @@ struct EntityHost {
     fencing: fence::Fencing,
     node: String,
     prefix: String,
-    authority: OwnershipClusterClient,
+    authorities: Arc<BTreeMap<String, OwnershipClusterClient>>,
+    default_authority_group: Arc<str>,
     factory: Owned<ShardEntityFactory>,
     entities: HashMap<String, Entity>,
     limit: usize,
@@ -987,6 +1075,17 @@ struct EntityHost {
     release_turn: Arc<Mutex<()>>,
 }
 impl EntityHost {
+    fn authority_for(&self, key: &str) -> ActorResult<&OwnershipClusterClient> {
+        let placement = self.placement.read().unwrap_or_else(|e| e.into_inner());
+        let group = placement
+            .layout
+            .authority_group_for(placement.layout.partition_index(key))?
+            .unwrap_or(self.default_authority_group.as_ref());
+        self.authorities
+            .get(group)
+            .ok_or_else(|| error(format!("unconfigured shard Directory authority: {group}")))
+    }
+
     fn phase(&mut self, phase: Option<capacity::Phase>) {
         if let Some(lifecycle) = &mut self.lifecycle {
             lifecycle.set(phase);
@@ -1020,7 +1119,7 @@ impl EntityHost {
                 return Err(error("shard entity capacity exhausted"));
             }
             let view = self
-                .authority
+                .authority_for(key)?
                 .observe(&resource, self.timeout)
                 .await
                 .map_err(|e| error(format!("shard pre-claim observation for {resource}: {e}")))?;
@@ -1071,7 +1170,7 @@ impl EntityHost {
         {
             self.fencing.before_claim(&self.node, self.timeout).await?;
             let result = if *replace {
-                self.authority
+                self.authority_for(key)?
                     .replace_shard_holder(
                         request,
                         &resource,
@@ -1080,7 +1179,7 @@ impl EntityHost {
                     )
                     .await
             } else {
-                self.authority
+                self.authority_for(key)?
                     .submit_shard_control(
                         request,
                         &OwnershipCommand::Claim {
@@ -1149,7 +1248,7 @@ impl EntityHost {
                     .acquire()
                     .await
                     .map_err(|_| ActorError::Stopped)?;
-                self.authority
+                self.authority_for(key)?
                     .read_value(&resource, self.timeout)
                     .await
                     .map_err(|e| {
@@ -1176,7 +1275,7 @@ impl EntityHost {
                 resource,
                 generation: record.generation,
                 value,
-                authority: self.authority.clone(),
+                authority: self.authority_for(key)?.clone(),
                 #[cfg(feature = "postgres")]
                 effect_ticket: _effect_ticket.and_then(|ticket| {
                     postgres::Activation::new(&self.fencing, &record.resource, key, ticket)
@@ -1224,7 +1323,7 @@ impl EntityHost {
             .await
             .map_err(|_| ActorError::Stopped)?;
         match self
-            .authority
+            .authority_for(key)?
             .observe(&resource, self.timeout)
             .await
             .map_err(|e| error(e.to_string()))?
@@ -1354,7 +1453,7 @@ impl EntityHost {
                 .await
                 .map_err(|_| ActorError::Stopped)?;
             let result = self
-                .authority
+                .authority_for(key)?
                 .submit_shard_control(
                     request,
                     &OwnershipCommand::Release {
@@ -1381,7 +1480,7 @@ impl EntityHost {
                     // The child is already stopped. A newer committed generation
                     // fences this instance even if its release reply was lost.
                     let current = self
-                        .authority
+                        .authority_for(key)?
                         .observe(&record.resource, self.timeout)
                         .await
                         .map_err(|e| error(e.to_string()))?;

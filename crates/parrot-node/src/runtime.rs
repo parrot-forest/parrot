@@ -358,6 +358,34 @@ impl RunningNode {
         self.install_shards_with_options(config, layout, factory, policy, Default::default())
     }
 
+    /// Install a partitioned actor family with an explicit immutable map of
+    /// Directory authorities. Every group referenced by the layout must be
+    /// present in `authorities`. The legacy single-group entry points remain
+    /// unchanged.
+    pub fn install_partitioned_shards_with_authorities(
+        &self,
+        config: crate::sharding::ShardConfig,
+        layout: crate::sharding::PartitionLayout,
+        factory: crate::sharding::ShardFactory,
+        policy: crate::sharding::ShardHostPolicy,
+        lifecycle: crate::sharding::ShardLifecyclePolicy,
+        authorities: crate::sharding::ShardAuthorityGroups,
+    ) -> parrot_api::types::BoxedFuture<'_, Result<crate::sharding::ShardRouter, NodeError>> {
+        self.install_shard_host(
+            config,
+            crate::sharding::ShardEntityFactory::Actor(factory),
+            crate::sharding::fence::Fencing::Graceful,
+            crate::sharding::ShardMembership::DirectProbes,
+            crate::sharding::capacity::Installation {
+                layout,
+                lifecycle,
+                policy,
+                budget: self.shard_budget.clone(),
+                authorities: Some(authorities),
+            },
+        )
+    }
+
     /// Install a managed in-memory shard family. Memory entities use the same
     /// Directory ownership, fencing, passivation and routing protocol as actor
     /// entities, while avoiding one runtime child and registry entry per key.
@@ -396,6 +424,33 @@ impl RunningNode {
                 lifecycle,
                 policy,
                 budget: self.shard_budget.clone(),
+                authorities: None,
+            },
+        )
+    }
+
+    /// Install a managed in-memory family with multiple Directory authorities.
+    /// The layout must name every group in `authorities` or the default group.
+    pub fn install_memory_shards_with_authorities(
+        &self,
+        config: crate::sharding::ShardConfig,
+        layout: crate::sharding::PartitionLayout,
+        factory: crate::sharding::MemoryEntityFactory,
+        policy: crate::sharding::ShardHostPolicy,
+        lifecycle: crate::sharding::ShardLifecyclePolicy,
+        authorities: crate::sharding::ShardAuthorityGroups,
+    ) -> parrot_api::types::BoxedFuture<'_, Result<crate::sharding::ShardRouter, NodeError>> {
+        self.install_shard_host(
+            config,
+            crate::sharding::ShardEntityFactory::Memory(factory),
+            crate::sharding::fence::Fencing::Graceful,
+            crate::sharding::ShardMembership::DirectProbes,
+            crate::sharding::capacity::Installation {
+                layout,
+                lifecycle,
+                policy,
+                budget: self.shard_budget.clone(),
+                authorities: Some(authorities),
             },
         )
     }
@@ -419,6 +474,7 @@ impl RunningNode {
                 lifecycle,
                 policy,
                 budget: self.shard_budget.clone(),
+                authorities: None,
             },
         )
     }
@@ -487,6 +543,7 @@ impl RunningNode {
                 lifecycle: Default::default(),
                 policy,
                 budget: self.shard_budget.clone(),
+                authorities: None,
             },
         )
     }

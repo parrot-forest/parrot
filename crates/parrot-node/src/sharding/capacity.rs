@@ -195,6 +195,7 @@ pub(crate) struct Installation {
     pub(crate) lifecycle: super::ShardLifecyclePolicy,
     pub(crate) policy: ShardHostPolicy,
     pub(crate) budget: Option<Arc<Budget>>,
+    pub(crate) authorities: Option<super::ShardAuthorityGroups>,
 }
 
 pub(crate) struct Budget {
