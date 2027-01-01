@@ -124,6 +124,20 @@ class ProtocolVectors(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 vectors.external_term(value)
 
+    def test_only_media_accepts_fixed_json_literals(self):
+        for value, literal in [(True, b'true'), (False, b'false'), (None, b'null')]:
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    vectors.external_term([{'value': value}])
+                encoded = vectors.external_term([{'value': value}], media=True)
+                self.assertTrue(encoded.endswith(b'w' + bytes([len(literal)]) + literal + b'j'))
+                self.assertEqual(vectors.external_term(literal, media=True)[0], ord('m'))
+        for version in [True, 1.0, '1']:
+            document = dict(format='parrot-agent-media-auth-v1', frozen=True, schema_version=version)
+            self.path.write_text(json.dumps(document))
+            with self.assertRaises(ValueError):
+                vectors.load('agent_media', self.path)
+
     def command(self, path):
         return [sys.executable, *(['-O'] if sys.flags.optimize else []),
                 str(ROOT / 'scripts/protocol_vectors.py'), 'wire', str(path)]

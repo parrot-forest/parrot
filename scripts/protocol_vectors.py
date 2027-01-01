@@ -52,7 +52,8 @@ def load(kind, path):
     require(isinstance(value, dict), 'fixture must be an object')
     if kind == 'agent_media':
         require(value.get('format') == 'parrot-agent-media-auth-v1', 'wrong media fixture format')
-        require(value.get('frozen') is True and value.get('schema_version') == 1, 'media fixture is not frozen v1')
+        require(value.get('frozen') is True and type(value.get('schema_version')) is int
+                and value['schema_version'] == 1, 'media fixture is not frozen v1')
         return [value]
     require(value.get('format') == ('parrot-wire-1.0' if kind == 'wire' else 'parrot-admin-v2'), 'wrong fixture format')
     require(value.get('frozen') is True, 'fixture must be frozen')
@@ -83,12 +84,12 @@ def load(kind, path):
     return result
 
 
-def external_term(value):
-    """The data-only ETF subset: binary keys/values, unsigned integers, lists, maps."""
-    if type(value) is bool:
+def external_term(value, *, media=False):
+    """Only the media fixture admits the three fixed JSON literal atoms."""
+    if media and type(value) is bool:
         atom = b'true' if value else b'false'
         return b'w' + bytes([len(atom)]) + atom
-    if value is None:
+    if media and value is None:
         atom = b'null'
         return b'w' + bytes([len(atom)]) + atom
     if isinstance(value, str):
@@ -102,10 +103,11 @@ def external_term(value):
         digits = value.to_bytes((value.bit_length() + 7) // 8, 'little')
         return bytes([110, len(digits), 0]) + digits
     if isinstance(value, list):
-        return b'l' + struct.pack('>I', len(value)) + b''.join(map(external_term, value)) + b'j'
+        return b'l' + struct.pack('>I', len(value)) + b''.join(
+            external_term(item, media=media) for item in value) + b'j'
     if isinstance(value, dict):
         return b't' + struct.pack('>I', len(value)) + b''.join(
-            external_term(key) + external_term(item) for key, item in value.items())
+            external_term(key) + external_term(item, media=media) for key, item in value.items())
     raise ValueError('unsupported fixture term')
 
 
@@ -116,7 +118,7 @@ def main():
     options = parser.parse_args()
     try:
         rows = load(options.kind, options.path)
-        sys.stdout.buffer.write(b'\x83' + external_term(rows))
+        sys.stdout.buffer.write(b'\x83' + external_term(rows, media=options.kind == 'agent_media'))
     except (OSError, ValueError, UnicodeError, KeyError) as error:
         parser.exit(2, 'protocol vector fixture: ' + str(error) + '\n')
 
