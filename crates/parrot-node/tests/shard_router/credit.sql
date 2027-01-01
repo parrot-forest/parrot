@@ -5,11 +5,17 @@ CREATE ROLE shard_business_user LOGIN;
 CREATE ROLE shard_logic;
 GRANT USAGE ON SCHEMA parrot_shard TO shard_host,shard_logic;
 GRANT EXECUTE ON FUNCTION parrot_shard.install(text,text,numeric,text,uuid) TO shard_host;
+GRANT EXECUTE ON FUNCTION parrot_shard.activate_member(text,text,numeric,text,text,uuid),
+    parrot_shard.retire_member(text,text,text,uuid) TO shard_host;
+GRANT USAGE ON SCHEMA parrot_shard TO shard_business_user;
+GRANT EXECUTE ON FUNCTION parrot_shard.require_member(text,text,text,uuid) TO shard_business_user;
 GRANT EXECUTE ON FUNCTION parrot_shard.heartbeat(text,text,text), parrot_shard.host_pulse(text,text,text) TO shard_host;
 GRANT EXECUTE ON FUNCTION parrot_shard.require_current(text,text,uuid) TO shard_logic;
 CREATE SCHEMA shard_business AUTHORIZATION shard_logic;
 SET LOCAL ROLE shard_logic;
 CREATE TABLE shard_business.account (resource text COLLATE "C" PRIMARY KEY, balance bigint NOT NULL);
+CREATE TABLE shard_business.member_total (entity text COLLATE "C" PRIMARY KEY, total bigint NOT NULL);
+GRANT SELECT, INSERT, UPDATE ON shard_business.member_total TO shard_business_user;
 CREATE FUNCTION shard_business.credit(g text,r text,t uuid,delta bigint) RETURNS bigint
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
 DECLARE total bigint;

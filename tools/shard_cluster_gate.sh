@@ -21,6 +21,7 @@ for file in deploy/postgres-shards/[0-9][0-9][0-9]_*.sql crates/parrot-node/test
     psql -d shard_template -Xq -v ON_ERROR_STOP=1 -f "$file"
 done
 cases=(
+    postgres::shared_partition_fences_delayed_member_after_takeover
     postgres::receiver_orders_inflight_effects_and_rejects_a_surviving_actor_after_takeover
     postgres::normal_route_recovers_state_on_owner_loss_and_rejoin
     competition::contenders_consume_one_generation_and_keep_the_winner_until_it_fails

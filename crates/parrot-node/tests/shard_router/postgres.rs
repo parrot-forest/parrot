@@ -1,6 +1,120 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
+use parrot_node::sharding::{
+    PostgresPartitionMember, PostgresPartitionMemberFactory, ShardMembership,
+};
 use sqlx::PgPool;
+
+struct SharedAccount {
+    member: PostgresPartitionMember,
+    db: PgPool,
+}
+
+impl MemoryEntity for SharedAccount {
+    fn receive<'a>(&'a mut self, msg: BoxedMessage) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
+        Box::pin(async move {
+            let Some(NInc(delta)) = msg.downcast_ref::<NInc>() else {
+                return Ok(Box::new(NTotal(self.member.member().generation)) as BoxedMessage);
+            };
+            let mut tx = self.db.begin().await.unwrap();
+            if *delta == 1000 {
+                gate(&mut tx, "member-before", 73).await;
+            }
+            if let Err(e) = self.member.require_current(&mut tx).await {
+                let code = e.as_database_error().unwrap().code().unwrap();
+                return Err(ActorError::MessageHandlingError(format!(
+                    "member SQLSTATE {code}"
+                )));
+            }
+            let total: i64 = sqlx::query_scalar(
+                "INSERT INTO shard_business.member_total AS m VALUES ($1,$2)
+                 ON CONFLICT(entity) DO UPDATE SET total=m.total+excluded.total RETURNING total",
+            )
+            .bind(&self.member.member().key)
+            .bind(*delta as i64)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            Ok(Box::new(NTotal(total as u64)) as BoxedMessage)
+        })
+    }
+}
+
+pub(super) async fn install_shared(node: &RunningNode, config: ShardConfig) -> ShardRouter {
+    let business = pool("PARROT_TEST_PG_BUSINESS").await;
+    node.install_postgres_managed_partitions(
+        config,
+        PartitionLayout::partitioned("process", 1),
+        pool("PARROT_TEST_PG_HOST").await,
+        PostgresPartitionMemberFactory::Memory(Arc::new(move |member| {
+            Ok(Box::new(SharedAccount {
+                member,
+                db: business.clone(),
+            }))
+        })),
+        ShardMembership::DirectProbes,
+        Default::default(),
+        Default::default(),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "run bash tools/shard_cluster_gate.sh"]
+async fn shared_partition_fences_delayed_member_after_takeover() {
+    process_contract(Scenario::SharedPostgres).await;
+}
+
+pub(super) async fn exercise_shared(
+    remote: &Arc<RemoteActorSystem>,
+    authority: &OwnershipClusterClient,
+    names: &[&str; 4],
+) {
+    async fn add(actor: BoxedActorRef, delta: u64) -> ActorResult<u64> {
+        Ok(actor
+            .send_with_timeout(Box::new(NInc(delta)), Some(WAIT))
+            .await?
+            .downcast::<NTotal>()
+            .unwrap()
+            .0)
+    }
+    let actor = |i: usize, key: &str| -> BoxedActorRef {
+        Box::new(
+            remote
+                .remote_ref(&format!("parrot://{}/shards/process/{key}", names[i]))
+                .unwrap(),
+        )
+    };
+    let admin = pool("PARROT_TEST_PG_ADMIN").await;
+    let resource = "/shards/process/partitions/0";
+    assert_eq!(add(actor(0, "a"), 5).await.unwrap(), 5);
+    assert_eq!(add(actor(0, "b"), 7).await.unwrap(), 7);
+    let first = owner(authority, resource).await.unwrap();
+    assert_eq!(first.holder.as_deref(), Some(names[0]));
+    let mut pause = admin.begin().await.unwrap();
+    gate(&mut pause, "member-controller", 73).await;
+    let delayed = tokio::spawn(add(actor(0, "a"), 1000));
+    blocked(&admin, "shard_business_user", Some("member-before")).await;
+    assert_eq!(add(actor(1, "b"), 11).await.unwrap(), 18);
+    assert_eq!(add(actor(1, "a"), 13).await.unwrap(), 18);
+    let second = owner(authority, resource).await.unwrap();
+    assert!(second.generation > first.generation);
+    assert_eq!(second.holder.as_deref(), Some(names[1]));
+    pause.commit().await.unwrap();
+    let err = delayed.await.unwrap().unwrap_err();
+    assert!(err.to_string().contains("SQLSTATE 55000"), "{err}");
+    assert!(add(actor(0, "b"), 2000)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("superseded"));
+    control(remote, names[0], "close", "").await;
+    assert_eq!(add(actor(1, "a"), 1).await.unwrap(), 19);
+    assert_eq!(add(actor(1, "b"), 2).await.unwrap(), 20);
+    assert_eq!(owner(authority, resource).await.unwrap(), second);
+}
 
 pub(super) async fn pool(key: &str) -> PgPool {
     PgPool::connect(&std::env::var(key).unwrap()).await.unwrap()

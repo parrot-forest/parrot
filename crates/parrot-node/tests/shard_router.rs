@@ -163,7 +163,9 @@ async fn shard_worker() {
     let config = ShardConfig::new("process", members.clone(), "router-process", authorities);
     let shared = std::env::var("SHARD_WORKER_MEMORY").as_deref() == Ok("partition");
     #[cfg(feature = "postgres")]
-    let router = if shared {
+    let router = if shared && std::env::var_os("SHARD_TEST_FENCE").is_some() {
+        postgres::install_shared(&node, config).await
+    } else if shared {
         shared_router(&node, config).await
     } else if std::env::var_os("SHARD_WORKER_MEMORY").is_some() {
         if std::env::var_os("SHARD_WORKER_PG_INPUT").is_some() {
@@ -647,6 +649,8 @@ enum Scenario {
     Memory,
     Shared,
     #[cfg(feature = "postgres")]
+    SharedPostgres,
+    #[cfg(feature = "postgres")]
     FenceOrder,
     #[cfg(feature = "postgres")]
     CrashRejoin,
@@ -786,6 +790,40 @@ async fn process_contract(scenario: Scenario) {
             matches!(scenario, Scenario::SuccessorLoss),
         )
         .await;
+        remote.shutdown().await.unwrap();
+        directory.close().await.unwrap();
+        return;
+    }
+    #[cfg(feature = "postgres")]
+    if matches!(scenario, Scenario::SharedPostgres) {
+        drop(sockets);
+        let mut peers = Vec::new();
+        for (i, config) in configs.iter().enumerate() {
+            peers.push(
+                worker_with_mode_and_input_and_pg(
+                    config,
+                    &members[i..=i],
+                    std::slice::from_ref(&peer),
+                    true,
+                    None,
+                    Some("partition"),
+                    None,
+                    None,
+                )
+                .await,
+            );
+            remote.connect(&members[i]).await.unwrap();
+        }
+        postgres::exercise_shared(&remote, &authority, &names).await;
+        for (child, name) in peers.into_iter().zip(names) {
+            control(&remote, name, "close", "").await;
+            finish(child, false).await;
+        }
+        assert!(owner(&authority, "/shards/process/partitions/0")
+            .await
+            .unwrap()
+            .holder
+            .is_none());
         remote.shutdown().await.unwrap();
         directory.close().await.unwrap();
         return;
