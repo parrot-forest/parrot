@@ -181,13 +181,18 @@ async fn postgres_partition_members_retire_independently() {
         let seen = history.clone();
         let create = move |m: PostgresPartitionMember| {
             let generation = m.member().generation;
-            seen.lock().unwrap().push(m);
-            Box::new(MemberCounter(generation))
+            let mut log = seen.lock().unwrap();
+            let fail = m.member().key == "retry" && log.len() == 3;
+            log.push(m);
+            if fail {
+                return Err(ActorError::MessageHandlingError("injected failure".into()));
+            }
+            Ok(Box::new(MemberCounter(generation)))
         };
         let factory = if family == "pg-shared-actor" {
-            PostgresPartitionMemberFactory::Actor(Arc::new(move |m| Ok(create(m))))
+            PostgresPartitionMemberFactory::Actor(Arc::new(move |m| Ok(create(m)?)))
         } else {
-            PostgresPartitionMemberFactory::Memory(Arc::new(move |m| Ok(create(m))))
+            PostgresPartitionMemberFactory::Memory(Arc::new(move |m| Ok(create(m)?)))
         };
         let router = node
             .install_postgres_managed_partitions(
@@ -248,8 +253,18 @@ async fn postgres_partition_members_retire_independently() {
         current.require_current(&mut tx).await.unwrap();
         sibling.require_current(&mut tx).await.unwrap();
         tx.commit().await.unwrap();
+        let retry = reference(&node, &router, "retry").await;
+        assert!(retry.send(Box::new(NGetTotal)).await.is_err());
+        let mut tx = pool.begin().await.unwrap();
+        let rejected = member(3).require_current(&mut tx).await.unwrap_err();
+        assert_eq!(
+            rejected.as_database_error().unwrap().code().as_deref(),
+            Some("55000")
+        );
+        tx.rollback().await.unwrap();
+        assert_eq!(generation(retry.as_ref()).await, first);
         router.close().await.unwrap();
-        for retired in [current, sibling] {
+        for retired in [current, sibling, member(4)] {
             let mut tx = pool.begin().await.unwrap();
             let stale = retired.require_current(&mut tx).await.unwrap_err();
             assert_eq!(

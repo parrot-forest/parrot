@@ -1479,6 +1479,43 @@ impl EntityHost {
         }
         Ok(())
     }
+    async fn create_target(
+        &mut self,
+        entity: ShardEntity,
+        ctx: Option<&dyn ActorContext>,
+    ) -> ActorResult<ActiveTarget> {
+        let factory = self.factory.get().clone();
+        Ok(match factory {
+            ShardEntityFactory::Actor(factory) => {
+                let mut actor = Owned::new(call(|| (factory)(entity))??);
+                if let Some(lifecycle) = &self.lifecycle {
+                    actor = Owned::new(lifecycle.observe(actor.take()));
+                }
+                let spawner = ctx
+                    .ok_or_else(|| error("shard child capability unavailable"))?
+                    .async_spawner()
+                    .ok_or_else(|| error("shard child capability unavailable"))?;
+                let child =
+                    resolve(call(|| spawner.spawn(actor.take(), Box::new(()), None))?).await?;
+                ActiveTarget::Actor(Owned::new(child))
+            }
+            ShardEntityFactory::Memory(factory) => {
+                ActiveTarget::Memory(Owned::new(call(|| (factory)(entity))??))
+            }
+        })
+    }
+
+    #[cfg(feature = "postgres")]
+    async fn revoke_member(&mut self, record: &OwnershipRecord, key: &str) -> ActorResult<()> {
+        if let Some(ticket) = self.member_ticket {
+            self.fencing
+                .member_fence(record, key, ticket, false, self.timeout)
+                .await?;
+            self.member_ticket = None;
+        }
+        Ok(())
+    }
+
     async fn work(
         &mut self,
         key: &str,
@@ -1537,6 +1574,8 @@ impl EntityHost {
             #[cfg(feature = "postgres")]
             let effect_ticket =
                 if self.fencing.partitions().is_some() && self.fencing.allows_takeover() {
+                    // Reconcile a failed factory or ambiguous registration before retrying.
+                    self.revoke_member(&record, key).await?;
                     let ticket = uuid::Uuid::new_v4();
                     self.member_ticket = Some(ticket);
                     self.fencing
@@ -1582,23 +1621,12 @@ impl EntityHost {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .insert(key.to_owned(), store.clone());
             }
-            let factory = self.factory.get().clone();
-            let target = match factory {
-                ShardEntityFactory::Actor(factory) => {
-                    let mut actor = Owned::new(call(|| (factory)(entity))??);
-                    if let Some(lifecycle) = &self.lifecycle {
-                        actor = Owned::new(lifecycle.observe(actor.take()));
-                    }
-                    let spawner = ctx
-                        .ok_or_else(|| error("shard child capability unavailable"))?
-                        .async_spawner()
-                        .ok_or_else(|| error("shard child capability unavailable"))?;
-                    let child =
-                        resolve(call(|| spawner.spawn(actor.take(), Box::new(()), None))?).await?;
-                    ActiveTarget::Actor(Owned::new(child))
-                }
-                ShardEntityFactory::Memory(factory) => {
-                    ActiveTarget::Memory(Owned::new(call(|| (factory)(entity))??))
+            let target = match self.create_target(entity, ctx).await {
+                Ok(target) => target,
+                Err(err) => {
+                    #[cfg(feature = "postgres")]
+                    self.revoke_member(&record, key).await?;
+                    return Err(err);
                 }
             };
             self.entities
