@@ -84,6 +84,38 @@ impl PartitionLayout {
         }
     }
 
+    /// Decode JSON configuration and apply the same admission checks as an
+    /// installed layout.
+    pub fn from_json(source: &str) -> ActorResult<Self> {
+        let layout: Self = serde_json::from_str(source)
+            .map_err(|e| error(format!("invalid partition layout JSON: {e}")))?;
+        layout.validate()?;
+        Ok(layout)
+    }
+
+    /// Decode TOML configuration and apply the same admission checks as an
+    /// installed layout.
+    pub fn from_toml(source: &str) -> ActorResult<Self> {
+        let layout: Self = toml::from_str(source)
+            .map_err(|e| error(format!("invalid partition layout TOML: {e}")))?;
+        layout.validate()?;
+        Ok(layout)
+    }
+
+    /// Serialize a validated layout as JSON for a deployment manifest.
+    pub fn to_json(&self) -> ActorResult<String> {
+        self.validate()?;
+        serde_json::to_string_pretty(self)
+            .map_err(|e| error(format!("cannot encode partition layout JSON: {e}")))
+    }
+
+    /// Serialize a validated layout as TOML for a static host configuration.
+    pub fn to_toml(&self) -> ActorResult<String> {
+        self.validate()?;
+        toml::to_string_pretty(self)
+            .map_err(|e| error(format!("cannot encode partition layout TOML: {e}")))
+    }
+
     pub fn validate(&self) -> ActorResult<()> {
         if !segment(&self.layout_id, 128)
             || self.revision == 0
@@ -384,6 +416,39 @@ mod scheme {
             layout.validate()?;
             Ok(layout)
         }
+
+        /// Serialize a validated layout as a portable Scheme association list.
+        pub fn to_sexp(&self) -> ActorResult<String> {
+            self.validate()?;
+            let groups = self
+                .authority_group_map
+                .iter()
+                .map(|group| format!("\"{group}\""))
+                .collect::<Vec<_>>()
+                .join(" ");
+            Ok(format!(
+                "((layout-id . \"{}\") (revision . {}) (mode . {}) \
+(partition-count . {}) (hash-algorithm . {}) (hash-seed . {}) \
+(key-codec . {}) (authority-group-map . ({})))",
+                self.layout_id,
+                self.revision,
+                match self.mode {
+                    PartitionMode::Direct => "direct",
+                    PartitionMode::Partitioned => "partitioned",
+                },
+                self.partition_count,
+                match self.hash_algorithm {
+                    PartitionHashAlgorithm::Sha256 => "sha256",
+                    PartitionHashAlgorithm::Fnv1aSplitMix64 => "fnv1a-split-mix64",
+                },
+                self.hash_seed,
+                match self.key_codec {
+                    PartitionKeyCodec::Utf8 => "utf8",
+                    PartitionKeyCodec::LengthPrefixed => "length-prefixed",
+                },
+                groups
+            ))
+        }
     }
 }
 
@@ -564,23 +629,17 @@ mod tests {
             key_codec: PartitionKeyCodec::LengthPrefixed,
             authority_group_map: vec!["directory-a".into(); 8],
         };
-        let json = serde_json::to_string(&layout).unwrap();
-        assert_eq!(
-            serde_json::from_str::<PartitionLayout>(&json).unwrap(),
-            layout
-        );
-        let toml = toml::to_string(&layout).unwrap();
-        assert_eq!(toml::from_str::<PartitionLayout>(&toml).unwrap(), layout);
+        let json = layout.to_json().unwrap();
+        assert_eq!(PartitionLayout::from_json(&json).unwrap(), layout);
+        let toml = layout.to_toml().unwrap();
+        assert_eq!(PartitionLayout::from_toml(&toml).unwrap(), layout);
 
         let mut alternate = layout.clone();
         alternate.hash_algorithm = PartitionHashAlgorithm::Fnv1aSplitMix64;
-        let json = serde_json::to_string(&alternate).unwrap();
-        let toml = toml::to_string(&alternate).unwrap();
-        assert_eq!(
-            serde_json::from_str::<PartitionLayout>(&json).unwrap(),
-            alternate
-        );
-        assert_eq!(toml::from_str::<PartitionLayout>(&toml).unwrap(), alternate);
+        let json = alternate.to_json().unwrap();
+        let toml = alternate.to_toml().unwrap();
+        assert_eq!(PartitionLayout::from_json(&json).unwrap(), alternate);
+        assert_eq!(PartitionLayout::from_toml(&toml).unwrap(), alternate);
     }
 
     #[cfg(feature = "scheme")]
@@ -601,6 +660,16 @@ mod tests {
         assert_eq!(
             alternate.hash_algorithm,
             PartitionHashAlgorithm::Fnv1aSplitMix64
+        );
+        let alternate_sexp = alternate.to_sexp().unwrap();
+        assert!(alternate_sexp.contains("(hash-algorithm . fnv1a-split-mix64)"));
+        assert_eq!(
+            PartitionLayout::from_sexp(&alternate_sexp).unwrap(),
+            alternate
+        );
+        assert_eq!(
+            PartitionLayout::from_sexp(&layout.to_sexp().unwrap()).unwrap(),
+            layout
         );
         let computed = PartitionLayout::from_scheme(
             "(list (cons 'mode 'partitioned) (cons 'partition-count (* 2 2)))",
