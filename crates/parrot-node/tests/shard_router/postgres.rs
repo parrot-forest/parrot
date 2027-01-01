@@ -8,11 +8,84 @@ use sqlx::PgPool;
 struct SharedAccount {
     member: PostgresPartitionMember,
     db: PgPool,
+    host: PgPool,
+}
+
+impl SharedAccount {
+    async fn durable(&self, op: &str, value: &str) -> Result<String, sqlx::Error> {
+        use parrot_node::sharding::postgres::{Admission, Next, Route, Status, Submission};
+        let route = Route {
+            tenant: "process-test",
+            application: "account",
+            unit: b"partition-0",
+            version: 2,
+            layout: 1,
+        };
+        if op == "init" {
+            let mut tx = self.host.begin().await?;
+            let version = self
+                .member
+                .create_route(
+                    &mut tx,
+                    Route {
+                        version: 1,
+                        ..route
+                    },
+                )
+                .await?;
+            tx.commit().await?;
+            return Ok(version.to_string());
+        }
+        let ops = self.member.postgres_operations(route);
+        let mut tx = self.db.begin().await?;
+        let receipt = ops
+            .accept(
+                &mut tx,
+                Submission {
+                    caller: "test",
+                    operation: op,
+                    canonical_input: value.as_bytes(),
+                    deadline_ms: 4_102_444_800_000,
+                    max_items: 1,
+                    max_bytes: 64,
+                },
+            )
+            .await?;
+        if let Admission::Replay(receipt) = receipt {
+            if receipt.status == Status::Completed {
+                tx.commit().await?;
+                return Ok(String::from_utf8(receipt.result.unwrap()).unwrap());
+            }
+            assert_eq!(receipt.status, Status::Claimed);
+        }
+        let Next::Compute(claim) = ops.claim(&mut tx, 60_000).await? else {
+            panic!("pending operation was not reclaimed")
+        };
+        tx.commit().await?;
+        let mut tx = self.db.begin().await?;
+        if claim.epoch == 1 {
+            gate(&mut tx, "member-claimed", 74).await;
+        }
+        let result = format!("committed-{}", claim.epoch);
+        ops.complete(&mut tx, &claim, &claim.input, result.as_bytes())
+            .await?;
+        tx.commit().await?;
+        Ok(result)
+    }
 }
 
 impl MemoryEntity for SharedAccount {
     fn receive<'a>(&'a mut self, msg: BoxedMessage) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
         Box::pin(async move {
+            if let Some(NPut(op, value)) = msg.downcast_ref::<NPut>() {
+                let outcome = self.durable(op, value).await.map_err(|e| {
+                    ActorError::MessageHandlingError(format!(
+                        "member SQLSTATE {}",
+                        e.as_database_error().unwrap().code().unwrap()
+                    ))
+                })?;
+                return Ok(Box::new(NGot(Some(outcome))) as BoxedMessage);
+            }
             let Some(NInc(delta)) = msg.downcast_ref::<NInc>() else {
                 return Ok(Box::new(NTotal(self.member.member().generation)) as BoxedMessage);
             };
@@ -43,14 +116,16 @@ impl MemoryEntity for SharedAccount {
 
 pub(super) async fn install_shared(node: &RunningNode, config: ShardConfig) -> ShardRouter {
     let business = pool("PARROT_TEST_PG_BUSINESS").await;
+    let host = pool("PARROT_TEST_PG_HOST").await;
     node.install_postgres_managed_partitions(
         config,
         PartitionLayout::partitioned("process", 1),
-        pool("PARROT_TEST_PG_HOST").await,
+        host.clone(),
         PostgresPartitionMemberFactory::Memory(Arc::new(move |member| {
             Ok(Box::new(SharedAccount {
                 member,
                 db: business.clone(),
+                host: host.clone(),
             }))
         })),
         ShardMembership::DirectProbes,
@@ -72,6 +147,15 @@ pub(super) async fn exercise_shared(
     authority: &OwnershipClusterClient,
     names: &[&str; 4],
 ) {
+    async fn put(actor: BoxedActorRef, op: &str, input: &str) -> ActorResult<String> {
+        Ok(actor
+            .send_with_timeout(Box::new(NPut(op.into(), input.into())), Some(WAIT))
+            .await?
+            .downcast::<NGot>()
+            .unwrap()
+            .0
+            .unwrap())
+    }
     async fn add(actor: BoxedActorRef, delta: u64) -> ActorResult<u64> {
         Ok(actor
             .send_with_timeout(Box::new(NInc(delta)), Some(WAIT))
@@ -95,14 +179,27 @@ pub(super) async fn exercise_shared(
     assert_eq!(first.holder.as_deref(), Some(names[0]));
     let mut pause = admin.begin().await.unwrap();
     gate(&mut pause, "member-controller", 73).await;
+    gate(&mut pause, "claim-controller", 74).await;
+    assert_eq!(put(actor(0, "c"), "init", "").await.unwrap(), "2");
+    let pending = tokio::spawn(put(actor(0, "c"), "write", "stored"));
+    blocked(&admin, "shard_business_user", Some("member-claimed")).await;
     let delayed = tokio::spawn(add(actor(0, "a"), 1000));
     blocked(&admin, "shard_business_user", Some("member-before")).await;
     assert_eq!(add(actor(1, "b"), 11).await.unwrap(), 18);
     assert_eq!(add(actor(1, "a"), 13).await.unwrap(), 18);
+    assert_eq!(
+        put(actor(1, "c"), "write", "stored").await.unwrap(),
+        "committed-2"
+    );
     let second = owner(authority, resource).await.unwrap();
     assert!(second.generation > first.generation);
     assert_eq!(second.holder.as_deref(), Some(names[1]));
     pause.commit().await.unwrap();
+    let rejected = pending.await.unwrap().unwrap_err();
+    assert!(
+        rejected.to_string().contains("SQLSTATE 55000"),
+        "{rejected}"
+    );
     let err = delayed.await.unwrap().unwrap_err();
     assert!(err.to_string().contains("SQLSTATE 55000"), "{err}");
     assert!(add(actor(0, "b"), 2000)
@@ -111,6 +208,23 @@ pub(super) async fn exercise_shared(
         .to_string()
         .contains("superseded"));
     control(remote, names[0], "close", "").await;
+    assert_eq!(
+        put(actor(1, "c"), "write", "stored").await.unwrap(),
+        "committed-2"
+    );
+    let conflict = put(actor(1, "c"), "write", "changed").await.unwrap_err();
+    assert!(
+        conflict.to_string().contains("SQLSTATE P0003"),
+        "{conflict}"
+    );
+    let state: (i64, i64, Vec<u8>) = sqlx::query_as(
+        "SELECT revision, through_seq, snapshot FROM parrot_shard.entity_state
+         WHERE tenant='process-test' AND entity_key='c'::bytea",
+    )
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    assert_eq!(state, (1, 1, b"stored".to_vec()));
     assert_eq!(add(actor(1, "a"), 1).await.unwrap(), 19);
     assert_eq!(add(actor(1, "b"), 2).await.unwrap(), 20);
     assert_eq!(owner(authority, resource).await.unwrap(), second);

@@ -9,6 +9,12 @@ GRANT EXECUTE ON FUNCTION parrot_shard.activate_member(text,text,numeric,text,te
     parrot_shard.retire_member(text,text,text,uuid) TO shard_host;
 GRANT USAGE ON SCHEMA parrot_shard TO shard_business_user;
 GRANT EXECUTE ON FUNCTION parrot_shard.require_member(text,text,text,uuid) TO shard_business_user;
+GRANT EXECUTE ON FUNCTION parrot_shard.create_member_route(parrot_shard.route_proof,bytea) TO shard_host;
+GRANT EXECUTE ON FUNCTION
+    parrot_shard.accept_operation(parrot_shard.route_proof,bytea,text,text,bytea,timestamptz,bigint,bigint),
+    parrot_shard.claim_operation(parrot_shard.route_proof,bytea,integer),
+    parrot_shard.complete_operation(parrot_shard.route_proof,bytea,bigint,bigint,bigint,bytea,bytea)
+    TO shard_business_user;
 GRANT EXECUTE ON FUNCTION parrot_shard.heartbeat(text,text,text), parrot_shard.host_pulse(text,text,text) TO shard_host;
 GRANT EXECUTE ON FUNCTION parrot_shard.require_current(text,text,uuid) TO shard_logic;
 CREATE SCHEMA shard_business AUTHORIZATION shard_logic;
