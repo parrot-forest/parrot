@@ -71,6 +71,35 @@ reject "SET ROLE app_reader; $observe" 42501
 reject "SET ROLE app_reader; UPDATE parrot_shard.routing_gate SET phase='active'" 42501
 printf 'PASS initialization, scope, group, ticket and role isolation\n'
 
+partition="'managed-group','/shards/managed/partitions/0'"
+activate="SELECT parrot_shard.activate_member($partition"
+require="SELECT parrot_shard.require_member($partition"
+retire="SELECT parrot_shard.retire_member($partition"
+third="00000000-0000-4000-8000-000000000003"
+reject "SET ROLE app_reader; $activate,1,'a','left','$old')" 42501
+reject "SET ROLE app_reader; $retire,'left','$old')" 42501
+reject "SET ROLE app_reader; $require,'left','$old')" 42501
+reject "SET synchronous_commit=off; $activate,1,'a','left','$old')" 55000
+check "$activate,1,'a','left','$old')" "$old"
+check "$activate,1,'a','right','$new')" "$new"
+check "$require,'left','$old')" ""
+reject "$require,'right','$old')" 55000
+reject "SELECT parrot_shard.require_current($partition,'$old')" 55000
+check "$retire,'left','$old')" ""
+reject "$require,'left','$old')" 55000
+check "$require,'right','$new')" ""
+check "$activate,1,'a','left','$third')" "$third"
+check "$retire,'left','$old')" ""
+check "$require,'left','$third')" ""
+check "$activate,2,'b','left','$new')" "$new"
+reject "$require,'left','$third')" 55000
+reject "$require,'right','$new')" 55000
+reject "$activate,1,'a','left','$old')" 55000
+check "SELECT parrot_shard.install($partition,2,'b',NULL)" ""
+check "SELECT count(*) FROM parrot_shard.partition_member" 0
+reject "$activate,2,'b','left','$third')" 55000
+printf 'PASS partition member isolation, reactivation, stale retirement and takeover\n'
+
 journal="SELECT parrot_shard.compare_migration_journal('tenant','app','family'"
 read_journal="SELECT convert_from(parrot_shard.read_migration_journal('tenant','app','family'),'UTF8')"
 reject "SET ROLE app_reader; $read_journal" 42501
