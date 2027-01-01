@@ -4,7 +4,7 @@ use super::{ToolRunner, ToolRuntimeError, EXECUTION_DEADLINE};
 use parrot_agent_core::{
     AgentValue, ChatMessage, ContentPart, MessageRole, ToolCall, ToolDefinition,
 };
-use parrot_agent_durable::{IdempotencyClaim, IdempotencyStore, StoreError};
+use parrot_agent_durable::{ClaimState, IdempotencyClaim, IdempotencyStore, StoreError};
 use parrot_agent_provider_api::{
     FinishReason, ModelRequest, ModelResponse, Provider, ProviderError, ProviderEvent, RunUsage,
     ToolCallDelta,
@@ -342,11 +342,21 @@ impl ToolLoopExecutor {
         let key = format!("agent:round:{key}");
         let unknown = || ToolLoopError::Unknown(request.request_id.clone());
         let reserved = self.provider.input_byte_reservation(request)?;
-        if self.ledger.claim(&key, &fingerprint).await? == IdempotencyClaim::Existing {
-            let Some(AgentValue::Bytes(bytes)) = self.ledger.result(&key).await? else {
+        let replay = |saved| {
+            let Some(AgentValue::Bytes(bytes)) = saved else {
                 return Err(unknown());
             };
-            return serde_json::from_slice(&bytes).map_err(|_| Invalid("invalid round receipt"));
+            serde_json::from_slice(&bytes).map_err(|_| Invalid("invalid round receipt"))
+        };
+        if let Some(existing) =
+            tokio::time::timeout_at(deadline, self.ledger.inspect_claim(&key, &fingerprint))
+                .await
+                .map_err(|_| ToolLoopError::Deadline)??
+        {
+            return match existing {
+                ClaimState::Pending => Err(unknown()),
+                ClaimState::Completed(saved) => replay(Some(saved)),
+            };
         }
         let at = self
             .provider
@@ -356,7 +366,21 @@ impl ToolLoopExecutor {
         if Instant::now() >= at {
             return Err(ToolLoopError::Deadline);
         }
-        RunUsage::reserve_call_with_input(reserved)?;
+        let reservation = RunUsage::hold_call_with_input(reserved)?;
+        let claim = tokio::time::timeout_at(at, self.ledger.claim(&key, &fingerprint))
+            .await
+            .map_err(|_| unknown())??;
+        if claim == IdempotencyClaim::Existing {
+            drop(reservation);
+            let saved = tokio::time::timeout_at(at, self.ledger.result(&key))
+                .await
+                .map_err(|_| unknown())??;
+            return replay(saved);
+        }
+        if Instant::now() >= at {
+            return Err(unknown());
+        }
+        reservation.commit()?;
         let (tx, rx) = mpsc::channel(8);
         let stream = async {
             self.provider
@@ -375,7 +399,12 @@ impl ToolLoopExecutor {
         delta.input_bytes = delta.input_bytes.saturating_sub(reserved);
         RunUsage::account_response(&delta)?;
         let bytes = serde_json::to_vec(&round).map_err(|_| Invalid("cannot encode receipt"))?;
-        self.ledger.complete(&key, AgentValue::Bytes(bytes)).await?;
+        tokio::time::timeout_at(
+            deadline,
+            self.ledger.complete(&key, AgentValue::Bytes(bytes)),
+        )
+        .await
+        .map_err(|_| unknown())??;
         Ok(round)
     }
 

@@ -238,6 +238,30 @@ impl Setup {
 }
 
 #[tokio::test]
+async fn budget_rejection_does_not_create_an_unknown_round() {
+    use parrot_agent::{core::UsageBudget, provider_api::RunUsage, runtime::ToolLoopError};
+    let s = Setup::new("ok").await;
+    let exec = s.runner(true, Default::default());
+    let denied = RunUsage::new(UsageBudget {
+        max_calls: 0,
+        ..Default::default()
+    });
+    let run = || exec.run("r", s.request.clone(), None);
+    assert!(matches!(
+        denied.scope(run()).await,
+        Err(ToolLoopError::Budget(_))
+    ));
+    assert_eq!(s.model.hits.load(SeqCst), 0);
+    let meter = RunUsage::new(Default::default());
+    meter.scope(run()).await.unwrap();
+    assert_eq!(s.model.hits.load(SeqCst), 2);
+    let paid = meter.totals();
+    meter.scope(run()).await.unwrap();
+    assert_eq!(paid, meter.totals());
+    assert_eq!(s.model.hits.load(SeqCst), 2);
+}
+
+#[tokio::test]
 async fn resumed_calls_obey_tighter_byte_limits() {
     let s = Setup::new("ok").await;
     assert!(s

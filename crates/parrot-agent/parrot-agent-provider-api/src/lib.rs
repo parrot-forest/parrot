@@ -31,8 +31,49 @@ pub struct RunUsage {
 struct UsageState {
     limit: UsageBudget,
     totals: UsageTotals,
+    pending: UsageTotals,
     failure: Option<BudgetError>,
     sealed: bool,
+}
+
+/// Holds capacity during durable claim acquisition. Dropping an uncommitted
+/// reservation (including a cancelled wait) does not bill the invocation.
+#[must_use]
+pub struct CallReservation {
+    owner: Option<RunUsage>,
+    delta: UsageTotals,
+}
+
+impl CallReservation {
+    fn release(&mut self, commit: bool) -> Result<(), BudgetError> {
+        let Some(owner) = self.owner.take() else {
+            return Ok(());
+        };
+        let mut state = owner.state.lock().unwrap();
+        state.pending.calls -= 1;
+        state.pending.bytes -= self.delta.bytes;
+        if commit {
+            if state.sealed {
+                return Err(BudgetError::Exceeded("closed usage meter"));
+            }
+            if let Some(error) = &state.failure {
+                return Err(error.clone());
+            }
+            let limit = state.limit;
+            state.totals.accumulate(limit, self.delta)?;
+        }
+        Ok(())
+    }
+
+    pub fn commit(mut self) -> Result<(), BudgetError> {
+        self.release(true)
+    }
+}
+
+impl Drop for CallReservation {
+    fn drop(&mut self) {
+        let _ = self.release(false);
+    }
 }
 
 impl RunUsage {
@@ -90,7 +131,9 @@ impl RunUsage {
         if let Some(error) = state.failure.clone() {
             return Err(error);
         }
-        if state.totals != UsageTotals::default() && state.totals != totals {
+        if state.pending.calls != 0
+            || (state.totals != UsageTotals::default() && state.totals != totals)
+        {
             return Err(BudgetError::Exceeded("conflicting invocation meter"));
         }
         UsageTotals::default().accumulate(limit, totals)?;
@@ -131,7 +174,12 @@ impl RunUsage {
             return Err(error.clone());
         }
         let limit = state.limit;
-        let result = delta.and_then(|delta| state.totals.accumulate(limit, delta));
+        let result = delta.and_then(|delta| {
+            let mut used = state.totals;
+            used.accumulate(limit, state.pending)?;
+            used.accumulate(limit, delta)?;
+            state.totals.accumulate(limit, delta)
+        });
         if let Err(error) = &result {
             state.failure = Some(error.clone());
         }
@@ -140,6 +188,33 @@ impl RunUsage {
 
     pub fn reserve_call() -> Result<(), BudgetError> {
         Self::reserve_call_with_input(0)
+    }
+
+    pub fn hold_call_with_input(bytes: u64) -> Result<CallReservation, BudgetError> {
+        let owner = Self::current();
+        let delta = UsageTotals {
+            calls: 1,
+            bytes,
+            ..Default::default()
+        };
+        if let Some(meter) = &owner {
+            let mut state = meter.state.lock().unwrap();
+            if state.sealed {
+                return Err(BudgetError::Exceeded("closed usage meter"));
+            }
+            if let Some(error) = &state.failure {
+                return Err(error.clone());
+            }
+            let limit = state.limit;
+            let mut used = state.totals;
+            used.accumulate(limit, state.pending)?;
+            if let Err(error) = used.accumulate(limit, delta) {
+                state.failure = Some(error.clone());
+                return Err(error);
+            }
+            state.pending.accumulate(limit, delta)?;
+        }
+        Ok(CallReservation { owner, delta })
     }
 
     pub fn reserve_call_with_input(bytes: u64) -> Result<(), BudgetError> {
