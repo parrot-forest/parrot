@@ -1689,6 +1689,67 @@ async fn postgres_timer_blocked_ack_and_nack_cannot_modify_an_expired_claim() {
     }
 }
 
+#[test]
+fn postgres_fenced_timer_releases_row_before_worker_stops_polling() {
+    let Some(url) = database_url() else { return };
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let first = runtime();
+    let second = runtime();
+    let original = first.block_on(store()).unwrap();
+    let successor = second.block_on(async {
+        let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+        PostgresAtomicDurableStore::new(pool, original.namespace().clone())
+    });
+    for key in ["ack", "nack"] {
+        let stale = first.block_on(async {
+            original
+                .schedule(TimerRecord {
+                    timer_id: key.into(),
+                    run_id: "run-1".into(),
+                    due_unix_ms: 1,
+                })
+                .await
+                .unwrap();
+            let claim = original
+                .claim_due(1, "old".into(), 30_000)
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            sqlx::query(
+                "update orchestration_timers set claim_expires_unix_ms=1
+                         where application_id=$1 and timer_id=$2",
+            )
+            .bind(&original.namespace().application_id)
+            .bind(key)
+            .execute(original.pool())
+            .await
+            .unwrap();
+            let result = if key == "ack" {
+                TimerStore::ack(&original, &claim).await
+            } else {
+                TimerStore::nack(&original, &claim, 999).await
+            };
+            assert!(matches!(result, Err(DurableError::Fenced)));
+            claim
+        });
+        // No background task on the original runtime can flush a deferred rollback.
+        second.block_on(async {
+            let mut claims = successor.claim_due(1, "new".into(), 30_000).await.unwrap();
+            assert_eq!(claims.len(), 1, "timer still locked after rejected {key}");
+            let next = claims.pop().unwrap();
+            assert_eq!(next.timer, stale.timer);
+            assert_eq!(next.fencing_token, stale.fencing_token + 1);
+            TimerStore::ack(&successor, &next).await.unwrap();
+        });
+    }
+}
+
 #[tokio::test]
 async fn postgres_timer_batches_skip_locked_keep_order_and_never_overlap() {
     let Some(store) = store().await else { return };

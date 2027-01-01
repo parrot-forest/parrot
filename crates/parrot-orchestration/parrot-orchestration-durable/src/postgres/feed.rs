@@ -52,6 +52,21 @@ impl PostgresAtomicDurableStore {
         self.publish_feed_before(tx, events, None).await
     }
 
+    // SKIP LOCKED consumers may take over as soon as a timer operation
+    // returns. Do not defer releasing their rows to the pool's cleanup task.
+    pub(super) async fn publish_timer_feed<'c>(
+        &self,
+        mut tx: Transaction<'c, Postgres>,
+        events: &[EventEnvelope],
+        expiry: Option<i64>,
+    ) -> Result<Transaction<'c, Postgres>, DurableError> {
+        if let Err(error) = self.publish_feed_before(&mut tx, events, expiry).await {
+            tx.rollback().await.map_err(sql_error)?;
+            return Err(error);
+        }
+        Ok(tx)
+    }
+
     pub(super) async fn publish_feed_before(
         &self,
         tx: &mut Transaction<'_, Postgres>,

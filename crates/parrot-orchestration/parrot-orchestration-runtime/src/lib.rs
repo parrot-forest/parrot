@@ -8118,7 +8118,23 @@ impl InlineRuntime {
         })
     }
 
-    async fn execute_batch(
+    // Construct and pin here so neither dispatch path in run_inner needs
+    // space for the batch future while polling a nested agent or workflow.
+    fn execute_batch<'a>(
+        &'a self,
+        jobs: &'a [(NodeSpec, Arc<dyn NodeExecutor>, NodeContext)],
+        cancellation: &'a CancellationHandle,
+        deadline: Instant,
+        budget: &'a mut WaveBudget,
+        events: &'a mut RunEvents,
+        start: wave::BatchStart<'a>,
+    ) -> impl std::future::Future<
+        Output = Result<Vec<Result<NodeExecution, RuntimeError>>, RuntimeError>,
+    > + 'a {
+        Box::pin(self.execute_batch_inner(jobs, cancellation, deadline, budget, events, start))
+    }
+
+    async fn execute_batch_inner(
         &self,
         jobs: &[(NodeSpec, Arc<dyn NodeExecutor>, NodeContext)],
         cancellation: &CancellationHandle,

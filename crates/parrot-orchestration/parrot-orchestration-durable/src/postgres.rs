@@ -2315,7 +2315,7 @@ impl TimerStore for PostgresAtomicDurableStore {
             .min()
             .map(|ms| sql_i64_u64(ms, "timer claim expiry"))
             .transpose()?;
-        self.publish_feed_before(&mut tx, &batch, earliest).await?;
+        let tx = self.publish_timer_feed(tx, &batch, earliest).await?;
         self.finish_write(tx, "claim-timers", &owner, now_unix_ms)
             .await?;
         Ok(claims)
@@ -2347,13 +2347,17 @@ impl TimerStore for PostgresAtomicDurableStore {
         .fetch_optional(&mut *tx)
         .await
         .map_err(sql_error)?;
-        let delay = delay.ok_or(DurableError::Fenced)?;
-        self.publish_feed_before(
-            &mut tx,
-            &[self.timer_event(claim, EventType::TimerDelivered)],
-            Some(expiry),
-        )
-        .await?;
+        let Some(delay) = delay else {
+            tx.rollback().await.map_err(sql_error)?;
+            return Err(DurableError::Fenced);
+        };
+        let tx = self
+            .publish_timer_feed(
+                tx,
+                &[self.timer_event(claim, EventType::TimerDelivered)],
+                Some(expiry),
+            )
+            .await?;
         self.finish_write(tx, "ack-timer", &claim.timer.timer_id, claim.fencing_token)
             .await?;
         if let Some(m) = parrot_orchestration_runtime::metrics::Metrics::current() {
@@ -2391,14 +2395,16 @@ impl TimerStore for PostgresAtomicDurableStore {
         .await
         .map_err(sql_error)?;
         if result.rows_affected() == 0 {
+            tx.rollback().await.map_err(sql_error)?;
             return Err(DurableError::Fenced);
         }
-        self.publish_feed_before(
-            &mut tx,
-            &[self.timer_event(claim, EventType::TimerRescheduled)],
-            Some(expiry),
-        )
-        .await?;
+        let tx = self
+            .publish_timer_feed(
+                tx,
+                &[self.timer_event(claim, EventType::TimerRescheduled)],
+                Some(expiry),
+            )
+            .await?;
         self.finish_write(tx, "nack-timer", &claim.timer.timer_id, claim.fencing_token)
             .await
     }
