@@ -98,6 +98,8 @@ reject "SELECT * FROM parrot_shard.accept_operation($member_v1,'right',$member_a
 reject "SET synchronous_commit=local; SELECT * FROM parrot_shard.accept_operation($member_v1,'left',$member_args)" 55000
 check "SELECT * FROM parrot_shard.accept_operation($member_v1,'left',$member_args)" '1|Pending||t'
 check "SELECT epoch FROM parrot_shard.claim_operation($member_v1,'left',60000)" 1
+reject "SELECT parrot_shard.freeze_member_route($member_v1,'left')" 55000
+check "SELECT phase,gate_version FROM parrot_shard.observe_route($member_scope)" "active|2"
 check "$retire,'left','$old')" ""
 reject "$require,'left','$old')" 55000
 check "$require,'right','$new')" ""
@@ -110,12 +112,52 @@ check "SELECT epoch FROM parrot_shard.claim_operation($member_v2,'left',60000)" 
 check "SELECT parrot_shard.complete_operation($member_v2,'left',1,2,0,'state','reply')" 1
 check "SELECT outcome,convert_from(response,'UTF8'),inserted FROM parrot_shard.accept_operation($member_v2,'left',$member_args)" 'Completed|reply|f'
 printf 'PASS partition route, inbox, member-bound reclaim, snapshot and replay\n'
+next_partition="'managed-next','/shards/managed/partitions/3'"
+next_sealed="ROW($member_scope,4,2,$next_partition,'$old')::parrot_shard.route_proof"
+next_active="ROW($member_scope,5,2,$next_partition,'$old')::parrot_shard.route_proof"
+check "SELECT parrot_shard.activate_member($next_partition,1,'c','left','$old')" "$old"
+reject "SET ROLE app_reader; SELECT parrot_shard.freeze_member_route($member_v2,'left')" 42501
+reject "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT parrot_shard.freeze_member_route($member_v2,'left')" 55000
+check "SELECT parrot_shard.freeze_member_route($member_v2,'left')" 3
+check "SELECT parrot_shard.seal_route($member_scope,3,1)" 4
+reject "SELECT parrot_shard.activate_member_route($next_sealed,'left',1)" 55000
 check "$activate,2,'b','left','$new')" "$new"
 reject "SELECT * FROM parrot_shard.accept_operation($member_v2,'left',$member_args)" 55000
 reject "$require,'left','$third')" 55000
 reject "$require,'right','$new')" 55000
 reject "$activate,1,'a','left','$old')" 55000
 check "SELECT parrot_shard.install($partition,2,'b',NULL)" ""
+reject "SET ROLE app_reader; SELECT parrot_shard.activate_member_route($next_sealed,'left',1)" 42501
+reject "SELECT parrot_shard.activate_member_route($next_sealed,'left',0)" 55000
+reject "SELECT parrot_shard.activate_member_route($next_sealed,'right',1)" 55000
+check "SELECT phase,gate_version FROM parrot_shard.observe_route($member_scope)" "sealed|4"
+check "SELECT parrot_shard.activate_member_route($next_sealed,'left',1)" 5
+reject "SELECT parrot_shard.activate_member_route($next_sealed,'left',1)" 55000
+check "SELECT outcome,inserted FROM parrot_shard.accept_operation($next_active,'left',$member_args)" "Completed|f"
+check "SELECT parrot_shard.freeze_member_route($next_active,'left')" 6
+check "SELECT parrot_shard.seal_route($member_scope,6,1)" 7
+check "SELECT parrot_shard.install($next_partition,1,'c',NULL)" ""
+check "$activate,3,'a','left','$third')" "$third"
+back_stale="ROW($member_scope,7,1,$partition,'$third')::parrot_shard.route_proof"
+back_sealed="ROW($member_scope,7,3,$partition,'$third')::parrot_shard.route_proof"
+back_active="ROW($member_scope,8,3,$partition,'$third')::parrot_shard.route_proof"
+reject "SELECT parrot_shard.activate_member_route($back_stale,'left',1)" 55000
+check "SELECT parrot_shard.activate_member_route($back_sealed,'left',1)" 8
+reject "SELECT * FROM parrot_shard.accept_operation($member_v2,'left',$member_args)" 55000
+check "SELECT outcome,inserted FROM parrot_shard.accept_operation($back_active,'left',$member_args)" "Completed|f"
+check "SELECT parrot_shard.freeze_member_route($back_active,'left')" 9
+check "SELECT parrot_shard.seal_route($member_scope,9,1)" 10
+same_slot="ROW($member_scope,10,4,$partition,'$third')::parrot_shard.route_proof"
+reject "SELECT parrot_shard.activate_member_route($same_slot,'left',1)" 55000
+check "SELECT parrot_shard.install($partition,3,'a',NULL)" ""
+check "$activate,4,'a','left','$new')" "$new"
+new_slot="ROW($member_scope,10,4,$partition,'$new')::parrot_shard.route_proof"
+new_active="ROW($member_scope,11,4,$partition,'$new')::parrot_shard.route_proof"
+check "SELECT parrot_shard.activate_member_route($new_slot,'left',1)" 11
+check "SELECT outcome,inserted FROM parrot_shard.accept_operation($new_active,'left',$member_args)" "Completed|f"
+check "SELECT parrot_shard.install($partition,4,'a',NULL)" ""
+printf 'PASS same partition requires replacement generation and preserves receipt\n'
+printf 'PASS drained member route, stale watermark, cutover and forward-version rollback\n'
 check "SELECT count(*) FROM parrot_shard.partition_member" 0
 reject "$activate,2,'b','left','$third')" 55000
 printf 'PASS partition member isolation, reactivation, stale retirement and takeover\n'

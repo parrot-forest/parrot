@@ -80,8 +80,40 @@ impl super::PostgresPartitionMember {
         tx: &mut PgTransaction<'_>,
         route: Route<'_>,
     ) -> Result<i64, Error> {
-        self.postgres_operations(route)
+        self.postgres_operations(route)?
             .query("SELECT parrot_shard.create_member_route(ROW($1,$2,$3,$4,$5,$6,$7,$8,$9::text::uuid)::parrot_shard.route_proof,$10)")
+            .fetch_one(&mut **tx)
+            .await?
+            .try_get(0)
+    }
+
+    /// Freeze the active routing unit only after every accepted operation has
+    /// settled. Seal the returned version with the controller's final watermark.
+    pub async fn freeze_route(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        route: Route<'_>,
+    ) -> Result<i64, Error> {
+        self.postgres_operations(route)?
+            .query("SELECT parrot_shard.freeze_member_route(ROW($1,$2,$3,$4,$5,$6,$7,$8,$9::text::uuid)::parrot_shard.route_proof,$10)")
+            .fetch_one(&mut **tx)
+            .await?
+            .try_get(0)
+    }
+
+    /// Open a sealed route after retiring the source partition and verifying
+    /// the restored watermark. Requires migration 014 and a shared database.
+    /// Supply the sealed gate version and a strictly newer layout even on
+    /// rollback. Publish the returned version only after committing.
+    pub async fn activate_route(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        route: Route<'_>,
+        restored_seq: i64,
+    ) -> Result<i64, Error> {
+        self.postgres_operations(route)?
+            .query(routed!("activate_member_route", "$11"))
+            .bind(restored_seq)
             .fetch_one(&mut **tx)
             .await?
             .try_get(0)
@@ -89,8 +121,13 @@ impl super::PostgresPartitionMember {
 
     /// Operations use the member's own key and ticket. The caller supplies
     /// the trusted routing manifest and must authorize each request.
-    pub fn postgres_operations<'a>(&'a self, route: Route<'a>) -> Operations<'a> {
-        Operations::new(&self.activation, route)
+    pub fn postgres_operations<'a>(&'a self, route: Route<'a>) -> Result<Operations<'a>, Error> {
+        if u64::try_from(route.layout).ok() != Some(self.layout_revision) {
+            return Err(Error::Protocol(
+                "route layout differs from member installation".into(),
+            ));
+        }
+        Ok(Operations::new(&self.activation, route))
     }
 }
 

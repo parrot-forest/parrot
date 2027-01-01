@@ -34,6 +34,7 @@ impl PartitionMember {
 pub struct PostgresPartitionMember {
     member: PartitionMember,
     pub(super) activation: postgres::Activation,
+    pub(super) layout_revision: u64,
 }
 
 #[cfg(feature = "postgres")]
@@ -78,6 +79,7 @@ impl PostgresPartitionMemberFactory {
             Ok::<_, ActorError>(PostgresPartitionMember {
                 member: PartitionMember::from_entity(&layout, e),
                 activation,
+                layout_revision: layout.revision,
             })
         };
         match self {

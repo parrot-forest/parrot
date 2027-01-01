@@ -36,7 +36,7 @@ impl SharedAccount {
             tx.commit().await?;
             return Ok(version.to_string());
         }
-        let ops = self.member.postgres_operations(route);
+        let ops = self.member.postgres_operations(route)?;
         let mut tx = self.db.begin().await?;
         let receipt = ops
             .accept(

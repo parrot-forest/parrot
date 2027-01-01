@@ -170,6 +170,10 @@ async fn postgres_partition_members_retire_independently() {
     )
     .await
     .unwrap();
+    const TARGET: &str = "PARROT_GATE_RESTORE_MEMBERS";
+    if std::env::var_os(TARGET).is_some() {
+        return restore_partition_members(pool).await;
+    }
     let (_data, mut directory, node, routes) = isolated(30000).await;
     for family in ["pg-shared-actor", "pg-shared-memory"] {
         let config = ShardConfig::new(
@@ -232,7 +236,7 @@ async fn postgres_partition_members_retire_independently() {
         let mut init = pool.begin().await.unwrap();
         route.version = old.create_route(&mut init, route).await.unwrap();
         assert_eq!(route.version, 2);
-        let original = old.postgres_operations(route);
+        let original = old.postgres_operations(route).unwrap();
         assert!(matches!(
             original.accept(&mut init, input("first")).await.unwrap(),
             Admission::Inserted(_)
@@ -270,7 +274,7 @@ async fn postgres_partition_members_retire_independently() {
         task.await.unwrap().unwrap();
         assert_eq!(generation(a.as_ref()).await, first);
         let current = member(2);
-        let successor = current.postgres_operations(route);
+        let successor = current.postgres_operations(route).unwrap();
         let mut failed = pool.begin().await.unwrap();
         let stale_write = original
             .complete(&mut failed, &abandoned, b"late", b"late")
@@ -323,6 +327,7 @@ async fn postgres_partition_members_retire_independently() {
         assert_eq!(next.revision, 1);
         assert!(sibling
             .postgres_operations(route)
+            .unwrap()
             .lookup(&mut verify, "customer", "first")
             .await
             .unwrap()
@@ -349,6 +354,19 @@ async fn postgres_partition_members_retire_independently() {
         );
         tx.rollback().await.unwrap();
         assert_eq!(generation(retry.as_ref()).await, first);
+        let mut freeze = pool.begin().await.unwrap();
+        route.version = current.freeze_route(&mut freeze, route).await.unwrap();
+        assert_eq!(route.version, 3);
+        route.version = sqlx::query_scalar("SELECT parrot_shard.seal_route($1,$2,$3,$4,$5,1)")
+            .bind(route.tenant)
+            .bind(route.application)
+            .bind(family)
+            .bind(route.unit)
+            .bind(route.version)
+            .fetch_one(&mut *freeze)
+            .await
+            .unwrap();
+        freeze.commit().await.unwrap();
         router.close().await.unwrap();
         for retired in [current, sibling, member(4)] {
             let mut tx = pool.begin().await.unwrap();
@@ -359,6 +377,104 @@ async fn postgres_partition_members_retire_independently() {
             );
             tx.rollback().await.unwrap();
         }
+        assert_eq!(route.version, 4);
+        assert!(old
+            .postgres_operations(Route { layout: 2, ..route })
+            .is_err());
+    }
+    node.shutdown().await.unwrap();
+    directory.close().await.unwrap();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "concurrency::postgres_partition_members_retire_independently",
+            "--nocapture",
+        ])
+        .env(TARGET, "1")
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+        "{} {}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+}
+
+#[cfg(feature = "postgres")]
+async fn restore_partition_members(pool: sqlx::PgPool) {
+    use parrot_node::sharding::postgres::{Admission, Route, Submission};
+    use parrot_node::sharding::{PostgresPartitionMemberFactory, ShardMembership};
+    let (_data, mut directory, node, routes) = isolated_group(30000, "target-capacity").await;
+    for family in ["pg-shared-actor", "pg-shared-memory"] {
+        let mut route = Route {
+            tenant: "managed-host",
+            application: "test",
+            unit: b"partition-zero",
+            version: 4,
+            layout: 2,
+        };
+        let history = Arc::new(Mutex::new(Vec::new()));
+        let mut target = (2..=32)
+            .map(|n| PartitionLayout::partitioned(family, n))
+            .find(|layout| layout.partition_for("a").unwrap() != 0)
+            .unwrap();
+        target.revision = 2;
+        let seen = history.clone();
+        let destination = node
+            .install_postgres_managed_partitions(
+                ShardConfig::new(
+                    family,
+                    vec![NodeAddr::mem("capacity-host")],
+                    "target-capacity",
+                    routes.clone(),
+                ),
+                target,
+                pool.clone(),
+                PostgresPartitionMemberFactory::Memory(Arc::new(move |m| {
+                    let generation = m.member().generation;
+                    seen.lock().unwrap().push(m);
+                    Ok(Box::new(MemberCounter(generation)))
+                })),
+                ShardMembership::DirectProbes,
+                Default::default(),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let next = reference(&node, &destination, "a").await;
+        assert!(generation(next.as_ref()).await > 0);
+        let moved = history.lock().unwrap()[0].clone();
+        assert!(moved
+            .postgres_operations(Route { layout: 1, ..route })
+            .is_err());
+        assert_ne!(moved.member().partition, 0);
+        let mut activate = pool.begin().await.unwrap();
+        route.version = moved.activate_route(&mut activate, route, 1).await.unwrap();
+        assert_eq!(route.version, 5);
+        let Admission::Replay(replay) = moved
+            .postgres_operations(route)
+            .unwrap()
+            .accept(
+                &mut activate,
+                Submission {
+                    caller: "customer",
+                    operation: "first",
+                    canonical_input: b"add",
+                    deadline_ms: 4_102_444_800_000,
+                    max_items: 1,
+                    max_bytes: 3,
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("layout cutover lost the first receipt")
+        };
+        assert_eq!(replay.result.unwrap(), b"ok");
+        activate.commit().await.unwrap();
+        destination.close().await.unwrap();
     }
     node.shutdown().await.unwrap();
     directory.close().await.unwrap();
@@ -2265,10 +2381,22 @@ async fn isolated(
     RunningNode,
     Vec<NodeAddr>,
 ) {
+    isolated_group(shutdown_timeout_ms, "full-capacity").await
+}
+
+async fn isolated_group(
+    shutdown_timeout_ms: u64,
+    group: &str,
+) -> (
+    tempfile::TempDir,
+    NetworkDirectory,
+    RunningNode,
+    Vec<NodeAddr>,
+) {
     let data = tempfile::tempdir().unwrap();
     let directory = NetworkDirectory::start_with_timing(
         data.path(),
-        "full-capacity",
+        group,
         RemoteConfig::mem("capacity-authority"),
         vec![],
         Arc::new(Empty),
@@ -2287,6 +2415,12 @@ async fn isolated(
     })
     .await
     .unwrap();
+    let node = capacity_host(shutdown_timeout_ms).await;
+    let routes = vec![NodeAddr::mem("capacity-authority")];
+    (data, directory, node, routes)
+}
+
+async fn capacity_host(shutdown_timeout_ms: u64) -> RunningNode {
     let mut settings = NodeSettings::from_environment(|key| match key {
         "PARROT_NODE_ID" => Some("capacity-host".into()),
         "PARROT_SCHEME" => Some("mem".into()),
@@ -2296,9 +2430,7 @@ async fn isolated(
     .unwrap();
     settings.resolved.thread.default_mailbox_capacity = 1;
     settings.resolved.thread.shutdown_timeout_ms = shutdown_timeout_ms;
-    let node = RunningNode::start(&settings).await.unwrap();
-    let routes = vec![NodeAddr::mem("capacity-authority")];
-    (data, directory, node, routes)
+    RunningNode::start(&settings).await.unwrap()
 }
 
 // RunningNode owns a process-wide singleton. Let libtest schedule these cases
