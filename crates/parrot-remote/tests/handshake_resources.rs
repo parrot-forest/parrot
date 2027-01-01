@@ -84,6 +84,40 @@ fn flood(out: &mut Vec<u8>, tag: u8, payload: &[u8]) {
     }
 }
 
+fn unknown_tags() -> impl Iterator<Item = u8> {
+    const KNOWN: &[u8] = &[
+        tlv_tag::NODE_ID,
+        tlv_tag::REALM,
+        tlv_tag::CLUSTER,
+        tlv_tag::CAPABILITIES,
+        tlv_tag::MAX_FRAME_LEN,
+        tlv_tag::TOPOLOGY_ROLE,
+        tlv_tag::HOP_LIMIT,
+        tlv_tag::DIRECT_ADDR,
+        tlv_tag::CHOSEN_CODEC,
+        tlv_tag::ACTOR_ORIGIN,
+        tlv_tag::DIRECT_SERIAL,
+        tlv_tag::DIRECTORY_REPLICAS,
+        tlv_tag::PREFIX_ROUTES,
+        tlv_tag::COMPONENT_RECEIPTS,
+        tlv_tag::INSTANCE_SHADOW,
+        tlv_tag::LEGACY_MIRROR_CONFIRMATION,
+        tlv_tag::TELL_WINDOW,
+        tlv_tag::PATH_SHADOW_DRAIN,
+        tlv_tag::PATH_MAILBOX_ID,
+        tlv_tag::PATH_TARGET_JOURNAL,
+        tlv_tag::MIRROR_STATE,
+        tlv_tag::MIRROR_PLAYBACK,
+        tlv_tag::LARGE_PREFIX_VIEW,
+        tlv_tag::MEMBERSHIP_RECORD_DIGEST,
+        tlv_tag::DATUM_CODEC,
+        tlv_tag::ASK_BUDGET,
+        tlv_tag::COMPLETION_BUDGET,
+        tlv_tag::TELL_BUDGET,
+    ];
+    (1..=u8::MAX).filter(|tag| !KNOWN.contains(tag))
+}
+
 #[test]
 fn repeated_unknown_fields_use_constant_decoder_storage() {
     for ack in [false, true] {
@@ -91,8 +125,8 @@ fn repeated_unknown_fields_use_constant_decoder_storage() {
             let plain = wire(ack);
             let mut extended = plain.clone();
             flood(&mut extended, 255, payload);
-            // Include every other unknown tag, including reserved zero.
-            for tag in std::iter::once(0).chain(tlv_tag::MEMBERSHIP_RECORD_DIGEST + 1..255) {
+            // Include every unknown tag, including the reserved zero tag.
+            for tag in std::iter::once(0).chain(unknown_tags()) {
                 extended.extend_from_slice(&[tag, 0, 0]);
             }
             if ack {

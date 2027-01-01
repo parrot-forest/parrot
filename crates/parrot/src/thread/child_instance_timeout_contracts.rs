@@ -238,11 +238,15 @@ async fn expires(mode: SchedulingMode, stage: u8) {
         _ => inputs(&state, Some(gate), None),
     };
     let permit = if stage == 2 {
+        // The parent root can still be completing its own retirement bookkeeping
+        // after publication. Waiting for the configured capacity avoids taking
+        // only the permits that happen to be free in that transient window.
+        const FACTORY_CAPACITY: u32 = 2;
         Some(
             system
                 .factory_slots
                 .clone()
-                .acquire_many_owned(system.factory_slots.available_permits() as u32)
+                .acquire_many_owned(FACTORY_CAPACITY)
                 .await
                 .unwrap(),
         )
