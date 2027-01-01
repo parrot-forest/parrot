@@ -2,6 +2,8 @@
 (let ((capacity 1024) (workers 128))
   (list (cons 'max-members 32)
         (cons 'vnodes-per-member 256)
+        (cons 'hash-seed 0)
+        (cons 'hash-algorithm 'fnv1a-split-mix64)
         (cons 'workers-per-supervisor workers)
         (cons 'max-supervisors (div capacity workers))
         (cons 'authority-parallelism 8)

@@ -1,5 +1,7 @@
 ((max-members . 32)
  (vnodes-per-member . 256)
+ (hash-seed . 0)
+ (hash-algorithm . fnv1a-split-mix64)
  (workers-per-supervisor . 128)
  (max-supervisors . 8)
  (authority-parallelism . 8)
