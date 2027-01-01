@@ -44,6 +44,36 @@ fn overflow() -> parrot_api::errors::ActorError {
 }
 
 impl ShardNodePolicy {
+    /// Decode JSON configuration and apply node budget admission checks.
+    pub fn from_json(source: &str) -> ActorResult<Self> {
+        let policy: Self = serde_json::from_str(source)
+            .map_err(|e| error(format!("invalid shard node policy JSON: {e}")))?;
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    /// Decode TOML configuration and apply node budget admission checks.
+    pub fn from_toml(source: &str) -> ActorResult<Self> {
+        let policy: Self = toml::from_str(source)
+            .map_err(|e| error(format!("invalid shard node policy TOML: {e}")))?;
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    /// Serialize a validated node budget as JSON.
+    pub fn to_json(&self) -> ActorResult<String> {
+        self.validate()?;
+        serde_json::to_string_pretty(self)
+            .map_err(|e| error(format!("cannot encode shard node policy JSON: {e}")))
+    }
+
+    /// Serialize a validated node budget as TOML.
+    pub fn to_toml(&self) -> ActorResult<String> {
+        self.validate()?;
+        toml::to_string_pretty(self)
+            .map_err(|e| error(format!("cannot encode shard node policy TOML: {e}")))
+    }
+
     pub fn validate(&self) -> ActorResult<()> {
         if self.max_entities == 0
             || self.max_inflight == 0
@@ -109,6 +139,27 @@ impl ShardNodePolicy {
             )));
         }
         Ok(plan)
+    }
+}
+
+#[cfg(feature = "scheme")]
+impl ShardNodePolicy {
+    /// Serialize a validated node budget as a portable Scheme alist.
+    pub fn to_sexp(&self) -> ActorResult<String> {
+        self.validate()?;
+        Ok(format!(
+            "((max-entities . {}) (max-inflight . {}) (max-supervisors . {}) (max-inflight-bytes . {}) (max-key-items . {}) (max-key-bytes . {}) (max-memory-bytes . {}) (reserved-bytes . {}) (resident-bytes . {}) (activation-bytes . {}))",
+            self.max_entities,
+            self.max_inflight,
+            self.max_supervisors,
+            self.max_inflight_bytes,
+            self.max_key_items,
+            self.max_key_bytes,
+            self.max_memory_bytes,
+            self.reserved_bytes,
+            self.resident_bytes,
+            self.activation_bytes
+        ))
     }
 }
 

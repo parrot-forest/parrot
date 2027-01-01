@@ -183,4 +183,36 @@ mod tests {
         let loaded = ShardHostPolicy::from_sexp(&source, &config).unwrap();
         assert_eq!(loaded, policy);
     }
+
+    #[test]
+    fn node_budget_export_round_trips_all_supported_formats() {
+        let policy = ShardNodePolicy {
+            max_entities: 8,
+            max_inflight: 16,
+            max_supervisors: 2,
+            max_inflight_bytes: 1_024,
+            max_key_items: 8,
+            max_key_bytes: 256,
+            max_memory_bytes: 10_000,
+            reserved_bytes: 100,
+            resident_bytes: 100,
+            activation_bytes: 100,
+        };
+        assert_eq!(
+            ShardNodePolicy::from_json(&policy.to_json().unwrap()).unwrap(),
+            policy
+        );
+        assert_eq!(
+            ShardNodePolicy::from_toml(&policy.to_toml().unwrap()).unwrap(),
+            policy
+        );
+        assert_eq!(
+            ShardNodePolicy::from_sexp(&policy.to_sexp().unwrap()).unwrap(),
+            policy
+        );
+        assert!(ShardNodePolicy::from_json(
+            "{\"max_entities\": 0, \"max_inflight\": 1, \"max_supervisors\": 1, \"max_inflight_bytes\": 1, \"max_key_items\": 1, \"max_key_bytes\": 1, \"max_memory_bytes\": 1, \"reserved_bytes\": 0, \"resident_bytes\": 1, \"activation_bytes\": 1}"
+        )
+        .is_err());
+    }
 }

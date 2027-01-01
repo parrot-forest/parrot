@@ -440,7 +440,7 @@ impl ShardInputRecord {
 
 /// Admission limits for durable inputs staged during entity retirement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct ShardInputLimits {
     pub max_pending_items: usize,
     pub max_pending_bytes: usize,
@@ -474,6 +474,20 @@ impl ShardInputLimits {
             .map_err(|e| error(format!("invalid shard input limits JSON: {e}")))?;
         limits.validate()?;
         Ok(limits)
+    }
+
+    /// Serialize a validated input budget as JSON.
+    pub fn to_json(&self) -> ActorResult<String> {
+        self.validate()?;
+        serde_json::to_string_pretty(self)
+            .map_err(|e| error(format!("cannot encode shard input limits JSON: {e}")))
+    }
+
+    /// Serialize a validated input budget as TOML.
+    pub fn to_toml(&self) -> ActorResult<String> {
+        self.validate()?;
+        toml::to_string_pretty(self)
+            .map_err(|e| error(format!("cannot encode shard input limits TOML: {e}")))
     }
 
     pub fn validate(self) -> ActorResult<()> {
@@ -523,6 +537,18 @@ impl ShardInputLimits {
         }
         limits.validate()?;
         Ok(limits)
+    }
+
+    /// Serialize a validated input budget as a portable Scheme alist.
+    pub fn to_sexp(&self) -> ActorResult<String> {
+        self.validate()?;
+        Ok(format!(
+            "((max-pending-items . {}) (max-pending-bytes . {}) (max-record-bytes . {}) (max-completed-receipts . {}))",
+            self.max_pending_items,
+            self.max_pending_bytes,
+            self.max_record_bytes,
+            self.max_completed_receipts
+        ))
     }
 }
 
@@ -1553,6 +1579,24 @@ mod tests {
         assert_eq!(ShardInputLimits::from_toml(&toml).unwrap(), expected);
         let json = serde_json::to_string(&expected).unwrap();
         assert_eq!(ShardInputLimits::from_json(&json).unwrap(), expected);
+        assert_eq!(
+            ShardInputLimits::from_toml(&expected.to_toml().unwrap()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            ShardInputLimits::from_json(&expected.to_json().unwrap()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            ShardInputLimits::from_sexp(&expected.to_sexp().unwrap()).unwrap(),
+            expected
+        );
+        let partial = ShardInputLimits::from_json("{\"max_pending_items\": 64}").unwrap();
+        assert_eq!(partial.max_pending_items, 64);
+        assert_eq!(
+            partial.max_pending_bytes,
+            ShardInputLimits::default().max_pending_bytes
+        );
         assert!(ShardInputLimits::from_toml("max_pending_items = 0").is_err());
         assert!(ShardInputLimits::from_json(r#"{"max_pending_items":0}"#).is_err());
         for invalid in [
