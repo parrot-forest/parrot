@@ -348,14 +348,49 @@ async fn process_with_authorities(
 ) -> Process {
     worker(config, members, authorities, postgres, None).await
 }
+struct SharedCounter {
+    generation: u64,
+    total: u64,
+}
+impl MemoryEntity for SharedCounter {
+    fn receive<'a>(
+        &'a mut self,
+        message: BoxedMessage,
+    ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
+        Box::pin(async move {
+            let value = if let Some(NInc(delta)) = message.downcast_ref::<NInc>() {
+                self.total += delta;
+                self.total
+            } else {
+                self.generation
+            };
+            Ok(Box::new(NTotal(value)) as BoxedMessage)
+        })
+    }
+    fn snapshot<'a>(&'a mut self) -> BoxedFuture<'a, ActorResult<Option<Vec<u8>>>> {
+        Box::pin(async move { Ok(Some(self.total.to_be_bytes().to_vec())) })
+    }
+}
+
 async fn shared_router(node: &RunningNode, config: ShardConfig) -> ShardRouter {
     use parrot_node::sharding::PartitionMemberFactory;
+    let root = std::env::var_os("SHARD_WORKER_INPUT_ROOT").unwrap();
     node.install_managed_partitions(
         config,
         PartitionLayout::partitioned("shared", 1),
-        PartitionMemberFactory::Memory(Arc::new(|member| {
-            Ok(Box::new(concurrency::MemberCounter(member.generation)))
-        })),
+        PartitionMemberFactory::MemoryWithSnapshots {
+            store: Arc::new(FileShardMigrationSnapshotStore::new(root)),
+            factory: Arc::new(|member| {
+                let total = member
+                    .snapshot
+                    .map(|s| u64::from_be_bytes(s.payload.try_into().unwrap()))
+                    .unwrap_or(0);
+                Ok(Box::new(SharedCounter {
+                    total,
+                    generation: member.generation,
+                }))
+            }),
+        },
         Default::default(),
         Default::default(),
         Default::default(),
@@ -767,7 +802,7 @@ async fn process_contract(scenario: Scenario) {
                     false,
                     None,
                     Some("partition"),
-                    None,
+                    Some(&root.path().join("shared-state")),
                     None,
                 )
                 .await,
@@ -778,7 +813,7 @@ async fn process_contract(scenario: Scenario) {
         }
         let resource = "/shards/process/partitions/0";
         let mut previous = 0;
-        for i in [0, 1, 0] {
+        for (round, i) in [0, 1, 0].into_iter().enumerate() {
             let (current, other) = (names[i], names[1 - i]);
             control(&remote, other, "members", current).await;
             control(&remote, current, "members", current).await;
@@ -802,15 +837,38 @@ async fn process_contract(scenario: Scenario) {
             let held = owner(&authority, resource).await.unwrap();
             assert_eq!(held.holder.as_deref(), Some(current));
             assert_eq!(held.generation, left);
+            for (actor, delta) in [(&a, 3), (&b, 7)] {
+                let value = actor
+                    .send_with_timeout(Box::new(NInc(delta)), Some(WAIT))
+                    .await
+                    .unwrap()
+                    .downcast::<NTotal>()
+                    .unwrap();
+                assert_eq!(value.0, (round as u64 + 1) * delta);
+            }
             control(&remote, current, "passivate", "a").await;
             assert_eq!(owner(&authority, resource).await.unwrap(), held);
             assert_eq!(generation(&a).await, left);
+            let restored = a
+                .send_with_timeout(Box::new(NInc(0)), Some(WAIT))
+                .await
+                .unwrap()
+                .downcast::<NTotal>()
+                .unwrap();
+            assert_eq!(restored.0, (round as u64 + 1) * 3);
         }
         for (child, name) in children.into_iter().zip(names) {
             control(&remote, name, "close", "").await;
             finish(child, false).await;
         }
         assert!(owner(&authority, resource).await.unwrap().holder.is_none());
+        let store = FileShardMigrationSnapshotStore::new(root.path().join("shared-state"));
+        for (key, total, revisions) in [("a", 9, 6), ("b", 21, 3)] {
+            let saved = store.acquire("process", key, 1).await.unwrap();
+            assert_eq!(saved.state_revision, revisions);
+            assert_eq!(saved.source_generation, previous);
+            assert_eq!(u64::from_be_bytes(saved.payload.try_into().unwrap()), total);
+        }
         remote.shutdown().await.unwrap();
         directory.close().await.unwrap();
         return;

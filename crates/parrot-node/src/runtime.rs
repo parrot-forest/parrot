@@ -448,9 +448,10 @@ impl RunningNode {
         lifecycle: crate::sharding::ShardLifecyclePolicy,
         authorities: crate::sharding::ShardAuthorityGroups,
     ) -> parrot_api::types::BoxedFuture<'_, Result<crate::sharding::ShardRouter, NodeError>> {
+        let (factory, snapshot_store) = factory.bind(layout.clone());
         self.install_shard_host(
             config,
-            factory.bind(layout.clone()),
+            factory,
             crate::sharding::fence::Fencing::Managed(Default::default()),
             crate::sharding::ShardMembership::DirectProbes,
             crate::sharding::capacity::Installation {
@@ -459,7 +460,7 @@ impl RunningNode {
                 policy,
                 budget: self.shard_budget.clone(),
                 authorities: Some(authorities),
-                snapshot_store: None,
+                snapshot_store,
                 input_store: None,
                 input_store_factory: None,
             },

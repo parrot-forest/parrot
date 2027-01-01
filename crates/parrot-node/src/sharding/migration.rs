@@ -1022,6 +1022,12 @@ impl FileShardMigrationStore {
 
     async fn acquire_lock(&self, family: &str) -> ActorResult<FileMigrationLock> {
         let path = self.lock_path(family)?;
+        // The lock precedes the first atomic write on a new store.
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| error(format!("create migration lock directory: {e}")))?;
+        }
         let started = std::time::Instant::now();
         loop {
             match tokio::fs::OpenOptions::new()

@@ -6,7 +6,7 @@ use parrot_node::sharding::{
 };
 use parrot_remote::roles::directory::ownership::OwnershipCommand;
 
-pub(super) struct MemberCounter(pub(super) u64);
+struct MemberCounter(u64);
 
 impl MemoryEntity for MemberCounter {
     fn receive<'a>(

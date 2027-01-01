@@ -11,30 +11,51 @@ pub struct PartitionMember {
     pub partition: usize,
     pub resource: String,
     pub generation: u64,
+    /// Restored only when a per-key snapshot store is installed.
+    pub snapshot: Option<ShardMigrationSnapshot>,
 }
 
 /// Select per-key supervision without changing partition ownership.
 pub enum PartitionMemberFactory {
     Memory(Arc<dyn Fn(PartitionMember) -> ActorResult<Box<dyn MemoryEntity>> + Send + Sync>),
+    /// Persist each memory entity before stopping it. A failed save blocks
+    /// retirement and prevents releasing the partition to another host.
+    MemoryWithSnapshots {
+        factory: Arc<dyn Fn(PartitionMember) -> ActorResult<Box<dyn MemoryEntity>> + Send + Sync>,
+        store: Arc<dyn ShardMigrationSnapshotStore>,
+    },
     Actor(Arc<dyn Fn(PartitionMember) -> ActorResult<RuntimeActor> + Send + Sync>),
 }
 
 impl PartitionMemberFactory {
-    pub(crate) fn bind(self, layout: PartitionLayout) -> ShardEntityFactory {
+    pub(crate) fn bind(
+        self,
+        layout: PartitionLayout,
+    ) -> (
+        ShardEntityFactory,
+        Option<Arc<dyn ShardMigrationSnapshotStore>>,
+    ) {
         let member = move |e: ShardEntity| PartitionMember {
             partition: layout.partition_index(&e.key),
             key: e.key,
             resource: e.resource,
             generation: e.generation,
+            snapshot: e.snapshot,
         };
-        match self {
+        let mut snapshots = None;
+        let factory = match self {
+            Self::MemoryWithSnapshots { factory, store } => {
+                snapshots = Some(store);
+                ShardEntityFactory::Memory(Arc::new(move |e| factory(member(e))))
+            }
             Self::Memory(factory) => {
                 ShardEntityFactory::Memory(Arc::new(move |e| factory(member(e))))
             }
             Self::Actor(factory) => {
                 ShardEntityFactory::Actor(Arc::new(move |e| factory(member(e))))
             }
-        }
+        };
+        (factory, snapshots)
     }
 }
 
