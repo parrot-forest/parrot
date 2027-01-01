@@ -1,6 +1,7 @@
 use parrot_decision_core::{
-    ConflictStrategy, DecisionHistorySample, DecisionInputAdapter, DefaultInputAdapter,
-    FactSnapshot, InputAdaptationContext, Predicate, Rule, RuleSet,
+    ConflictStrategy, DecisionExperiment, DecisionHistorySample, DecisionInputAdapter,
+    DefaultInputAdapter, ExperimentArm, ExperimentSample, FactSnapshot, InputAdaptationContext,
+    Predicate, Rule, RuleSet,
 };
 use parrot_orchestration_core::{OrchestrationValue as V, SchemaDescriptor, SchemaRegistry};
 
@@ -46,6 +47,105 @@ fn sample(rules: &RuleSet) -> DecisionHistorySample {
         &SchemaRegistry::default(),
     )
     .unwrap()
+}
+
+fn experiment(left: u32, right: u32) -> DecisionExperiment {
+    DecisionExperiment {
+        id: "choice".into(),
+        salt: "v1".into(),
+        arms: [("left", left), ("right", right)]
+            .into_iter()
+            .map(|(name, weight)| ExperimentArm {
+                id: name.into(),
+                policy_id: name.into(),
+                policy_version: "1".into(),
+                weight,
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn explicit_draw_observes_exact_half_open_intervals_and_survives_serialization() {
+    let schemas = SchemaRegistry::default();
+    let history = sample(&baseline());
+    let distribution = experiment(1, 1);
+    let half = 1_u64 << 63;
+    for (draw, expected) in [(0, 0), (half - 1, 0), (half, 1), (u64::MAX, 1)] {
+        let sampled = distribution
+            .sample(
+                1,
+                draw,
+                history.input.clone(),
+                history.facts.clone(),
+                &schemas,
+            )
+            .unwrap();
+        let record: ExperimentSample =
+            serde_json::from_slice(&serde_json::to_vec(&sampled).unwrap()).unwrap();
+        assert_eq!(sampled, record);
+        assert_eq!(record.interval, expected..expected + 1);
+        assert_eq!(
+            record
+                .replay("tenant", &distribution, 1, &schemas)
+                .unwrap()
+                .bucket,
+            expected
+        );
+    }
+    let wide = experiment(u32::MAX - 1, 1);
+    let last = wide
+        .sample(3, u64::MAX, history.input, history.facts, &schemas)
+        .unwrap();
+    assert_eq!(last.interval, u32::MAX - 1..u32::MAX);
+}
+
+#[test]
+fn historical_comparison_preserves_draw_and_rejects_invalid_provenance() {
+    let schemas = SchemaRegistry::default();
+    let history = sample(&baseline());
+    let old = experiment(1, 1);
+    let new = experiment(3, 1);
+    let record = old
+        .sample(1, 1_u64 << 63, history.input, history.facts, &schemas)
+        .unwrap();
+    let changed = record.compare("tenant", &old, &new, 2, &schemas).unwrap();
+    assert_eq!(record.selection.arm_id, "right");
+    assert_eq!(changed.selection.arm_id, "left");
+    assert_eq!(changed.selection.bucket, 2);
+    assert_eq!(changed.draw, record.draw);
+    assert_eq!(changed.facts, record.facts);
+    assert_eq!(changed.input, record.input);
+    assert!(changed.replay("tenant", &new, 2, &schemas).is_ok());
+    assert!(record.replay("different", &old, 1, &schemas).is_err());
+    assert!(record.replay("tenant", &old, 2, &schemas).is_err());
+    assert!(record.replay("tenant", &new, 1, &schemas).is_err());
+    assert!(record.compare("tenant", &old, &new, 1, &schemas).is_err());
+    let mut other = new.clone();
+    other.id.push('x');
+    assert!(record.compare("tenant", &old, &other, 2, &schemas).is_err());
+    let mut corrupt = record.clone();
+    corrupt.draw += 1;
+    assert!(corrupt.compare("tenant", &old, &new, 2, &schemas).is_err());
+    let mut corrupt = record.clone();
+    corrupt.interval.start = 0;
+    assert!(corrupt.replay("tenant", &old, 1, &schemas).is_err());
+    let mut corrupt = record.clone();
+    corrupt.selection.policy_version = "2".into();
+    assert!(corrupt.replay("tenant", &old, 1, &schemas).is_err());
+    for (tenant, time) in [("tenant", 21), ("other", 19)] {
+        let facts = FactSnapshot::new("f", tenant, 3, time, Default::default(), Default::default())
+            .unwrap();
+        assert!(old
+            .sample(1, 0, record.input.clone(), Some(facts), &schemas)
+            .is_err());
+    }
+    for invalid in [experiment(0, 1), experiment(u32::MAX, 1)] {
+        assert!(invalid
+            .sample(1, 0, record.input.clone(), None, &schemas)
+            .is_err());
+    }
+    assert!(old.sample(0, 0, record.input, None, &schemas).is_err());
 }
 
 #[test]

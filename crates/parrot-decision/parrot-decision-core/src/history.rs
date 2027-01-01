@@ -2,6 +2,135 @@
 //! source, tool runner or action dispatcher participates in this path.
 use super::*;
 
+/// One stateless weighted choice with frozen input and provenance. Store in a
+/// trusted history store. This record includes the unredacted decision input.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExperimentSample {
+    pub distribution_version: u64,
+    pub distribution_digest: String,
+    pub input: DecisionInput,
+    pub facts: Option<FactSnapshot>,
+    pub draw: u64,
+    pub interval: std::ops::Range<u32>,
+    pub selection: ExperimentSelection,
+    pub digest: String,
+}
+
+impl DecisionExperiment {
+    /// Map the caller's uniform 64-bit draw to a half-open weight interval.
+    /// Keeping the original draw permits comparing different weight totals.
+    pub fn sample(
+        &self,
+        distribution_version: u64,
+        draw: u64,
+        input: DecisionInput,
+        facts: Option<FactSnapshot>,
+        schemas: &SchemaRegistry,
+    ) -> Result<ExperimentSample, DecisionError> {
+        if distribution_version == 0 {
+            return Err(DecisionError::InvalidInput(
+                "missing distribution version".into(),
+            ));
+        }
+        self.validate()?;
+        input.validate_registered(&input.schema, schemas)?;
+        validate_frozen_facts(&input, facts.as_ref())?;
+        // validate() has already checked the non-zero u32 sum. Multiplying
+        // before scaling avoids rounding near a boundary or at u64::MAX.
+        let total = self.arms.iter().map(|a| a.weight).sum::<u32>();
+        let bucket = ((u128::from(draw) * u128::from(total)) >> 64) as u32;
+        let (selection, interval) = self.select_bucket(bucket, total)?;
+        let distribution_digest = canonical_digest(&(distribution_version, self))?;
+        let digest = canonical_digest(&(
+            "parrot.decision.experiment.v1",
+            &distribution_digest,
+            &input.context,
+            &input.schema,
+            &input.digest,
+            facts.as_ref().map(|f| &f.digest),
+            draw,
+            &interval,
+            &selection,
+        ))?;
+        Ok(ExperimentSample {
+            distribution_version,
+            distribution_digest,
+            input,
+            facts,
+            draw,
+            interval,
+            selection,
+            digest,
+        })
+    }
+}
+
+impl ExperimentSample {
+    /// Check against the caller's pinned distribution and tenant, without
+    /// calling a sampler, fact source or policy execution backend.
+    pub fn replay(
+        &self,
+        tenant: &str,
+        baseline: &DecisionExperiment,
+        version: u64,
+        schemas: &SchemaRegistry,
+    ) -> Result<&ExperimentSelection, DecisionError> {
+        if tenant != self.input.context.tenant_id || self.distribution_version != version {
+            return Err(DecisionError::ReplayMismatch);
+        }
+        let expected = baseline.sample(
+            version,
+            self.draw,
+            self.input.clone(),
+            self.facts.clone(),
+            schemas,
+        )?;
+        if expected != *self {
+            return Err(DecisionError::ReplayMismatch);
+        }
+        Ok(&self.selection)
+    }
+
+    /// Re-evaluate a verified observation under a newer distribution with
+    /// the same experiment identity. Neither selected policy is executed.
+    pub fn compare(
+        &self,
+        tenant: &str,
+        baseline: &DecisionExperiment,
+        candidate: &DecisionExperiment,
+        candidate_version: u64,
+        schemas: &SchemaRegistry,
+    ) -> Result<Self, DecisionError> {
+        self.replay(tenant, baseline, self.distribution_version, schemas)?;
+        if baseline.id != candidate.id || candidate_version <= self.distribution_version {
+            return Err(DecisionError::ReplayMismatch);
+        }
+        candidate.sample(
+            candidate_version,
+            self.draw,
+            self.input.clone(),
+            self.facts.clone(),
+            schemas,
+        )
+    }
+}
+
+fn validate_frozen_facts(
+    input: &DecisionInput,
+    facts: Option<&FactSnapshot>,
+) -> Result<(), DecisionError> {
+    if let Some(snapshot) = facts {
+        snapshot.validate()?;
+        if snapshot.tenant_id != input.context.tenant_id
+            || snapshot.logical_time > input.context.logical_time
+        {
+            return Err(DecisionError::ReplayMismatch);
+        }
+    }
+    Ok(())
+}
+
 /// Keep samples in the same trusted storage as other unredacted decision
 /// records. The digest detects inconsistent records, not the writer's identity.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -62,15 +191,7 @@ impl DecisionHistorySample {
         schemas: &SchemaRegistry,
     ) -> Result<(), DecisionError> {
         input.validate_registered(&rules.input_schema, schemas)?;
-        if let Some(snapshot) = facts {
-            snapshot.validate()?;
-            if snapshot.tenant_id != input.context.tenant_id
-                || snapshot.logical_time > input.context.logical_time
-            {
-                return Err(DecisionError::ReplayMismatch);
-            }
-        }
-        Ok(())
+        validate_frozen_facts(input, facts)
     }
 
     fn binding(&self) -> Result<String, DecisionError> {

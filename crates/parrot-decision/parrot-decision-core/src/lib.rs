@@ -17,7 +17,7 @@ mod compiled;
 mod expression;
 mod history;
 pub use expression::{Arithmetic, Comparison, DateExpr, NumericExpr};
-pub use history::{DecisionHistoryDiff, DecisionHistorySample, HistoricalChange};
+pub use history::{DecisionHistoryDiff, DecisionHistorySample, ExperimentSample, HistoricalChange};
 mod publication;
 pub use compiled::CompiledRuleSet;
 use publication::PolicyEntry;
@@ -1167,6 +1167,15 @@ impl DecisionExperiment {
             DecisionError::PolicyConflict("experiment digest is shorter than four bytes".into())
         })?;
         let bucket = u32::from_le_bytes(prefix) % total_weight;
+        self.select_bucket(bucket, total_weight)
+            .map(|(selection, _)| selection)
+    }
+
+    fn select_bucket(
+        &self,
+        bucket: u32,
+        total_weight: u32,
+    ) -> Result<(ExperimentSelection, std::ops::Range<u32>), DecisionError> {
         let mut offset = 0_u32;
         let arm = self
             .arms
@@ -1178,14 +1187,17 @@ impl DecisionExperiment {
             .ok_or_else(|| {
                 DecisionError::PolicyConflict("experiment bucket has no matching arm".into())
             })?;
-        Ok(ExperimentSelection {
-            experiment_id: self.id.clone(),
-            arm_id: arm.id.clone(),
-            policy_id: arm.policy_id.clone(),
-            policy_version: arm.policy_version.clone(),
-            bucket,
-            total_weight,
-        })
+        Ok((
+            ExperimentSelection {
+                experiment_id: self.id.clone(),
+                arm_id: arm.id.clone(),
+                policy_id: arm.policy_id.clone(),
+                policy_version: arm.policy_version.clone(),
+                bucket,
+                total_weight,
+            },
+            offset - arm.weight..offset,
+        ))
     }
 }
 
