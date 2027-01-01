@@ -41,6 +41,27 @@ impl ShardHostPolicy {
         policy.validate(config)?;
         Ok(policy)
     }
+
+    /// Serialize a validated policy as a portable Scheme association list.
+    pub fn to_sexp(&self, config: &ShardConfig) -> ActorResult<String> {
+        self.validate(config)?;
+        Ok(format!(
+            "((max-members . {}) (vnodes-per-member . {}) \
+(workers-per-supervisor . {}) (max-supervisors . {}) \
+(authority-parallelism . {}) (observation-interval-ms . {}) \
+(probe-dial-timeout-ms . {}) (probe-parallelism . {}) \
+(probe-failure-threshold . {}))",
+            self.max_members,
+            self.vnodes_per_member,
+            self.workers_per_supervisor,
+            self.max_supervisors,
+            self.authority_parallelism,
+            self.observation_interval_ms,
+            self.probe_dial_timeout_ms,
+            self.probe_parallelism,
+            self.probe_failure_threshold
+        ))
+    }
 }
 
 impl ShardNodePolicy {
@@ -108,4 +129,22 @@ pub(in crate::sharding) fn fields(
         }
     }
     Ok(fields)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scheme_export_round_trips_as_data() {
+        let config = ShardConfig::new("orders", Vec::new(), "directory", Vec::new());
+        let policy = ShardHostPolicy {
+            max_members: 8,
+            vnodes_per_member: 32,
+            ..Default::default()
+        };
+        let source = policy.to_sexp(&config).unwrap();
+        let loaded = ShardHostPolicy::from_sexp(&source, &config).unwrap();
+        assert_eq!(loaded, policy);
+    }
 }

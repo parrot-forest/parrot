@@ -47,6 +47,38 @@ impl Default for ShardHostPolicy {
 }
 
 impl ShardHostPolicy {
+    /// Decode JSON configuration and apply the same admission checks used by
+    /// the installation APIs.
+    pub fn from_json(source: &str, config: &ShardConfig) -> ActorResult<Self> {
+        let policy: Self = serde_json::from_str(source)
+            .map_err(|e| error(format!("invalid shard policy JSON: {e}")))?;
+        policy.validate(config)?;
+        Ok(policy)
+    }
+
+    /// Decode TOML configuration and apply the same admission checks used by
+    /// the installation APIs.
+    pub fn from_toml(source: &str, config: &ShardConfig) -> ActorResult<Self> {
+        let policy: Self =
+            toml::from_str(source).map_err(|e| error(format!("invalid shard policy TOML: {e}")))?;
+        policy.validate(config)?;
+        Ok(policy)
+    }
+
+    /// Serialize a validated policy as JSON for a deployment manifest.
+    pub fn to_json(&self, config: &ShardConfig) -> ActorResult<String> {
+        self.validate(config)?;
+        serde_json::to_string_pretty(self)
+            .map_err(|e| error(format!("cannot encode shard policy JSON: {e}")))
+    }
+
+    /// Serialize a validated policy as TOML for a static host configuration.
+    pub fn to_toml(&self, config: &ShardConfig) -> ActorResult<String> {
+        self.validate(config)?;
+        toml::to_string_pretty(self)
+            .map_err(|e| error(format!("cannot encode shard policy TOML: {e}")))
+    }
+
     /// Check local budgets before allocating a host. Directory capacity and
     /// identity validation remain authoritative at their respective owners.
     pub fn validate(&self, config: &ShardConfig) -> ActorResult<()> {
@@ -83,5 +115,37 @@ impl ShardHostPolicy {
             return Err(error("invalid shard observation or probe policy"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sharding::ShardConfig;
+
+    fn config() -> ShardConfig {
+        ShardConfig::new("orders", Vec::new(), "directory", Vec::new())
+    }
+
+    #[test]
+    fn json_and_toml_round_trip_through_validated_api() {
+        let config = config();
+        let policy = ShardHostPolicy {
+            max_members: 8,
+            vnodes_per_member: 32,
+            probe_failure_threshold: 3,
+            ..Default::default()
+        };
+        let json = policy.to_json(&config).unwrap();
+        let toml = policy.to_toml(&config).unwrap();
+        assert_eq!(ShardHostPolicy::from_json(&json, &config).unwrap(), policy);
+        assert_eq!(ShardHostPolicy::from_toml(&toml, &config).unwrap(), policy);
+    }
+
+    #[test]
+    fn structured_decoders_reject_unknown_fields_and_invalid_limits() {
+        let config = config();
+        assert!(ShardHostPolicy::from_json(r#"{"max_members":8,"unknown":1}"#, &config).is_err());
+        assert!(ShardHostPolicy::from_toml("max_members = 0\n", &config).is_err());
     }
 }
