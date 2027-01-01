@@ -1371,6 +1371,26 @@ impl DurableNamespace {
         feed::check_scope(self, &scope.run_id)
     }
 
+    /// Validate the owner of a persisted checkpoint, including legacy active
+    /// contexts and history, before handing it to a store or a recovering run.
+    pub fn check_checkpoint_scope(
+        &self,
+        run: &str,
+        checkpoint: &RunCheckpoint,
+    ) -> Result<(), DurableError> {
+        feed::check_scope(self, run)?;
+        if !checkpoint.matches_run_scope(
+            &self.application_id,
+            &self.runtime_id,
+            &self.tenant_id,
+            run,
+        ) || checkpoint.events.iter().any(|event| event.run_id != run)
+        {
+            return Err(DurableError::Conflict);
+        }
+        Ok(())
+    }
+
     /// Preserve unambiguous v1 keys that fit the file store's hex component.
     /// A v2 key has no slash, so it cannot name any v1 four-field tuple.
     pub fn key(&self) -> String {

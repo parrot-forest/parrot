@@ -514,7 +514,13 @@ where
             })
             .await?
         {
-            (_, DurableServiceValue::Checkpoint(checkpoint)) => Ok(*checkpoint),
+            (_, DurableServiceValue::Checkpoint(checkpoint))
+                if checkpoint.as_ref().as_ref().is_none_or(|value| {
+                    self.namespace.check_checkpoint_scope(run_id, value).is_ok()
+                }) =>
+            {
+                Ok(*checkpoint)
+            }
             (id, _) => Err(Self::wrong_value(id, "checkpoint load")),
         }
     }
@@ -539,7 +545,13 @@ where
             })
             .await?
         {
-            (_, DurableServiceValue::Tenant(tenant)) => Ok(tenant),
+            (_, DurableServiceValue::Tenant(tenant))
+                if tenant
+                    .as_ref()
+                    .is_none_or(|id| id == &self.namespace.tenant_id) =>
+            {
+                Ok(tenant)
+            }
             (id, _) => Err(Self::wrong_value(id, "checkpoint tenant lookup")),
         }
     }
@@ -1130,6 +1142,8 @@ impl<S> StoreBackedDurableService<S> {
             DurableServiceOperation::Commit(request)
             | DurableServiceOperation::CommitWithin { request, .. } => {
                 check_run(&request.checkpoint.run_id)?;
+                namespace
+                    .check_checkpoint_scope(&request.checkpoint.run_id, &request.checkpoint)?;
                 for event in &request.events {
                     check_run(&event.run_id)?;
                     if event.run_id != request.checkpoint.run_id {
@@ -1138,6 +1152,8 @@ impl<S> StoreBackedDurableService<S> {
                 }
                 for effect in &request.effects {
                     check_tenant(&effect.tenant_id)?;
+                    check_key(&effect.outbox_id, "outbox_id")?;
+                    check_key(&effect.operation_id, "operation_id")?;
                 }
             }
             DurableServiceOperation::CheckpointLoad { run_id }
@@ -1151,9 +1167,7 @@ impl<S> StoreBackedDurableService<S> {
                 run_id, checkpoint, ..
             } => {
                 check_run(run_id)?;
-                if &checkpoint.run_id != run_id {
-                    return Err(DurableError::Conflict);
-                }
+                namespace.check_checkpoint_scope(run_id, checkpoint)?;
             }
             DurableServiceOperation::EventAppendBatchIf { run_id, events, .. } => {
                 check_run(run_id)?;
@@ -1172,6 +1186,7 @@ impl<S> StoreBackedDurableService<S> {
             }
             DurableServiceOperation::CheckpointSave { checkpoint } => {
                 check_run(&checkpoint.run_id)?;
+                namespace.check_checkpoint_scope(&checkpoint.run_id, checkpoint)?;
             }
             DurableServiceOperation::CheckpointBindTenant { run_id, tenant_id } => {
                 check_run(run_id)?;
@@ -1307,16 +1322,29 @@ where
                         .await?;
                     Ok(DurableServiceValue::Unit)
                 }
-                DurableServiceOperation::CheckpointLoad { run_id } => Ok(
-                    DurableServiceValue::Checkpoint(Box::new(self.store.load(&run_id).await?)),
-                ),
+                DurableServiceOperation::CheckpointLoad { run_id } => {
+                    let value = self.store.load(&run_id).await?;
+                    if let Some(checkpoint) = &value {
+                        request
+                            .namespace
+                            .check_checkpoint_scope(&run_id, checkpoint)?;
+                    }
+                    Ok(DurableServiceValue::Checkpoint(Box::new(value)))
+                }
                 DurableServiceOperation::CheckpointBindTenant { run_id, tenant_id } => {
                     self.store.bind_run_tenant(&run_id, &tenant_id).await?;
                     Ok(DurableServiceValue::Unit)
                 }
-                DurableServiceOperation::CheckpointTenant { run_id } => Ok(
-                    DurableServiceValue::Tenant(self.store.run_tenant(&run_id).await?),
-                ),
+                DurableServiceOperation::CheckpointTenant { run_id } => {
+                    let owner = self.store.run_tenant(&run_id).await?;
+                    if owner
+                        .as_ref()
+                        .is_some_and(|id| id != &request.namespace.tenant_id)
+                    {
+                        return Err(DurableError::Conflict);
+                    }
+                    Ok(DurableServiceValue::Tenant(owner))
+                }
                 DurableServiceOperation::CheckpointSave { checkpoint } => {
                     self.store.save(checkpoint).await?;
                     Ok(DurableServiceValue::Unit)
@@ -2060,6 +2088,109 @@ mod tests {
             }))
             .await;
         assert!(matches!(batch.result, Err(DurableServiceError::Conflict)));
+    }
+
+    #[tokio::test]
+    async fn checkpoint_scope_is_checked_on_both_sides_of_the_service() {
+        use parrot_orchestration_runtime::{RunAdmission, RunContextOverrides};
+        let root = tempfile::tempdir().unwrap();
+        let server = service(root.path());
+        let legacy: RunCheckpoint = serde_json::from_value(serde_json::json!({
+            "run_id": "run-a", "flow_id": "flow", "flow_version": 1,
+            "steps": 0, "completed": false,
+            "state": parrot_orchestration_core::RunState::new(OrchestrationValue::Null)
+        }))
+        .unwrap();
+        let mut bad = legacy.clone();
+        bad.events.push(OrchestrationEvent {
+            event_id: "other".into(),
+            run_id: "run-b".into(),
+            step_id: None,
+            node_id: None,
+            kind: parrot_orchestration_core::EventKind::NodeStarted,
+            payload: None,
+        });
+        let mut foreign = legacy.clone();
+        foreign.admission = Some(
+            serde_json::from_value::<RunAdmission>(serde_json::json!({
+                "budget": parrot_orchestration_core::BudgetSnapshot::default(),
+                "context": RunContextOverrides {tenant_id: "tenant-b".into(), ..Default::default()}
+            }))
+            .unwrap(),
+        );
+        for checkpoint in [foreign, bad.clone()] {
+            let commit = DurableCommitRequest {
+                checkpoint: checkpoint.clone(),
+                expected_checkpoint_version: 0,
+                expected_event_sequence: 0,
+                fencing_token: 0,
+                events: vec![],
+                effects: vec![],
+            };
+            for op in [
+                DurableServiceOperation::CheckpointSave {
+                    checkpoint: checkpoint.clone(),
+                },
+                DurableServiceOperation::CheckpointCompareAndSet {
+                    run_id: "run-a".into(),
+                    expected_version: 0,
+                    checkpoint: checkpoint.clone(),
+                },
+                DurableServiceOperation::CheckpointCompareAndSetFenced {
+                    run_id: "run-a".into(),
+                    expected_version: 0,
+                    fencing_token: 1,
+                    checkpoint: checkpoint.clone(),
+                },
+                DurableServiceOperation::Commit(commit.clone()),
+                DurableServiceOperation::CommitWithin {
+                    request: commit,
+                    validity: 0..u64::MAX,
+                },
+            ] {
+                assert_eq!(
+                    server.handle(request(op)).await.result,
+                    Err(DurableServiceError::Conflict)
+                );
+            }
+        }
+        assert!(server.store.load("run-a").await.unwrap().is_none());
+        let save = request(DurableServiceOperation::CheckpointSave { checkpoint: legacy });
+        let ns = save.namespace.clone();
+        assert!(server.handle(save).await.result.is_ok());
+        assert!(server.store.load("run-a").await.unwrap().is_some());
+
+        struct WrongScope(RunCheckpoint);
+        #[async_trait]
+        impl DurableServiceTransport for WrongScope {
+            async fn call(
+                &self,
+                req: DurableServiceRequest,
+            ) -> Result<DurableServiceResponse, DurableError> {
+                Ok(DurableServiceResponse {
+                    request_id: req.request_id,
+                    version: req.version,
+                    result: Ok(match req.operation {
+                        DurableServiceOperation::CheckpointLoad { .. } => {
+                            DurableServiceValue::Checkpoint(Box::new(Some(self.0.clone())))
+                        }
+                        DurableServiceOperation::CheckpointTenant { .. } => {
+                            DurableServiceValue::Tenant(Some("tenant-b".into()))
+                        }
+                        _ => unreachable!(),
+                    }),
+                })
+            }
+        }
+        let client = DurableServiceClient::new(Arc::new(WrongScope(bad)), ns);
+        assert!(matches!(
+            client.load("run-a").await,
+            Err(DurableError::Unknown { .. })
+        ));
+        assert!(matches!(
+            client.run_tenant("run-a").await,
+            Err(DurableError::Unknown { .. })
+        ));
     }
 
     #[tokio::test]

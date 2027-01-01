@@ -274,27 +274,74 @@ async fn cancellation_does_not_resolve_an_unknown_payment() {
     let Some((db, cp)) = setup(&kinds).await else {
         return;
     };
+    reconcile_payment(&db, &cp).await;
+}
+
+#[tokio::test]
+#[ignore = "run tools/orchestration_postgres_workflow.py with a synchronous standby"]
+async fn recover_parallel_branches_after_promotion() {
+    const SAVED: &str = "PARROT_TEST_WORKFLOW_HANDOFF";
+    let waits = [TIMER, WAIT_EVENT];
+    let mixed = [WAIT_EVENT, "charge"];
+    if let Ok(payload) = std::env::var(SAVED) {
+        let saved: [(String, RunCheckpoint); 2] = serde_json::from_str(&payload).unwrap();
+        let pool = PgPoolOptions::new()
+            .max_connections(8)
+            .connect(&database_url().unwrap())
+            .await
+            .unwrap();
+        assert!(!sqlx::query_scalar::<_, bool>("SELECT pg_is_in_recovery()")
+            .fetch_one(&pool)
+            .await
+            .unwrap());
+        for (i, (application, cp)) in saved.into_iter().enumerate() {
+            let ns = DurableNamespace::new(application, "runtime", "tenant-a", RUN);
+            let db = PostgresAtomicDurableStore::new(pool.clone(), ns);
+            assert_eq!(db.load(RUN).await.unwrap().unwrap(), cp);
+            assert_eq!(submit(&db, &cp).await, RunStatus::Accepted);
+            if i == 0 {
+                finish(&db, &cp, &waits).await;
+            } else {
+                reconcile_payment(&db, &cp).await;
+            }
+        }
+        return;
+    }
+    let mut saved = Vec::new();
+    for kinds in [&waits, &mixed] {
+        let (db, cp) = setup(kinds).await.expect("isolated PostgreSQL required");
+        assert_eq!(submit(&db, &cp).await, RunStatus::Accepted);
+        saved.push((db.namespace().application_id.clone(), cp));
+    }
+    println!(
+        "\nWORKFLOW_HANDOFF {}",
+        serde_json::to_string(&saved).unwrap()
+    );
+}
+
+async fn reconcile_payment(db: &PostgresAtomicDurableStore, cp: &RunCheckpoint) {
+    let kinds = [WAIT_EVENT, "charge"];
     let stop = CancellationHandle::new();
-    assert_eq!(submit(&db, &cp).await, RunStatus::Accepted);
+    assert_eq!(submit(db, cp).await, RunStatus::Accepted);
     assert_eq!(
-        owner(&db, &kinds).recover_page(&stop).await.unwrap().len(),
+        owner(db, &kinds).recover_page(&stop).await.unwrap().len(),
         1
     );
     let middle = db.load(RUN).await.unwrap().unwrap();
     assert!(
         matches!(&middle.status,CheckpointStatus::Unknown{operation_id,..} if operation_id=="charge")
     );
-    assert_eq!(submit(&db, &cp).await, RunStatus::Accepted);
+    assert_eq!(submit(db, cp).await, RunStatus::Accepted);
     assert!(!middle
         .events
         .iter()
         .any(|e| e.kind == EventKind::RunCancelled));
-    assert!(owner(&db, &kinds)
+    assert!(owner(db, &kinds)
         .recover_page(&stop)
         .await
         .unwrap()
         .is_empty());
-    let result = owner(&db, &kinds)
+    let result = owner(db, &kinds)
         .resolve(
             RUN,
             middle.checkpoint_version,
@@ -307,7 +354,7 @@ async fn cancellation_does_not_resolve_an_unknown_payment() {
         matches!(result, RecoveryStatus::Runtime(RuntimeError::Cancelled(_))),
         "{result:?}"
     );
-    assert_eq!(submit(&db, &cp).await, RunStatus::Cancelled);
+    assert_eq!(submit(db, cp).await, RunStatus::Cancelled);
     let done = db.load(RUN).await.unwrap().unwrap();
     assert_eq!(done.state.value, OrchestrationValue::text("paid"));
     assert_eq!(
