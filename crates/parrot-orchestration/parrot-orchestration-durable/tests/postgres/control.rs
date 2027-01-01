@@ -497,9 +497,12 @@ async fn cancelled_worker_checks_claim_and_heartbeat_after_controller_exit() {
                 resource: "cpu".into(),
             },
         ));
+        // This scenario observes a controller exit, not a lease expiry.
+        // Keep database scheduling jitter out of the claim/stop ordering.
+        let mut controller = policy("controller");
+        controller.lease_ms = 3000;
         let owner =
-            PostgresRunSupervisor::new(db.pool().clone(), "tenant-a", rt, policy("controller"))
-                .unwrap();
+            PostgresRunSupervisor::new(db.pool().clone(), "tenant-a", rt, controller).unwrap();
         let local = CancellationHandle::new();
         let stop = CancellationHandle::new();
         let run = owner.start(
@@ -619,7 +622,11 @@ async fn control_maintenance_cannot_deadlock_single_connection_owner() {
         .await
         .unwrap();
     let rt = with_executor(&db, Arc::new(Busy(pool.clone())));
-    let owner = PostgresRunSupervisor::new(pool, "tenant-a", rt, policy("first")).unwrap();
+    // Maintenance polls after 15 ms while Busy holds the only connection.
+    // Allow the poll to finish under CI load, keeping the outer watchdog.
+    let mut first = policy("first");
+    first.lease_ms = 3000;
+    let owner = PostgresRunSupervisor::new(pool, "tenant-a", rt, first).unwrap();
     let result = tokio::time::timeout(
         Duration::from_secs(4),
         owner.start(
