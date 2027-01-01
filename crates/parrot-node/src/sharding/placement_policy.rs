@@ -139,6 +139,20 @@ impl ShardPlacementPolicy {
         Ok(value)
     }
 
+    /// Serialize a validated placement policy as JSON.
+    pub fn to_json(&self) -> ActorResult<String> {
+        self.validate()?;
+        serde_json::to_string_pretty(self)
+            .map_err(|e| error(format!("cannot encode placement policy JSON: {e}")))
+    }
+
+    /// Serialize a validated placement policy as TOML.
+    pub fn to_toml(&self) -> ActorResult<String> {
+        self.validate()?;
+        toml::to_string_pretty(self)
+            .map_err(|e| error(format!("cannot encode placement policy TOML: {e}")))
+    }
+
     /// Preview a single revision published by the trusted deployment service.
     /// Empty results are intentional and mean no traffic may be admitted.
     pub fn select(
@@ -247,7 +261,12 @@ impl ShardPlacementPolicy {
         for (name, field) in fields(datum)? {
             match name.as_str() {
                 "required_pool" => value.required_pool = label(field)?,
-                "preferred_zone" => value.preferred_zone = Some(label(field)?),
+                "preferred_zone" => {
+                    value.preferred_zone = match field {
+                        Datum::Boolean(false) => None,
+                        _ => Some(label(field)?),
+                    }
+                }
                 "required_capabilities" => {
                     let Datum::List(entries, None) = field else {
                         return Err(error("expected capability list"));
@@ -265,6 +284,26 @@ impl ShardPlacementPolicy {
         }
         value.validate()?;
         Ok(value)
+    }
+
+    /// Serialize a validated placement policy as a portable Scheme alist.
+    pub fn to_sexp(&self) -> ActorResult<String> {
+        self.validate()?;
+        let capabilities = self
+            .required_capabilities
+            .iter()
+            .map(|capability| capability.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let zone = self.preferred_zone.as_deref().map_or("#f", |value| value);
+        Ok(format!(
+            "((required-pool . {}) (preferred-zone . {}) (required-capabilities ({})) (min-capacity . {}) (max-members . {}))",
+            self.required_pool,
+            zone,
+            capabilities,
+            self.min_capacity,
+            self.max_members
+        ))
     }
 }
 
@@ -356,6 +395,26 @@ mod tests {
         assert_eq!(
             ShardPlacementPolicy::from_toml(&toml::to_string(&expected).unwrap()).unwrap(),
             expected
+        );
+        assert_eq!(
+            ShardPlacementPolicy::from_json(&expected.to_json().unwrap()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            ShardPlacementPolicy::from_toml(&expected.to_toml().unwrap()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            ShardPlacementPolicy::from_sexp(&expected.to_sexp().unwrap()).unwrap(),
+            expected
+        );
+        let without_zone = ShardPlacementPolicy {
+            preferred_zone: None,
+            ..expected
+        };
+        assert_eq!(
+            ShardPlacementPolicy::from_sexp(&without_zone.to_sexp().unwrap()).unwrap(),
+            without_zone
         );
         assert!(ShardPlacementPolicy::from_sexp("((required-pool private))").is_err());
     }

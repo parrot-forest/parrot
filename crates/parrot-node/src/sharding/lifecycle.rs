@@ -36,6 +36,36 @@ impl ShardLifecyclePolicy {
         self
     }
 
+    /// Decode JSON configuration and apply lifecycle admission checks.
+    pub fn from_json(source: &str) -> ActorResult<Self> {
+        let policy: Self = serde_json::from_str(source)
+            .map_err(|e| error(format!("invalid shard lifecycle JSON: {e}")))?;
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    /// Decode TOML configuration and apply lifecycle admission checks.
+    pub fn from_toml(source: &str) -> ActorResult<Self> {
+        let policy: Self = toml::from_str(source)
+            .map_err(|e| error(format!("invalid shard lifecycle TOML: {e}")))?;
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    /// Serialize a validated lifecycle policy as JSON.
+    pub fn to_json(&self) -> ActorResult<String> {
+        self.validate()?;
+        serde_json::to_string_pretty(self)
+            .map_err(|e| error(format!("cannot encode shard lifecycle JSON: {e}")))
+    }
+
+    /// Serialize a validated lifecycle policy as TOML.
+    pub fn to_toml(&self) -> ActorResult<String> {
+        self.validate()?;
+        toml::to_string_pretty(self)
+            .map_err(|e| error(format!("cannot encode shard lifecycle TOML: {e}")))
+    }
+
     pub fn validate(&self) -> ActorResult<()> {
         if !(10..=60_000).contains(&self.scan_interval_ms)
             || !(1..=1_024).contains(&self.max_passivations_per_scan)
@@ -84,6 +114,18 @@ impl ShardLifecyclePolicy {
         }
         policy.validate()?;
         Ok(policy)
+    }
+
+    /// Serialize a validated lifecycle policy as a portable Scheme alist.
+    pub fn to_sexp(&self) -> ActorResult<String> {
+        self.validate()?;
+        let idle = self
+            .idle_ttl_ms
+            .map_or_else(|| "#f".to_owned(), |value| value.to_string());
+        Ok(format!(
+            "((idle-ttl-ms . {}) (scan-interval-ms . {}) (max-passivations-per-scan . {}))",
+            idle, self.scan_interval_ms, self.max_passivations_per_scan
+        ))
     }
 }
 
@@ -155,6 +197,14 @@ mod tests {
             serde_json::from_value::<ShardLifecyclePolicy>(serde_json::to_value(policy).unwrap())
                 .unwrap()
         );
+        assert_eq!(
+            policy,
+            ShardLifecyclePolicy::from_json(&policy.to_json().unwrap()).unwrap()
+        );
+        assert_eq!(
+            policy,
+            ShardLifecyclePolicy::from_toml(&policy.to_toml().unwrap()).unwrap()
+        );
         assert!(policy.with_idle_ttl(Duration::MAX).validate().is_err());
         for n in [0, 1025] {
             assert!(ShardLifecyclePolicy {
@@ -163,6 +213,20 @@ mod tests {
             }
             .validate()
             .is_err());
+        }
+    }
+
+    #[cfg(feature = "scheme")]
+    #[test]
+    fn scheme_export_round_trips_enabled_and_disabled_lifecycle() {
+        for policy in [
+            ShardLifecyclePolicy::default(),
+            ShardLifecyclePolicy::default().with_idle_ttl(Duration::from_secs(2)),
+        ] {
+            assert_eq!(
+                policy,
+                ShardLifecyclePolicy::from_sexp(&policy.to_sexp().unwrap()).unwrap()
+            );
         }
     }
 }

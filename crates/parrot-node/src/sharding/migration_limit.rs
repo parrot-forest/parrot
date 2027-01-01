@@ -50,6 +50,20 @@ impl ShardMigrationLimits {
         value.validate()?;
         Ok(value)
     }
+
+    /// Serialize a validated migration budget as a deployment JSON document.
+    pub fn to_json(&self) -> ActorResult<String> {
+        self.validate()?;
+        serde_json::to_string_pretty(self)
+            .map_err(|e| error(format!("cannot encode migration limits JSON: {e}")))
+    }
+
+    /// Serialize a validated migration budget as a static TOML document.
+    pub fn to_toml(&self) -> ActorResult<String> {
+        self.validate()?;
+        toml::to_string_pretty(self)
+            .map_err(|e| error(format!("cannot encode migration limits TOML: {e}")))
+    }
 }
 
 #[cfg(feature = "scheme")]
@@ -83,6 +97,15 @@ impl ShardMigrationLimits {
         }
         limits.validate()?;
         Ok(limits)
+    }
+
+    /// Serialize a validated migration budget as a portable Scheme alist.
+    pub fn to_sexp(&self) -> ActorResult<String> {
+        self.validate()?;
+        Ok(format!(
+            "((max-concurrent . {}) (bytes-per-second . {}) (burst-bytes . {}))",
+            self.max_concurrent, self.bytes_per_second, self.burst_bytes
+        ))
     }
 }
 
@@ -202,6 +225,14 @@ mod tests {
             ShardMigrationLimits::from_json(&serde_json::to_string(&limits).unwrap()).unwrap(),
             limits
         );
+        assert_eq!(
+            ShardMigrationLimits::from_json(&limits.to_json().unwrap()).unwrap(),
+            limits
+        );
+        assert_eq!(
+            ShardMigrationLimits::from_toml(&limits.to_toml().unwrap()).unwrap(),
+            limits
+        );
         assert!(ShardMigrationLimits::from_toml("max_concurrent = 0").is_err());
         assert!(ShardMigrationLimits::from_json(r#"{"bytes_per_second":0}"#).is_err());
         #[cfg(feature = "scheme")]
@@ -212,6 +243,10 @@ mod tests {
                     "((max-concurrent . 2) (bytes-per-second . 40) (burst-bytes . 4))"
                 )
                 .unwrap(),
+                limits
+            );
+            assert_eq!(
+                ShardMigrationLimits::from_sexp(&limits.to_sexp().unwrap()).unwrap(),
                 limits
             );
             for invalid in [
