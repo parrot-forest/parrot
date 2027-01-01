@@ -82,10 +82,14 @@ class RayAskBatch:
             finally:
                 permit.release()
 
-    def _finish_refs(self, ready, pending):
+    def _finish_refs(self, ready, pending, *, probe=False):
         try:
-            results = self.ray.get(ready)
+            results = self.ray.get(ready, timeout=0.001) if probe else self.ray.get(ready)
         except BaseException:
+            if probe:
+                # A timeout or a failed result says nothing about the other
+                # tasks. Only read individual results after checking readiness.
+                return False
             # One failed Ray task can fail the list operation. Inspect the
             # original references individually without resubmitting user work.
             for ref in ready:
@@ -102,6 +106,7 @@ class RayAskBatch:
         else:
             for ref, result in zip(ready, results):
                 self._complete(pending.pop(ref), result)
+        return True
 
     def _run(self, items):
         pending = {}
@@ -121,12 +126,18 @@ class RayAskBatch:
             with self.submission:
                 self.submitting = False
                 self.submission.notify()
+        # Use the existing one-millisecond collection window for a single
+        # bulk read. Slow groups fall back to incremental collection.
+        probe = len(pending) > 1
+        if probe and self._finish_refs(list(pending), pending, probe=True):
+            return
         while pending:
             refs = list(pending)
             ready = refs
             if len(refs) > 1:
                 try:
-                    ready, _ = self.ray.wait(refs, num_returns=len(refs), timeout=0.001)
+                    ready, _ = self.ray.wait(refs, num_returns=len(refs), timeout=0 if probe else 0.001)
+                    probe = False
                     if not ready:
                         ready, _ = self.ray.wait(refs, num_returns=1)
                 except Exception:

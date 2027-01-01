@@ -35,9 +35,11 @@ class Calls:
                              return_when=ALL_COMPLETED if num_returns == len(refs) else FIRST_COMPLETED)
         return list(done), list(pending)
 
-    def get(self, ref):
+    def get(self, ref, timeout=None):
         if isinstance(ref, list):
             self.fetched_lists.append(len(ref))
+            if timeout is not None and wait(ref, timeout=timeout).not_done:
+                raise TimeoutError("batch still running")
             return [item.result(timeout=5) for item in ref]
         return ref.result(timeout=5)
 
@@ -94,6 +96,17 @@ def connect(monkeypatch):
         import time
         state.ask_admission.wait(time.monotonic() + 3)
         assert state.ask_admission.pending == state.ask_admission.bytes == 0
+
+
+def test_ready_group_requires_one_read_without_a_wait(monkeypatch):
+    with connect(monkeypatch) as (peer, calls, state, _):
+        values = [b'first', b'second', b'third']
+        peer.sock.sendall(b''.join(ask(i, value) for i, value in enumerate(values, 1)))
+        replies = [peer.read() for _ in values]
+        assert [(reply.cid, reply.payload) for reply in replies] == list(enumerate(values, 1))
+        assert calls.called == values
+        assert calls.fetched_lists == [len(values)]
+        assert not calls.waiting.is_set()
 
 
 def test_slow_and_failed_refs_do_not_hide_ready_replies_or_resubmit(monkeypatch):
