@@ -19,7 +19,7 @@ import shutil
 ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/'apps/test_support'))
 from owned_process import OwnedProcess,process_exited
-from probe_lifecycle import until,closed
+from probe_lifecycle import until,closed,wait_for_retirement
 
 BOUNDARIES=[0,41,126,127,128,249,250,251,65534,65535,65536,(1<<32)-2,(1<<32)-1,1<<32,(1<<63)-1,1<<63,(1<<64)-2]
 MODES=['silent','invalid','eof','oversized','business-stall','terminate-startup','interrupt-startup','terminate-business','kill-launcher','flood','success','wrong-cpu','missing-overflow','wrong-recovery','wrong-echo','wrong-type','slow-rtt','raw-classpath']
@@ -158,9 +158,11 @@ def run(out):
                 code=process.wait(timeout=18)
                 expected=-signal.SIGKILL if mode=='kill-launcher' else (0 if mode in ['success','raw-classpath'] else 1)
                 assert code==expected,(mode,code,path.read_text())
-                if mode=='kill-launcher':until(lambda:process_exited(state['pid']) and process_exited(desc['pid']))
-                else:assert process_exited(state['pid']) and process_exited(desc['pid']),(mode,'returned with live descendant')
-                assert closed(state['port']) and closed(desc['port'])
+                if mode=='kill-launcher':
+                    wait_for_retirement([state['pid'],desc['pid']], [state['port'],desc['port']])
+                else:
+                    assert process_exited(state['pid']) and process_exited(desc['pid']),(mode,'returned with live descendant')
+                    assert closed(state['port']) and closed(desc['port'])
                 assert sentinel.poll() is None
             text=path.read_text();assert ('interop-matrix PASS' in text)==(mode in ['success','raw-classpath'])
             if mode=='silent':assert 'startup deadline' in text

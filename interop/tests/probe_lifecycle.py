@@ -5,6 +5,7 @@ The real guardian runs unchanged; only its business entrypoint is a controlled
 fixture. All failure logs are retained when PARROT_PROBE_EVIDENCE is supplied.
 """
 from pathlib import Path
+import errno
 import json
 import os
 import shutil
@@ -86,7 +87,14 @@ def until(predicate, seconds=8):
 def closed(port):
     with socket.socket() as peer:
         peer.settimeout(.1)
-        return peer.connect_ex(('127.0.0.1',port))!=0
+        return peer.connect_ex(('127.0.0.1',port)) == errno.ECONNREFUSED
+
+
+def wait_for_retirement(pids, ports):
+    # After SIGKILL the guardian retires the process group asynchronously.
+    # Observe both conditions on one deadline. A timeout is not a refusal.
+    until(lambda: all(process_exited(pid) for pid in pids)
+          and all(closed(port) for port in ports))
 
 
 def run(out):
@@ -127,10 +135,10 @@ def run(out):
                     code=process.wait(timeout=15)
                     assert code==(-signal.SIGKILL if mode=='kill-launcher' else (0 if mode=='success' else 2)),(label,code,path.read_text())
                     if mode=='kill-launcher':
-                        until(lambda:all(process_exited(pid) for pid in [state['pid'],state['child']]))
+                        wait_for_retirement([state['pid'],state['child']], [state['port']])
                     else:
                         assert all(process_exited(pid) for pid in [state['pid'],state['child']]),(label,'returned before descendants retired')
-                    assert closed(state['port']),(label,'listener retained')
+                        assert closed(state['port']),(label,'listener retained')
                     assert sentinel.poll() is None
                 text=path.read_text();assert (' PASS' in text)==(mode=='success')
                 assert state['ray_address']=='local' and not state['auth_token_present']

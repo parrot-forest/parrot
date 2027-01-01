@@ -5,6 +5,7 @@ Exercise the exact fixture used by the public command contracts. Protocol
 errors remain fatal; this is not a retry or an exception-swallowing test.
 """
 from pathlib import Path
+import errno
 import json
 import os
 import socket
@@ -13,8 +14,9 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
-from probe_lifecycle import FIXTURE, ROOT
+from probe_lifecycle import FIXTURE, ROOT, closed, wait_for_retirement
 
 sys.path.insert(0, str(ROOT / 'apps/test_support'))
 sys.path.insert(0, str(ROOT / 'interop/python'))
@@ -26,6 +28,26 @@ class PeerRetirement(unittest.TestCase):
     evidence = None
     fixture = FIXTURE
     unexpected_request = 'unexpected request type'
+
+    def test_disconnected_socket_is_required(self):
+        with patch('probe_lifecycle.socket.socket') as socket_factory:
+            connect = socket_factory.return_value.__enter__.return_value.connect_ex
+            for result in (0, errno.ETIMEDOUT, errno.ECONNREFUSED):
+                connect.return_value = result
+                self.assertEqual(closed(123), result == errno.ECONNREFUSED)
+
+    def test_waits_for_every_listener_after_exit(self):
+        with patch('probe_lifecycle.process_exited', return_value=True), \
+             patch('probe_lifecycle.closed', side_effect=[True, False, True, True]) as probe:
+            wait_for_retirement([1, 2], [3, 4])
+            self.assertEqual(probe.call_count, 4)
+
+    def test_persistent_listener_fails_at_original_deadline(self):
+        with patch('probe_lifecycle.process_exited', return_value=True), \
+             patch('probe_lifecycle.closed', return_value=False), \
+             patch('probe_lifecycle.time.monotonic', side_effect=[0, 8]):
+            with self.assertRaises(AssertionError):
+                wait_for_retirement([1], [2])
     invalid_request_payload = b''
     messages = [
         ('bin:u:Ping', struct.pack('<Q', 100), struct.pack('<Q', 102)),
