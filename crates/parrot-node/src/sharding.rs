@@ -9,6 +9,8 @@ mod layout;
 mod lifecycle;
 mod managed;
 pub use managed::{PartitionMember, PartitionMemberFactory};
+#[cfg(feature = "postgres")]
+pub use managed::{PostgresPartitionMember, PostgresPartitionMemberFactory};
 mod migration;
 pub(crate) mod owned;
 #[cfg(feature = "postgres")]
@@ -776,7 +778,7 @@ impl ShardRouter {
         policy.validate(&config)?;
         lifecycle.validate()?;
         layout.validate()?;
-        let managed = matches!(fencing, fence::Fencing::Managed(_));
+        let managed = fencing.partitions().is_some();
         if managed && layout.mode != PartitionMode::Partitioned {
             return Err(error("managed ownership requires a partitioned layout"));
         }
@@ -1245,6 +1247,8 @@ async fn persist_memory_snapshot(
     }
 }
 struct EntityHost {
+    #[cfg(feature = "postgres")]
+    member_ticket: Option<uuid::Uuid>,
     // Each worker serves one key. Live traffic must not overtake failed replay.
     replay_required: bool,
     pending_ack: Option<String>,
@@ -1530,7 +1534,18 @@ impl EntityHost {
                 }
                 _ => return Err(error("shard generation changed before activation")),
             };
-            let _effect_ticket = self.fencing.install(&record, true, self.timeout).await?;
+            #[cfg(feature = "postgres")]
+            let effect_ticket =
+                if self.fencing.partitions().is_some() && self.fencing.allows_takeover() {
+                    let ticket = uuid::Uuid::new_v4();
+                    self.member_ticket = Some(ticket);
+                    self.fencing
+                        .member_fence(&record, key, ticket, true, self.timeout)
+                        .await?;
+                    Some(ticket)
+                } else {
+                    self.fencing.install(&record, true, self.timeout).await?
+                };
             let snapshot = if matches!(self.factory.get(), ShardEntityFactory::Memory(_)) {
                 let layout_revision = self
                     .placement
@@ -1556,7 +1571,7 @@ impl EntityHost {
                 snapshot,
                 authority: self.authority_for(key)?.clone(),
                 #[cfg(feature = "postgres")]
-                effect_ticket: _effect_ticket.and_then(|ticket| {
+                effect_ticket: effect_ticket.and_then(|ticket| {
                     postgres::Activation::new(&self.fencing, &record.resource, key, ticket)
                 }),
             };
@@ -1617,7 +1632,10 @@ impl EntityHost {
         }
     }
     async fn observe_generation(&mut self, key: &str) -> ActorResult<OwnershipRecord> {
-        let resource = format!("{}{key}", self.prefix);
+        let resource = match self.managed_slot(key) {
+            Some((partition, _)) => managed::resource(&self.prefix, partition),
+            None => format!("{}{key}", self.prefix),
+        };
         let _authority = self
             .authority_slots
             .acquire()
@@ -1654,6 +1672,7 @@ impl EntityHost {
         // A successor already owns the resource. This is not a cooperative
         // drain: the old worker must never publish a final snapshot.
         self.fencing.install(record, false, self.timeout).await?;
+        self.forget_superseded_partition(key, record).await;
         self.input_stores
             .lock()
             .unwrap_or_else(|e| e.into_inner())

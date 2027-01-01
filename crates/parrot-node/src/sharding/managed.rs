@@ -15,6 +15,83 @@ pub struct PartitionMember {
     pub snapshot: Option<ShardMigrationSnapshot>,
 }
 
+impl PartitionMember {
+    fn from_entity(layout: &PartitionLayout, e: ShardEntity) -> Self {
+        Self {
+            partition: layout.partition_index(&e.key),
+            key: e.key,
+            resource: e.resource,
+            generation: e.generation,
+            snapshot: e.snapshot,
+        }
+    }
+}
+
+/// A write capability for one activation. Call require_current in the business
+/// transaction before modifying that member's state.
+#[cfg(feature = "postgres")]
+#[derive(Clone)]
+pub struct PostgresPartitionMember {
+    member: PartitionMember,
+    group: String,
+    ticket: uuid::Uuid,
+}
+
+#[cfg(feature = "postgres")]
+impl PostgresPartitionMember {
+    pub fn member(&self) -> &PartitionMember {
+        &self.member
+    }
+
+    /// Holds the partition and member locks until commit or rollback. A stale
+    /// activation fails with SQLSTATE 55000. Authorization stays with the host.
+    pub async fn require_current(
+        &self,
+        tx: &mut sqlx::PgTransaction<'_>,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query("SELECT parrot_shard.require_member($1,$2,$3,$4::text::uuid)")
+            .bind(&self.group)
+            .bind(&self.member.resource)
+            .bind(&self.member.key)
+            .bind(self.ticket.to_string())
+            .execute(&mut **tx)
+            .await?;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "postgres")]
+pub enum PostgresPartitionMemberFactory {
+    Memory(
+        Arc<dyn Fn(PostgresPartitionMember) -> ActorResult<Box<dyn MemoryEntity>> + Send + Sync>,
+    ),
+    Actor(Arc<dyn Fn(PostgresPartitionMember) -> ActorResult<RuntimeActor> + Send + Sync>),
+}
+
+#[cfg(feature = "postgres")]
+impl PostgresPartitionMemberFactory {
+    pub(crate) fn bind(self, layout: PartitionLayout, group: String) -> ShardEntityFactory {
+        let member = move |e: ShardEntity| {
+            let ticket = e
+                .postgres_effect_ticket()
+                .ok_or_else(|| error("missing partition member ticket"))?;
+            Ok::<_, ActorError>(PostgresPartitionMember {
+                member: PartitionMember::from_entity(&layout, e),
+                group: group.clone(),
+                ticket,
+            })
+        };
+        match self {
+            Self::Memory(factory) => {
+                ShardEntityFactory::Memory(Arc::new(move |e| factory(member(e)?)))
+            }
+            Self::Actor(factory) => {
+                ShardEntityFactory::Actor(Arc::new(move |e| factory(member(e)?)))
+            }
+        }
+    }
+}
+
 /// Select per-key supervision without changing partition ownership.
 pub enum PartitionMemberFactory {
     Memory(Arc<dyn Fn(PartitionMember) -> ActorResult<Box<dyn MemoryEntity>> + Send + Sync>),
@@ -35,13 +112,7 @@ impl PartitionMemberFactory {
         ShardEntityFactory,
         Option<Arc<dyn ShardMigrationSnapshotStore>>,
     ) {
-        let member = move |e: ShardEntity| PartitionMember {
-            partition: layout.partition_index(&e.key),
-            key: e.key,
-            resource: e.resource,
-            generation: e.generation,
-            snapshot: e.snapshot,
-        };
+        let member = move |e: ShardEntity| PartitionMember::from_entity(&layout, e);
         let mut snapshots = None;
         let factory = match self {
             Self::MemoryWithSnapshots { factory, store } => {
@@ -67,7 +138,7 @@ pub(crate) struct PartitionClaims {
 }
 
 #[derive(Default)]
-struct Lease {
+pub(super) struct Lease {
     record: Option<OwnershipRecord>,
     members: HashSet<String>,
     // Only the original key can retry a request whose outcome is unknown.
@@ -91,14 +162,23 @@ impl PartitionClaims {
 }
 
 impl EntityHost {
-    fn managed_slot(&self, key: &str) -> Option<(usize, Arc<Mutex<Lease>>)> {
-        match &self.fencing {
-            fence::Fencing::Managed(claims) => {
-                let placement = self.placement.read().unwrap_or_else(|e| e.into_inner());
-                let partition = placement.layout.partition_index(key);
-                Some((partition, claims.slot(partition)))
+    pub(super) fn managed_slot(&self, key: &str) -> Option<(usize, Arc<Mutex<Lease>>)> {
+        let claims = self.fencing.partitions()?;
+        let placement = self.placement.read().unwrap_or_else(|e| e.into_inner());
+        let partition = placement.layout.partition_index(key);
+        Some((partition, claims.slot(partition)))
+    }
+
+    pub(super) async fn forget_superseded_partition(
+        &mut self,
+        key: &str,
+        record: &OwnershipRecord,
+    ) {
+        if let Some((_, slot)) = self.managed_slot(key) {
+            let mut lease = slot.lock().await;
+            if lease.record.as_ref() == Some(record) {
+                *lease = Lease::default();
             }
-            _ => None,
         }
     }
 
@@ -116,7 +196,9 @@ impl EntityHost {
             return Err(error("partition ownership change unresolved"));
         }
         if let Some(record) = &lease.record {
-            if self.entities.contains_key(key) || lease.members.contains(key) {
+            let recovering = matches!(self.entities.get(key),
+                Some(Entity::Claim { expected: Some(previous), .. }) if *previous < record.generation);
+            if (self.entities.contains_key(key) && !recovering) || lease.members.contains(key) {
                 return Err(error("duplicate managed partition member"));
             }
             self.entities
@@ -144,10 +226,21 @@ impl EntityHost {
         let Some((_, slot)) = self.managed_slot(key) else {
             return self.release_resource(key).await;
         };
-        let mut lease = slot.lock().await;
         let Some(Entity::Retiring { record, .. }) = self.entities.get(key) else {
             return Err(error("managed member has not drained"));
         };
+        #[cfg(feature = "postgres")]
+        if let Some(ticket) = self.member_ticket {
+            self.fencing
+                .member_fence(record, key, ticket, false, self.timeout)
+                .await?;
+        }
+        let mut lease = slot.lock().await;
+        // Another member may have observed a successor and discarded this
+        // generation. Its replacement must not be released by this worker.
+        if self.fencing.allows_takeover() && lease.record.as_ref() != Some(record) {
+            return Ok(());
+        }
         if lease.record.as_ref() != Some(record) || !lease.members.contains(key) {
             return Err(error("managed partition generation mismatch"));
         }

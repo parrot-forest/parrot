@@ -153,6 +153,116 @@ async fn managed_partition_shares_ownership_but_not_key_state() {
     .await;
 }
 
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "run bash tools/shard_routing_gate.sh --rust"]
+async fn postgres_partition_members_retire_independently() {
+    use parrot_node::sharding::{
+        PostgresPartitionMember, PostgresPartitionMemberFactory, ShardMembership,
+    };
+    let pool = sqlx::PgPool::connect_with(
+        sqlx::postgres::PgConnectOptions::new()
+            .socket(std::env::var("PARROT_GATE_TEST_SOCKET").unwrap())
+            .port(5432)
+            .username("postgres")
+            .database("postgres"),
+    )
+    .await
+    .unwrap();
+    let (_data, mut directory, node, routes) = isolated(30000).await;
+    for family in ["pg-shared-actor", "pg-shared-memory"] {
+        let config = ShardConfig::new(
+            family,
+            vec![NodeAddr::mem("capacity-host")],
+            "full-capacity",
+            routes.clone(),
+        );
+        let history = Arc::new(Mutex::new(Vec::new()));
+        let seen = history.clone();
+        let create = move |m: PostgresPartitionMember| {
+            let generation = m.member().generation;
+            seen.lock().unwrap().push(m);
+            Box::new(MemberCounter(generation))
+        };
+        let factory = if family == "pg-shared-actor" {
+            PostgresPartitionMemberFactory::Actor(Arc::new(move |m| Ok(create(m))))
+        } else {
+            PostgresPartitionMemberFactory::Memory(Arc::new(move |m| Ok(create(m))))
+        };
+        let router = node
+            .install_postgres_managed_partitions(
+                config,
+                PartitionLayout::partitioned(family, 1),
+                pool.clone(),
+                factory,
+                ShardMembership::DirectProbes,
+                Default::default(),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let a = reference(&node, &router, "a").await;
+        let b = reference(&node, &router, "b").await;
+        let first = generation(a.as_ref()).await;
+        assert_eq!(generation(b.as_ref()).await, first);
+        let member = |index: usize| history.lock().unwrap()[index].clone();
+        let old = member(0);
+        let sibling = member(1);
+        let mut tx = pool.begin().await.unwrap();
+        old.require_current(&mut tx).await.unwrap();
+        let draining = router.clone();
+        let task = tokio::spawn(async move { draining.passivate("a").await });
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let blocked: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE wait_event_type='Lock'
+                     AND query LIKE 'SELECT parrot_shard.retire_member(%')",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                if blocked {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!task.is_finished());
+        let mut independent = pool.begin().await.unwrap();
+        sibling.require_current(&mut independent).await.unwrap();
+        independent.commit().await.unwrap();
+        tx.commit().await.unwrap();
+        task.await.unwrap().unwrap();
+        assert_eq!(generation(a.as_ref()).await, first);
+        let current = member(2);
+        let mut tx = pool.begin().await.unwrap();
+        let stale = old.require_current(&mut tx).await.unwrap_err();
+        assert_eq!(
+            stale.as_database_error().unwrap().code().as_deref(),
+            Some("55000")
+        );
+        tx.rollback().await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        current.require_current(&mut tx).await.unwrap();
+        sibling.require_current(&mut tx).await.unwrap();
+        tx.commit().await.unwrap();
+        router.close().await.unwrap();
+        for retired in [current, sibling] {
+            let mut tx = pool.begin().await.unwrap();
+            let stale = retired.require_current(&mut tx).await.unwrap_err();
+            assert_eq!(
+                stale.as_database_error().unwrap().code().as_deref(),
+                Some("55000")
+            );
+            tx.rollback().await.unwrap();
+        }
+    }
+    node.shutdown().await.unwrap();
+    directory.close().await.unwrap();
+}
+
 #[test]
 fn authority_groups_keep_explicit_route_sets() {
     let first = NodeAddr::mem("directory-a");

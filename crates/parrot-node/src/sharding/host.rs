@@ -243,6 +243,8 @@ impl Host {
                     idle_index: self.idle_index.clone(),
                     key: key.into(),
                     core: EntityHost {
+                        #[cfg(feature = "postgres")]
+                        member_ticket: None,
                         replay_required: false,
                         pending_ack: None,
                         lifecycle: self.accounting.as_ref().map(|(b, name)| {
@@ -301,6 +303,8 @@ impl Host {
                 idle_index: self.idle_index.clone(),
                 key: key.into(),
                 core: EntityHost {
+                    #[cfg(feature = "postgres")]
+                    member_ticket: None,
                     replay_required: false,
                     pending_ack: None,
                     lifecycle: self.accounting.as_ref().map(|(b, name)| {

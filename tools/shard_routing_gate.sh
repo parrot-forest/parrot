@@ -381,6 +381,8 @@ check "$read_journal" b
 printf 'PASS migration journal survived database crashes\n'
 if [[ "${1:-}" == "--rust" ]]; then
     PARROT_GATE_TEST_SOCKET="$base" cargo test --locked -p parrot-node --features postgres \
+        --test shard_router -- --ignored --exact concurrency::postgres_partition_members_retire_independently
+    PARROT_GATE_TEST_SOCKET="$base" cargo test --locked -p parrot-node --features postgres \
         --lib -- --ignored --exact sharding::postgres::tests::migration_journal_process_recovery
     PARROT_GATE_TEST_SOCKET="$base" cargo test --locked -p parrot-node --features postgres \
         --lib -- --ignored --exact sharding::postgres::tests::routing_gate_holds_writer_and_reverses_across_groups

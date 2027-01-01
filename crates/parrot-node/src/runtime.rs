@@ -467,6 +467,48 @@ impl RunningNode {
         )
     }
 
+    /// Install partition ownership with PostgreSQL takeover and per-key fences.
+    /// Use migrations through 012 and a single Directory group. All business
+    /// writes need PostgresPartitionMember::require_current in their transaction.
+    /// Persist state there as retirement callbacks cannot run after a crash.
+    #[cfg(feature = "postgres")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn install_postgres_managed_partitions(
+        &self,
+        config: crate::sharding::ShardConfig,
+        layout: crate::sharding::PartitionLayout,
+        pool: sqlx::PgPool,
+        factory: crate::sharding::PostgresPartitionMemberFactory,
+        membership: crate::sharding::ShardMembership,
+        policy: crate::sharding::ShardHostPolicy,
+        lifecycle: crate::sharding::ShardLifecyclePolicy,
+    ) -> parrot_api::types::BoxedFuture<'_, Result<crate::sharding::ShardRouter, NodeError>> {
+        let factory = factory.bind(layout.clone(), config.directory_group.clone());
+        let fencing = crate::sharding::fence::Fencing::Postgres {
+            pool,
+            group: config.directory_group.clone(),
+            family: config.name.clone(),
+            registered: Arc::default(),
+            partitions: Some(Default::default()),
+        };
+        self.install_shard_host(
+            config,
+            factory,
+            fencing,
+            membership,
+            crate::sharding::capacity::Installation {
+                layout,
+                lifecycle,
+                policy,
+                budget: self.shard_budget.clone(),
+                authorities: None,
+                snapshot_store: None,
+                input_store: None,
+                input_store_factory: None,
+            },
+        )
+    }
+
     /// Install managed memory entities with an optional durable business
     /// snapshot store. A configured store receives a snapshot from each entity
     /// before explicit, idle or node-shutdown retirement and injects the last
@@ -582,6 +624,7 @@ impl RunningNode {
             group: config.directory_group.clone(),
             family: config.name.clone(),
             registered: Arc::default(),
+            partitions: None,
         };
         let layout = crate::sharding::PartitionLayout::direct(config.name.clone());
         self.install_shard_host(
@@ -742,6 +785,7 @@ impl RunningNode {
             group: config.directory_group.clone(),
             family: config.name.clone(),
             registered: Arc::default(),
+            partitions: None,
         };
         let layout = crate::sharding::PartitionLayout::direct(config.name.clone());
         self.install_shard_host(

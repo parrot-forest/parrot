@@ -12,10 +12,20 @@ pub(crate) enum Fencing {
         group: String,
         family: String,
         registered: Arc<AtomicBool>,
+        partitions: Option<Arc<super::managed::PartitionClaims>>,
     },
 }
 
 impl Fencing {
+    pub(super) fn partitions(&self) -> Option<&super::managed::PartitionClaims> {
+        match self {
+            Self::Managed(claims) => Some(claims),
+            #[cfg(feature = "postgres")]
+            Self::Postgres { partitions, .. } => partitions.as_deref(),
+            Self::Graceful => None,
+        }
+    }
+
     #[cfg(feature = "postgres")]
     async fn publish_pulse(&self, node: &str, timeout: Duration) -> ActorResult<bool> {
         let Self::Postgres {
@@ -23,6 +33,7 @@ impl Fencing {
             group,
             family,
             registered,
+            ..
         } = self
         else {
             return Ok(false);
@@ -90,6 +101,7 @@ impl Fencing {
             group,
             family,
             registered,
+            ..
         } = self
         {
             if !registered.load(Ordering::Acquire) {
@@ -109,6 +121,44 @@ impl Fencing {
     }
     pub(super) fn allows_takeover(&self) -> bool {
         !matches!(self, Self::Graceful | Self::Managed(_))
+    }
+
+    #[cfg(feature = "postgres")]
+    pub(super) async fn member_fence(
+        &self,
+        record: &OwnershipRecord,
+        key: &str,
+        ticket: uuid::Uuid,
+        activate: bool,
+        timeout: Duration,
+    ) -> ActorResult<()> {
+        let Self::Postgres {
+            pool,
+            group,
+            partitions: Some(_),
+            ..
+        } = self
+        else {
+            return Err(error("missing partition fence"));
+        };
+        let holder = record
+            .holder
+            .as_deref()
+            .ok_or_else(|| error("missing partition holder"))?;
+        tokio::time::timeout(timeout, async {
+            let mut tx = pool.begin().await?;
+            sqlx::query("SET LOCAL synchronous_commit = on").execute(&mut *tx).await?;
+            let query = if activate {
+                sqlx::query("SELECT parrot_shard.activate_member($1,$2,$3::text::numeric,$4,$5,$6::text::uuid)")
+                    .bind(group).bind(&record.resource).bind(record.generation.to_string()).bind(holder)
+            } else {
+                sqlx::query("SELECT parrot_shard.retire_member($1,$2,$3,$4::text::uuid)")
+                    .bind(group).bind(&record.resource)
+            };
+            query.bind(key).bind(ticket.to_string()).execute(&mut *tx).await?;
+            tx.commit().await
+        }).await.map_err(|_| ActorError::Timeout)?
+            .map_err(fence_error)
     }
 
     pub(super) async fn install(
@@ -139,10 +189,7 @@ impl Fencing {
                     tx.commit().await?;
                     Ok::<_, sqlx::Error>(ticket)
                 }).await.map_err(|_| ActorError::Timeout)?
-                    .map_err(|e| match e {
-                        sqlx::Error::Database(db) => error(format!("shard fence rejected (SQLSTATE {})",db.code().as_deref().unwrap_or("unknown"))),
-                        _ => error("shard fence database unavailable"),
-                    })?;
+                    .map_err(fence_error)?;
                 match (activate, result) {
                     (true, Some(value)) => uuid::Uuid::parse_str(&value)
                         .map(Some)
@@ -152,5 +199,16 @@ impl Fencing {
                 }
             }
         }
+    }
+}
+
+#[cfg(feature = "postgres")]
+fn fence_error(e: sqlx::Error) -> ActorError {
+    match e {
+        sqlx::Error::Database(db) => error(format!(
+            "shard fence rejected (SQLSTATE {})",
+            db.code().as_deref().unwrap_or("unknown")
+        )),
+        _ => error("shard fence database unavailable"),
     }
 }
