@@ -41,7 +41,7 @@ enum ReceiptBinding {
     Required,
     Bound(String),
 }
-fn protocol() -> ProviderError {
+pub(super) fn protocol() -> ProviderError {
     ProviderError::Protocol("invalid provider response".into())
 }
 // Untyped values bypass the content-part capability and media-store checks.
@@ -115,6 +115,17 @@ impl HttpProvider {
                 ..Default::default()
             },
         })
+    }
+    /// Enable Chat Completions function tools for an endpoint known to support them.
+    /// The native codec never grants permission to run a tool.
+    pub fn with_native_tools(mut self) -> Result<Self, ProviderError> {
+        if self.gateway.is_some() {
+            return Err(ProviderError::InvalidRequest(
+                "gateway already configured".into(),
+            ));
+        }
+        self.caps.tool_calling = true;
+        Ok(self)
     }
     #[cfg(feature = "native-media")]
     pub fn with_native_media(mut self, media: NativeMedia) -> Result<Self, ProviderError> {
@@ -201,15 +212,18 @@ impl HttpProvider {
                 codec.encode(tenant, request)?
             }
         } else {
+            let mut tools = native_tools::History::new(&request.tools)?;
             let mut messages = vec![];
             for m in &request.messages {
+                let mut message = tools.message(m)?;
                 #[cfg(feature = "native-media")]
                 if let Some(media) = &self.media {
                     if m.parts
                         .iter()
                         .any(|p| !matches!(p, ContentPart::Text { .. } | ContentPart::Data { .. }))
                     {
-                        messages.push(json!({"role":"user","content":media.encode(m).await?}));
+                        message["content"] = media.encode(m).await?.into();
+                        messages.push(message);
                         continue;
                     }
                 }
@@ -222,10 +236,11 @@ impl HttpProvider {
                         _ => return Err(ProviderError::UnsupportedCapability("text only".into())),
                     }
                 }
-                messages
-                    .push(json!({"role":format!("{:?}",m.role).to_lowercase(),"content":content}));
+                message["content"] = content.into();
+                messages.push(message);
             }
             let mut body = json!({"model":request.model,"messages":messages,"stream":stream});
+            tools.finish(&mut body)?;
             if let Some(max) = request.max_tokens {
                 body["max_tokens"] = max.into();
             }
@@ -335,17 +350,20 @@ impl Provider for HttpProvider {
             }
             return Ok(reply);
         }
-        let text = v["choices"][0]["message"]["content"]
-            .as_str()
+        let mut calls = native_tools::Calls::default();
+        let text = calls
+            .read(&v, false, !r.tools.is_empty())?
             .ok_or_else(protocol)?;
-        Ok(self.response(
+        let mut result = self.response(
             &r,
             text,
             Usage {
                 input_bytes,
                 ..usage(&v)
             },
-        ))
+        );
+        calls.finish(&r, &mut result)?;
+        Ok(result)
     }
     async fn stream_into(
         &self,
@@ -374,9 +392,12 @@ impl Provider for HttpProvider {
         let mut buf = vec![];
         let mut all = String::new();
         let mut total = Usage::default();
+        let mut calls = native_tools::Calls::default();
+        let mut received = 0;
         loop {
             let chunk = tokio::select! {_=tx.closed()=>return Err(ProviderError::Cancelled),chunk=response.chunk()=>chunk.map_err(|_|protocol())?.ok_or_else(protocol)?};
-            if buf.len() + all.len() + chunk.len() > 8 * 1024 * 1024 {
+            received += chunk.len();
+            if received > gateway::MAX_BYTES {
                 return Err(protocol());
             }
             buf.extend_from_slice(&chunk);
@@ -391,8 +412,17 @@ impl Provider for HttpProvider {
                 };
                 if data.trim() == "[DONE]" {
                     total.input_bytes = input_bytes;
+                    let mut result = self.response(&r, &all, total);
+                    for part in calls.finish(&r, &mut result)? {
+                        tx.send(ProviderEvent::Delta {
+                            request_id: r.request_id.clone(),
+                            content: part.into_part(),
+                        })
+                        .await
+                        .map_err(|_| ProviderError::Cancelled)?;
+                    }
                     return tx
-                        .send(ProviderEvent::Completed(self.response(&r, &all, total)))
+                        .send(ProviderEvent::Completed(result))
                         .await
                         .map_err(|_| ProviderError::Cancelled);
                 }
@@ -403,7 +433,7 @@ impl Provider for HttpProvider {
                 if v["usage"].is_object() {
                     total = usage(&v);
                 }
-                if let Some(text) = v["choices"][0]["delta"]["content"].as_str() {
+                if let Some(text) = calls.read(&v, true, !r.tools.is_empty())? {
                     all.push_str(text);
                     tx.send(ProviderEvent::Delta {
                         request_id: r.request_id.clone(),

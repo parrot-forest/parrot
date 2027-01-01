@@ -5,6 +5,7 @@ mod adapters;
 mod gateway;
 #[cfg(feature = "native-media")]
 mod media;
+mod native_tools;
 #[cfg(feature = "native-media")]
 pub use media::{NativeMedia, NativeMediaFormat};
 mod remote_stream;

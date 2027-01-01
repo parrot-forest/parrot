@@ -2134,6 +2134,7 @@ dependencies = [
  "parrot-agent-runtime",
  "parrot-agent-wire",
  "parrot-api",
+ "serde_json",
  "tokio",
 ]
 
