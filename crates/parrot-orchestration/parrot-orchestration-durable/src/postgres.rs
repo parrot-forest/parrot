@@ -226,12 +226,22 @@ create table if not exists orchestration_events (
   primary key (application_id, runtime_id, tenant_id, run_id, sequence),
   unique (application_id, runtime_id, tenant_id, event_id)
 );
-create table if not exists orchestration_sealed_logs (
-  application_id text not null, runtime_id text not null, tenant_id text not null, run_id text not null,
-  first_sequence bigint not null check(first_sequence>0),
-  binding bytea not null check(octet_length(binding)=32),
-  primary key(application_id,runtime_id,tenant_id,run_id)
-);
+do $retention$
+begin
+  if not exists(select from pg_catalog.pg_attribute where attrelid='orchestration_runs'::regclass
+                and attname='sealed_log' and not attisdropped) then
+    alter table orchestration_runs add column sealed_log jsonb;
+    if to_regclass('orchestration_sealed_logs') is not null then
+      update orchestration_runs r set sealed_log=jsonb_build_object(
+        'first',s.first_sequence,'binding',
+        (select jsonb_agg(get_byte(s.binding,i) order by i) from generate_series(0,31) as g(i)))
+      from orchestration_sealed_logs s
+      where (r.application_id,r.runtime_id,r.tenant_id,r.run_id)=
+            (s.application_id,s.runtime_id,s.tenant_id,s.run_id);
+    end if;
+  end if;
+end
+$retention$;
 create table if not exists orchestration_event_segments (
   application_id text not null, runtime_id text not null, tenant_id text not null, run_id text not null,
   start_sequence bigint not null check(start_sequence>=0), event_count integer not null check(event_count>0),
@@ -589,7 +599,17 @@ impl PostgresAtomicDurableStore {
             .execute(&mut **tx)
             .await
             .map_err(sql_error)?;
-        self.lock_related_run(tx, run_id).await?;
+        self.lock_related_run(tx, run_id).await
+    }
+
+    // Schema readers also use lock_run. Only writers of the sealed aggregate
+    // require access to retention metadata.
+    async fn lock_log_writer(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        run_id: &str,
+    ) -> Result<(), DurableError> {
+        self.lock_run(tx, run_id).await?;
         if self.sealed_floor(&mut **tx, run_id).await?.is_some() {
             return Err(DurableError::Fenced);
         }
@@ -937,7 +957,7 @@ impl AtomicDurableStore for PostgresAtomicDurableStore {
             return Err(DurableError::Conflict);
         }
         let mut tx = self.pool.begin().await.map_err(sql_error)?;
-        self.lock_run(&mut tx, run_id).await?;
+        self.lock_log_writer(&mut tx, run_id).await?;
         let current = sqlx::query(
             "select checkpoint_version, fencing_token, checkpoint->'events' as history,
                exists(select from orchestration_operation_receipts
@@ -1237,7 +1257,7 @@ impl CheckpointStore for PostgresAtomicDurableStore {
         let fence = i64::try_from(checkpoint.fencing_token).map_err(|_| DurableError::Conflict)?;
         let run_id = checkpoint.run_id.clone();
         let mut tx = self.pool.begin().await.map_err(sql_error)?;
-        self.lock_run(&mut tx, &run_id).await?;
+        self.lock_log_writer(&mut tx, &run_id).await?;
         if self.production_enabled(&mut tx).await? {
             return Err(DurableError::Fenced);
         }
@@ -1322,7 +1342,7 @@ impl CheckpointStore for PostgresAtomicDurableStore {
             return Err(DurableError::Conflict);
         }
         let mut tx = self.pool.begin().await.map_err(sql_error)?;
-        self.lock_run(&mut tx, run_id).await?;
+        self.lock_log_writer(&mut tx, run_id).await?;
         if self.production_enabled(&mut tx).await? {
             return Err(DurableError::Fenced);
         }
@@ -1592,7 +1612,7 @@ impl PostgresAtomicDurableStore {
             return Err(DurableError::Conflict);
         }
         let mut tx = self.pool.begin().await.map_err(sql_error)?;
-        self.lock_run(&mut tx, run_id).await?;
+        self.lock_log_writer(&mut tx, run_id).await?;
         self.verify_run_lease(&mut tx, run_id, None).await?;
         let count = sqlx::query(
             "select count(*)::bigint as count from orchestration_events

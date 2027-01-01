@@ -8,9 +8,9 @@ impl PostgresAtomicDurableStore {
         key: &str,
     ) -> Result<Option<EventRetention>, DurableError> {
         let ns = &self.namespace;
-        let row: Option<(i64, Vec<u8>)> = sqlx::query_as(
-            "select first_sequence,binding from orchestration_sealed_logs
-             where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4",
+        let row: Option<serde_json::Value> = sqlx::query_scalar(
+            "select sealed_log from orchestration_runs
+             where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4 and sealed_log is not null",
         )
         .bind(&ns.application_id)
         .bind(&ns.runtime_id)
@@ -19,13 +19,8 @@ impl PostgresAtomicDurableStore {
         .fetch_optional(executor)
         .await
         .map_err(sql_error)?;
-        row.map(|(first, binding)| {
-            Ok(EventRetention {
-                first: usize::try_from(first).map_err(|_| DurableError::Conflict)?,
-                binding: binding.try_into().map_err(|_| DurableError::Conflict)?,
-            })
-        })
-        .transpose()
+        row.map(|value| serde_json::from_value(value).map_err(json_error))
+            .transpose()
     }
 
     pub(super) async fn trim_sealed_log(
@@ -124,22 +119,27 @@ impl PostgresAtomicDurableStore {
                 return Err(DurableError::Conflict);
             }
         }
-        sqlx::query(
-            "insert into orchestration_sealed_logs
-            (application_id,runtime_id,tenant_id,run_id,first_sequence,binding)
-            values ($1,$2,$3,$4,$5,$6)
-            on conflict(application_id,runtime_id,tenant_id,run_id)
-            do update set first_sequence=excluded.first_sequence",
+        let changed = sqlx::query(
+            "update orchestration_runs set sealed_log=$5
+             where application_id=$1 and runtime_id=$2 and tenant_id=$3 and run_id=$4",
         )
         .bind(&ns.application_id)
         .bind(&ns.runtime_id)
         .bind(&ns.tenant_id)
         .bind(key)
-        .bind(after)
-        .bind(expected.binding.as_slice())
+        .bind(
+            serde_json::to_value(EventRetention {
+                first: end,
+                ..expected
+            })
+            .map_err(json_error)?,
+        )
         .execute(&mut *tx)
         .await
         .map_err(sql_error)?;
+        if changed.rows_affected() != 1 {
+            return Err(DurableError::Conflict);
+        }
         self.verify_run_lease(&mut tx, key, None).await?;
         tx.commit().await.map_err(|_| DurableError::Unknown {
             operation_id: key.clone(),
