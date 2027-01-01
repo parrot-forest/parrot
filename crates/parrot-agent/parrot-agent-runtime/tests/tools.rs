@@ -5,6 +5,9 @@ use parrot_agent_core::{
 };
 use parrot_agent_runtime::{EventBus, ToolExecutor, ToolPolicy, ToolRegistry, ToolRunner};
 use std::collections::BTreeMap;
+#[cfg(feature = "postgres")]
+#[path = "tools/turn_budget.rs"]
+mod turn_budget;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,

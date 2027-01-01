@@ -245,7 +245,11 @@ impl ToolRunner {
             .definition(&call.tool.name)
             .ok_or_else(conflict)?;
         if tool != call.tool
-            || tool.effect_class == EffectClass::ReadOnly
+            || (tool.effect_class == EffectClass::ReadOnly
+                && !self
+                    .ledger
+                    .as_ref()
+                    .is_some_and(|s| s.requires_tool_claim()))
             || !self.policy.capabilities.allows_tool(&tool)
         {
             return Err(conflict());
@@ -273,7 +277,7 @@ impl ToolRunner {
                     _ => return Err(conflict()),
                 }
             }
-            Effect::Done(old, saved) if old == &intent && saved == &output => return Ok(()),
+            Effect::Done(old, saved) if old == &intent && saved == &output => (),
             _ => return Err(conflict()),
         }
         if let Some(ledger) = &self.ledger {
@@ -309,6 +313,15 @@ impl ToolRunner {
         }
         validate_tool_effect(def, call.idempotency_key.is_some())?;
         let write = def.effect_class != EffectClass::ReadOnly;
+        let metered = self
+            .ledger
+            .as_ref()
+            .is_some_and(|s| s.requires_tool_claim());
+        if metered && call.idempotency_key.is_none() {
+            return Err(
+                ToolError::InvalidInput("turn tools require an idempotency key".into()).into(),
+            );
+        }
         let needs_approval = match def.approval_policy {
             ApprovalPolicy::Never => false,
             ApprovalPolicy::BeforeSideEffect => write,
@@ -335,7 +348,7 @@ impl ToolRunner {
             .ledger
             .as_ref()
             .zip(self.key(&call))
-            .filter(|_| write)
+            .filter(|_| write || metered)
             .map(|(ledger, key)| {
                 (
                     ledger,
@@ -344,7 +357,17 @@ impl ToolRunner {
                 )
             });
         match guard.as_deref() {
-            Some(Effect::Done(old, out)) if old == &intent => return Ok(out.clone()),
+            Some(Effect::Done(old, out)) if old == &intent => {
+                if metered {
+                    let (ledger, key, fingerprint) = claim.as_ref().unwrap();
+                    if ledger.inspect_claim(key, fingerprint).await?
+                        != Some(ClaimState::Completed(out.clone()))
+                    {
+                        return Err(ToolRuntimeError::OutcomeUnknown(call.call_id));
+                    }
+                }
+                return Ok(out.clone());
+            }
             Some(Effect::Pending(old)) if old == &intent => {
                 if let Some((ledger, key, fingerprint)) = &claim {
                     if let Some(ClaimState::Completed(output)) =
@@ -387,7 +410,11 @@ impl ToolRunner {
             dispatched: false,
         };
         if let Some((ledger, key, fingerprint)) = &claim {
-            if ledger.claim(key, fingerprint).await? == IdempotencyClaim::Existing {
+            if ledger
+                .claim_tool(key, fingerprint, self.policy.budget, reservation.bytes)
+                .await?
+                == IdempotencyClaim::Existing
+            {
                 drop(reservation);
                 let output = ledger
                     .result(key)
@@ -400,7 +427,7 @@ impl ToolRunner {
                 return Ok(output);
             }
         }
-        if write {
+        if write || metered {
             if let Some(state) = guard.as_deref_mut() {
                 *state = Effect::Pending(intent.clone());
             }

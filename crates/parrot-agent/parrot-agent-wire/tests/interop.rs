@@ -158,6 +158,15 @@ fn read_frame(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
     Ok(body)
 }
 
+struct Consumer(std::process::Child);
+
+impl Drop for Consumer {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 fn run_tcp_consumer(consumer: &str) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -198,8 +207,8 @@ fn run_tcp_consumer(consumer: &str) {
         }
         other => panic!("unknown Agent Media TCP consumer {other}"),
     };
-    command.stderr(Stdio::piped());
-    let child = command.spawn().unwrap();
+    // Inherit stderr so a verbose child cannot block before connecting.
+    let mut child = Consumer(command.spawn().unwrap());
     let deadline = Instant::now() + Duration::from_secs(10);
     let (mut stream, _) = loop {
         match listener.accept() {
@@ -207,28 +216,29 @@ fn run_tcp_consumer(consumer: &str) {
             Err(error)
                 if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
             {
+                if let Some(status) = child.0.try_wait().unwrap() {
+                    panic!("{consumer} exited before connecting to port {port}: {status}");
+                }
                 thread::sleep(Duration::from_millis(10));
             }
-            Err(error) => panic!("consumer did not connect: {error}"),
+            Err(error) => panic!("{consumer} did not connect to port {port}: {error}"),
         }
     };
     stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
     let bytes = tcp_vector().encode().unwrap();
     stream
         .write_all(&(bytes.len() as u32).to_be_bytes())
         .unwrap();
     stream.write_all(&bytes).unwrap();
     stream.flush().unwrap();
-    let frame = match read_frame(&mut stream) {
-        Ok(frame) => frame,
-        Err(error) => {
-            let output = child.wait_with_output().unwrap();
-            panic!(
-                "{consumer} TCP consumer returned no frame ({error}): {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-    };
+    let frame = read_frame(&mut stream)
+        .unwrap_or_else(|error| panic!("{consumer} TCP consumer returned no frame: {error}"));
     let reply = WireEnvelope::<ChatMessage>::decode(&frame).unwrap_or_else(|error| {
         panic!(
             "{consumer} TCP response failed Agent Wire decode: {error}: {}",
@@ -241,12 +251,15 @@ fn run_tcp_consumer(consumer: &str) {
         Some(&AgentValue::Text(consumer.to_owned()))
     );
     let _ = stream.shutdown(Shutdown::Both);
-    let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "{consumer} TCP consumer failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            assert!(status.success(), "{consumer} TCP consumer failed: {status}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "{consumer} did not exit");
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 #[test]
 fn python_multimedia() {

@@ -1,7 +1,7 @@
 //! Durable boundary contracts with a deterministic in-memory implementation.
 
 use async_trait::async_trait;
-use parrot_agent_core::{AgentEvent, AgentValue, RunState};
+use parrot_agent_core::{AgentEvent, AgentValue, RunState, UsageBudget, UsageTotals};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -339,6 +339,24 @@ pub trait IdempotencyStore: Send + Sync {
         Ok(None)
     }
     async fn claim(&self, key: &str, fingerprint: &str) -> Result<IdempotencyClaim, StoreError>;
+    /// Turn-bound stores require a key even for reads to keep one tool budget
+    /// across workers. Other stores preserve their existing local accounting.
+    fn requires_tool_claim(&self) -> bool {
+        false
+    }
+    async fn claim_tool(
+        &self,
+        key: &str,
+        fingerprint: &str,
+        _budget: UsageBudget,
+        _input_bytes: u64,
+    ) -> Result<IdempotencyClaim, StoreError> {
+        self.claim(key, fingerprint).await
+    }
+    /// None means this ledger has no durable tool accounting.
+    async fn tool_usage(&self) -> Result<Option<UsageTotals>, StoreError> {
+        Ok(None)
+    }
     async fn complete(&self, key: &str, result: AgentValue) -> Result<(), StoreError>;
     async fn result(&self, key: &str) -> Result<Option<AgentValue>, StoreError>;
 }

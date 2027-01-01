@@ -5,6 +5,9 @@ edition = "2021"
 license = "AGPL-3.0-only"
 description = "Actor-aware graph runtime for Parrot Agent"
 
+[features]
+postgres = ["parrot-agent-durable/postgres"]
+
 [dependencies]
 parrot-agent-durable = { version = "0.1.1", path = "../parrot-agent-durable" }
 sha2 = "0.10"

@@ -12,6 +12,13 @@ create table if not exists parrot_agent_claims (
     operation_id text not null, fingerprint text not null, result bytea,
     primary key(application_id,runtime_id,tenant_id,operation_id)
 );
+alter table parrot_agent_claims add column if not exists metered_tool boolean not null default false;
+alter table parrot_agent_claims add column if not exists output_denied boolean not null default false;
+create table if not exists parrot_agent_tool_budgets (
+    application_id text not null, runtime_id text not null, tenant_id text not null,
+    session_id text not null, turn_id text not null, account bytea not null,
+    primary key(application_id,runtime_id,tenant_id,session_id,turn_id)
+);
 create table if not exists parrot_agent_children (
     application_id text not null, runtime_id text not null, tenant_id text not null,
     child_id text not null, binding bytea check (octet_length(binding)=32),
