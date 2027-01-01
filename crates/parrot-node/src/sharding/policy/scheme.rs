@@ -47,12 +47,14 @@ impl ShardHostPolicy {
         self.validate(config)?;
         Ok(format!(
             "((max-members . {}) (vnodes-per-member . {}) \
+(hash-seed . {}) \
 (workers-per-supervisor . {}) (max-supervisors . {}) \
 (authority-parallelism . {}) (observation-interval-ms . {}) \
 (probe-dial-timeout-ms . {}) (probe-parallelism . {}) \
 (probe-failure-threshold . {}))",
             self.max_members,
             self.vnodes_per_member,
+            self.hash_seed,
             self.workers_per_supervisor,
             self.max_supervisors,
             self.authority_parallelism,

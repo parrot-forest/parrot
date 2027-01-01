@@ -27,6 +27,20 @@ fn directory_ring_virtual_node_budget_is_configurable() {
 }
 
 #[test]
+fn directory_ring_hash_seed_is_explicit_and_legacy_default_is_zero() {
+    let legacy = DirectoryShards::new(3, Arc::new(ManualClock::new()));
+    let seeded =
+        DirectoryShards::try_new_with_vnodes_and_seed(3, Arc::new(ManualClock::new()), 11, 42)
+            .unwrap();
+    assert_eq!(legacy.hash_seed(), 0);
+    assert_eq!(seeded.hash_seed(), 42);
+    assert!(
+        (0..5000).any(|n| legacy.route(&format!("seed-{n}")) != seeded.route(&format!("seed-{n}"))),
+        "a nonzero directory seed must change at least one placement vector"
+    );
+}
+
+#[test]
 fn directory_ring_rejects_zero_virtual_nodes_before_installing_replicas() {
     let result = DirectoryShards::try_new_with_vnodes(2, Arc::new(ManualClock::new()), 0);
     assert!(matches!(

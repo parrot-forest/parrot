@@ -2680,6 +2680,7 @@ fn shard_policy_scheme_matches_native_toml_json_and_datum() {
     let policy = ShardHostPolicy {
         max_members: 32,
         vnodes_per_member: 256,
+        hash_seed: 0,
         workers_per_supervisor: 128,
         max_supervisors: 8,
         authority_parallelism: 8,

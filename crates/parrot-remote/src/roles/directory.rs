@@ -317,6 +317,7 @@ pub struct DirectoryShards<N = HashMap<String, DirEntry>> {
     pub shards: HashMap<String, DirectoryReplica<N>>,
     ring: crate::sharding::HashRing,
     vnodes_per_shard: usize,
+    hash_seed: u64,
     // Keep the configured participants even if a public test/embedded replica
     // is temporarily absent. Iterating only the live map would hide lost shards.
     shard_ids: Vec<String>,
@@ -401,13 +402,36 @@ impl DirectoryShards {
             .expect("invalid directory shard routing configuration")
     }
 
+    /// Construct a directory ring with an explicit immutable hash seed.
+    /// Changing the seed changes directory placement and requires coordinated
+    /// migration of the directory shard family.
+    pub fn new_with_vnodes_and_seed(
+        shard_count: usize,
+        clock: std::sync::Arc<dyn Clock>,
+        vnodes_per_shard: usize,
+        hash_seed: u64,
+    ) -> Self {
+        Self::try_new_with_vnodes_and_seed(shard_count, clock, vnodes_per_shard, hash_seed)
+            .expect("invalid directory shard routing configuration")
+    }
+
     /// Fallible form of [`Self::new_with_vnodes`].
     pub fn try_new_with_vnodes(
         shard_count: usize,
         clock: std::sync::Arc<dyn Clock>,
         vnodes_per_shard: usize,
     ) -> Result<Self, crate::sharding::HashRingError> {
-        Self::try_with_nodes(shard_count, clock, vnodes_per_shard)
+        Self::try_new_with_vnodes_and_seed(shard_count, clock, vnodes_per_shard, 0)
+    }
+
+    /// Fallible directory ring constructor with an explicit immutable hash seed.
+    pub fn try_new_with_vnodes_and_seed(
+        shard_count: usize,
+        clock: std::sync::Arc<dyn Clock>,
+        vnodes_per_shard: usize,
+        hash_seed: u64,
+    ) -> Result<Self, crate::sharding::HashRingError> {
+        Self::try_with_nodes(shard_count, clock, vnodes_per_shard, hash_seed)
     }
 
     /// Create shards with packed node registrations and the same Raft and query semantics.
@@ -424,13 +448,28 @@ impl DirectoryShards {
         clock: std::sync::Arc<dyn Clock>,
         vnodes_per_shard: usize,
     ) -> Result<DirectoryShards<CompactNodes>, crate::sharding::HashRingError> {
-        DirectoryShards::<CompactNodes>::try_with_nodes(shard_count, clock, vnodes_per_shard)
+        DirectoryShards::<CompactNodes>::try_with_nodes(shard_count, clock, vnodes_per_shard, 0)
+    }
+
+    /// Compact-node directory ring constructor with an explicit immutable seed.
+    pub fn new_compact_with_vnodes_and_seed(
+        shard_count: usize,
+        clock: std::sync::Arc<dyn Clock>,
+        vnodes_per_shard: usize,
+        hash_seed: u64,
+    ) -> Result<DirectoryShards<CompactNodes>, crate::sharding::HashRingError> {
+        DirectoryShards::<CompactNodes>::try_with_nodes(
+            shard_count,
+            clock,
+            vnodes_per_shard,
+            hash_seed,
+        )
     }
 }
 #[allow(private_bounds)]
 impl<N: Nodes> DirectoryShards<N> {
     fn with_nodes(shard_count: usize, clock: std::sync::Arc<dyn Clock>) -> Self {
-        Self::try_with_nodes(shard_count, clock, 256)
+        Self::try_with_nodes(shard_count, clock, 256, 0)
             .expect("invalid directory shard routing configuration")
     }
 
@@ -438,12 +477,13 @@ impl<N: Nodes> DirectoryShards<N> {
         shard_count: usize,
         clock: std::sync::Arc<dyn Clock>,
         vnodes_per_shard: usize,
+        hash_seed: u64,
     ) -> Result<Self, crate::sharding::HashRingError> {
         let ids: Vec<String> = (0..shard_count).map(|i| format!("dir-s{i}")).collect();
         // Validate the complete placement contract before allocating any
         // embedded Raft replicas. Invalid budgets must have no allocation
         // side effects in the host constructor.
-        let ring = crate::sharding::HashRing::try_new(&ids, vnodes_per_shard)?;
+        let ring = crate::sharding::HashRing::try_new_with_seed(&ids, vnodes_per_shard, hash_seed)?;
         let mut shards = HashMap::new();
         for id in &ids {
             shards.insert(
@@ -457,12 +497,18 @@ impl<N: Nodes> DirectoryShards<N> {
             shard_ids: ids,
             identity: std::sync::Arc::new(()),
             vnodes_per_shard,
+            hash_seed,
         })
     }
 
     /// The configured virtual-node count used by this directory ring.
     pub fn vnodes_per_shard(&self) -> usize {
         self.vnodes_per_shard
+    }
+
+    /// The immutable hash seed used by this directory ring.
+    pub fn hash_seed(&self) -> u64 {
+        self.hash_seed
     }
 
     /// key → 目标 shard id（读写同环）。

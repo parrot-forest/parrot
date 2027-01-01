@@ -14,6 +14,9 @@ pub struct ShardHostPolicy {
     pub max_members: usize,
     /// Hash ring points per member, independent of logical partition count.
     pub vnodes_per_member: usize,
+    /// Immutable direct-ring hash seed. Zero preserves historical placement.
+    /// Changing it requires a coordinated drain and reinstallation.
+    pub hash_seed: u64,
     /// Direct entity workers under each local supervisor.
     pub workers_per_supervisor: usize,
     /// Upper bound on local worker supervisors, created lazily.
@@ -35,6 +38,7 @@ impl Default for ShardHostPolicy {
         Self {
             max_members: 64,
             vnodes_per_member: 256,
+            hash_seed: 0,
             workers_per_supervisor: 512,
             max_supervisors: 512,
             authority_parallelism: 16,
@@ -147,5 +151,28 @@ mod tests {
         let config = config();
         assert!(ShardHostPolicy::from_json(r#"{"max_members":8,"unknown":1}"#, &config).is_err());
         assert!(ShardHostPolicy::from_toml("max_members = 0\n", &config).is_err());
+    }
+
+    #[test]
+    fn hash_seed_is_part_of_all_serialized_policy_forms() {
+        let config = config();
+        let policy = ShardHostPolicy {
+            max_members: 8,
+            vnodes_per_member: 32,
+            hash_seed: 42,
+            ..Default::default()
+        };
+        let json = policy.to_json(&config).unwrap();
+        let toml = policy.to_toml(&config).unwrap();
+        assert!(json.contains("\"hash_seed\": 42"));
+        assert!(toml.contains("hash_seed = 42"));
+        assert_eq!(ShardHostPolicy::from_json(&json, &config).unwrap(), policy);
+        assert_eq!(ShardHostPolicy::from_toml(&toml, &config).unwrap(), policy);
+        #[cfg(feature = "scheme")]
+        {
+            let sexp = policy.to_sexp(&config).unwrap();
+            assert!(sexp.contains("(hash-seed . 42)"));
+            assert_eq!(ShardHostPolicy::from_sexp(&sexp, &config).unwrap(), policy);
+        }
     }
 }

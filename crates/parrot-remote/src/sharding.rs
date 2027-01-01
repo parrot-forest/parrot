@@ -18,6 +18,7 @@ pub struct HashRing {
     nodes: Vec<String>,
     /// Sorted (hash, canonical node index); strings are owned once per node.
     vnodes: Vec<(u64, usize)>,
+    hash_seed: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -44,6 +45,20 @@ fn fnv1a(data: &[u8]) -> u64 {
     z ^ (z >> 31)
 }
 
+/// Hash input for a ring generation. Seed zero intentionally preserves the
+/// historical routing vectors. Nonzero seeds are domain-separated so a ring
+/// can be reinstalled with an explicit, versioned placement contract.
+fn ring_hash(data: &[u8], seed: u64) -> u64 {
+    if seed == 0 {
+        return fnv1a(data);
+    }
+    let mut input = Vec::with_capacity(24 + data.len());
+    input.extend_from_slice(b"parrot-hash-ring-v1\0");
+    input.extend_from_slice(&seed.to_be_bytes());
+    input.extend_from_slice(data);
+    fnv1a(&input)
+}
+
 impl HashRing {
     /// Construct a ring from validated configuration.
     ///
@@ -58,6 +73,19 @@ impl HashRing {
     /// Preserve placement for valid members, canonicalize duplicates/order,
     /// and reject invalid identities, zero replication and capacity overflow.
     pub fn try_new(nodes: &[String], vnodes_per_node: usize) -> Result<Self, HashRingError> {
+        Self::try_new_with_seed(nodes, vnodes_per_node, 0)
+    }
+
+    /// Fallible constructor with an explicit, immutable ring hash seed.
+    ///
+    /// Seed `0` is the compatibility mode used by the historical constructor.
+    /// Changing the seed changes placement and therefore requires a coordinated
+    /// drain, migration, and reinstallation of the shard family.
+    pub fn try_new_with_seed(
+        nodes: &[String],
+        vnodes_per_node: usize,
+        hash_seed: u64,
+    ) -> Result<Self, HashRingError> {
         for (index, node) in nodes.iter().enumerate() {
             parrot_config::endpoint::validate_node_id(node)
                 .map_err(|_| HashRingError::InvalidNode { index })?;
@@ -82,7 +110,7 @@ impl HashRing {
             .map_err(|_| HashRingError::Capacity)?;
         for (index, n) in members.iter().enumerate() {
             for i in 0..vnodes_per_node {
-                let h = fnv1a(format!("{n}#{i}").as_bytes());
+                let h = ring_hash(format!("{n}#{i}").as_bytes(), hash_seed);
                 vnodes.push((h, index));
             }
         }
@@ -90,7 +118,15 @@ impl HashRing {
         Ok(Self {
             nodes: members.into_iter().cloned().collect(),
             vnodes,
+            hash_seed,
         })
+    }
+
+    /// Construct a seeded ring, panicking on invalid configuration.
+    #[track_caller]
+    pub fn new_with_seed(nodes: &[String], vnodes_per_node: usize, hash_seed: u64) -> Self {
+        Self::try_new_with_seed(nodes, vnodes_per_node, hash_seed)
+            .expect("invalid hash ring configuration")
     }
 
     /// key → 宿主节点（顺时针第一虚节点）。
@@ -98,7 +134,7 @@ impl HashRing {
         if self.vnodes.is_empty() {
             return None;
         }
-        let h = fnv1a(key.as_bytes());
+        let h = ring_hash(key.as_bytes(), self.hash_seed);
         let idx = self.vnodes.partition_point(|(vh, _)| *vh < h);
         let idx = if idx == self.vnodes.len() { 0 } else { idx };
         Some(&self.nodes[self.vnodes[idx].1])
@@ -114,6 +150,11 @@ impl HashRing {
     /// expose the ring's hash positions as a stable wire contract.
     pub fn virtual_node_count(&self) -> usize {
         self.vnodes.len()
+    }
+
+    /// Seed used by this immutable placement ring. Zero is the legacy vector.
+    pub fn hash_seed(&self) -> u64 {
+        self.hash_seed
     }
 
     /// Returns whether this identity participates in the current placement.
@@ -182,6 +223,7 @@ struct EntityRecord {
 struct CoordinatorState {
     ring: HashRing,
     vnodes_per_node: usize,
+    hash_seed: u64,
     entities: HashMap<String, EntityRecord>,
 }
 
@@ -209,15 +251,36 @@ impl ShardCoordinator {
             .expect("invalid shard coordinator configuration")
     }
 
+    /// Construct a coordinator with an explicit immutable ring hash seed.
+    #[track_caller]
+    pub fn new_with_vnodes_and_seed(
+        nodes: &[String],
+        vnodes_per_node: usize,
+        hash_seed: u64,
+    ) -> Self {
+        Self::try_new_with_vnodes_and_seed(nodes, vnodes_per_node, hash_seed)
+            .expect("invalid shard coordinator configuration")
+    }
+
     /// Fallible form of [`Self::new_with_vnodes`].
     pub fn try_new_with_vnodes(
         nodes: &[String],
         vnodes_per_node: usize,
     ) -> Result<Self, HashRingError> {
+        Self::try_new_with_vnodes_and_seed(nodes, vnodes_per_node, 0)
+    }
+
+    /// Fallible coordinator constructor with an immutable ring hash seed.
+    pub fn try_new_with_vnodes_and_seed(
+        nodes: &[String],
+        vnodes_per_node: usize,
+        hash_seed: u64,
+    ) -> Result<Self, HashRingError> {
         Ok(Self {
             state: RwLock::new(CoordinatorState {
-                ring: HashRing::try_new(nodes, vnodes_per_node)?,
+                ring: HashRing::try_new_with_seed(nodes, vnodes_per_node, hash_seed)?,
                 vnodes_per_node,
+                hash_seed,
                 entities: HashMap::new(),
             }),
         })
@@ -229,12 +292,18 @@ impl ShardCoordinator {
         self.state.read().unwrap().vnodes_per_node
     }
 
+    /// The immutable ring seed used for initial placement and every rebalance.
+    pub fn hash_seed(&self) -> u64 {
+        self.state.read().unwrap().hash_seed
+    }
+
     /// Atomically replace placement and return all pending retirements in key
     /// order. Invalid membership leaves the previous state intact. A draining
     /// generation cannot become active again if membership later returns.
     pub fn rebalance(&self, alive: &[String]) -> Result<Vec<ShardMigration>, HashRingError> {
         let mut state = self.state.write().unwrap();
-        let replacement = HashRing::try_new(alive, state.vnodes_per_node)?;
+        let replacement =
+            HashRing::try_new_with_seed(alive, state.vnodes_per_node, state.hash_seed)?;
         state.ring = replacement;
         let CoordinatorState { ring, entities, .. } = &mut *state;
         let mut moves = Vec::new();

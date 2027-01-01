@@ -143,6 +143,44 @@ fn membership_order_and_duplicates_do_not_change_placement() {
 }
 
 #[test]
+fn seeded_ring_is_deterministic_and_legacy_seed_zero_is_unchanged() {
+    let legacy = HashRing::new(&nodes(), 256);
+    let explicit_legacy = HashRing::new_with_seed(&nodes(), 256, 0);
+    let seeded = HashRing::new_with_seed(&nodes(), 256, 42);
+    assert_eq!(legacy.hash_seed(), 0);
+    assert_eq!(seeded.hash_seed(), 42);
+    for index in 0..5000 {
+        let key = format!("seed-{index}");
+        assert_eq!(legacy.node(&key), explicit_legacy.node(&key));
+    }
+    let repeat = HashRing::new_with_seed(&nodes(), 256, 42);
+    for index in 0..5000 {
+        let key = format!("seed-{index}");
+        assert_eq!(seeded.node(&key), repeat.node(&key));
+    }
+    assert!(
+        (0..5000)
+            .any(|index| seeded.node(&format!("seed-{index}"))
+                != legacy.node(&format!("seed-{index}"))),
+        "a nonzero seed must change at least one placement vector"
+    );
+}
+
+#[test]
+fn coordinator_rebalance_retains_the_configured_hash_seed() {
+    let coordinator = ShardCoordinator::new_with_vnodes_and_seed(&nodes(), 17, 99);
+    assert_eq!(coordinator.vnodes_per_node(), 17);
+    assert_eq!(coordinator.hash_seed(), 99);
+    coordinator.rebalance(&nodes()[..2]).unwrap();
+    assert_eq!(coordinator.hash_seed(), 99);
+    let expected_nodes = nodes()[..2].to_vec();
+    let expected = HashRing::new_with_seed(&expected_nodes, 17, 99)
+        .node("seeded-key")
+        .map(str::to_owned);
+    assert_eq!(coordinator.route("seeded-key"), expected);
+}
+
+#[test]
 fn adding_a_node_moves_keys_only_to_the_added_member() {
     let original = HashRing::new(&nodes(), 256);
     let expanded = HashRing::new(&["a".into(), "b".into(), "c".into(), "d".into()], 256);

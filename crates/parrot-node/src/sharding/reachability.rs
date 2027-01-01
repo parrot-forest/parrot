@@ -74,7 +74,11 @@ pub(super) async fn monitor(shared: Arc<Shared>) {
         if available == active && !retry_drain {
             continue;
         }
-        let Ok(ring) = HashRing::try_new(&available, shared.policy.vnodes_per_member) else {
+        let Ok(ring) = HashRing::try_new_with_seed(
+            &available,
+            shared.policy.vnodes_per_member,
+            shared.policy.hash_seed,
+        ) else {
             continue;
         };
         let placement = Placement {
