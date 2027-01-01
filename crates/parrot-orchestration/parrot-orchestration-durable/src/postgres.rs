@@ -27,6 +27,8 @@ mod feed;
 pub use feed::{FeedPage, FeedSnapshot};
 mod history;
 mod retention;
+mod sealed_log;
+use parrot_orchestration_runtime::EventRetention;
 pub mod schema_deployment;
 mod wait_cancel;
 pub use authority::PostgresCapabilityAuthority;
@@ -223,6 +225,12 @@ create table if not exists orchestration_events (
   event jsonb not null,
   primary key (application_id, runtime_id, tenant_id, run_id, sequence),
   unique (application_id, runtime_id, tenant_id, event_id)
+);
+create table if not exists orchestration_sealed_logs (
+  application_id text not null, runtime_id text not null, tenant_id text not null, run_id text not null,
+  first_sequence bigint not null check(first_sequence>0),
+  binding bytea not null check(octet_length(binding)=32),
+  primary key(application_id,runtime_id,tenant_id,run_id)
 );
 create table if not exists orchestration_event_segments (
   application_id text not null, runtime_id text not null, tenant_id text not null, run_id text not null,
@@ -581,7 +589,11 @@ impl PostgresAtomicDurableStore {
             .execute(&mut **tx)
             .await
             .map_err(sql_error)?;
-        self.lock_related_run(tx, run_id).await
+        self.lock_related_run(tx, run_id).await?;
+        if self.sealed_floor(&mut **tx, run_id).await?.is_some() {
+            return Err(DurableError::Fenced);
+        }
+        Ok(())
     }
 
     async fn lock_related_run(
@@ -1453,6 +1465,22 @@ impl parrot_orchestration_runtime::AtomicEventStore for PostgresAtomicDurableSto
 
 #[async_trait]
 impl EventStore for PostgresAtomicDurableStore {
+    async fn retention(&self, run_id: &str) -> Result<Option<EventRetention>, DurableError> {
+        self.check_run(run_id)?;
+        self.sealed_floor(&self.pool, run_id).await
+    }
+
+    async fn trim_completed_prefix(
+        &self,
+        checkpoint: &RunCheckpoint,
+        expected: EventRetention,
+        total: usize,
+        prefix: &[OrchestrationEvent],
+    ) -> Result<(), DurableError> {
+        self.trim_sealed_log(checkpoint, expected, total, prefix)
+            .await
+    }
+
     async fn append(&self, event: OrchestrationEvent) -> Result<(), DurableError> {
         let run_id = event.run_id.clone();
         self.append_events(&run_id, None, vec![event], None).await

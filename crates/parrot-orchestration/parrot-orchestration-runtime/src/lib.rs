@@ -1455,8 +1455,90 @@ pub trait AtomicEventStore: EventStore {
 impl AtomicEventStore for MemoryEventStore {}
 impl AtomicEventStore for MemoryAtomicDurableStore {}
 
+/// Absolute cursor of a sealed log. The binding identifies the retention
+/// policy, including every protected consumer, across process restarts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EventRetention {
+    pub first: usize,
+    pub binding: [u8; 32],
+}
+
+impl EventRetention {
+    /// Compare the immutable checkpoint and the exact prefix under the store
+    /// lock. An embedded history or an empty suffix is never eligible.
+    pub fn trim(
+        self,
+        current: Option<Self>,
+        checkpoint: &RunCheckpoint,
+        total: usize,
+        events: &mut Vec<OrchestrationEvent>,
+        prefix: &[OrchestrationEvent],
+    ) -> Result<Self, DurableError> {
+        if !checkpoint.completed
+            || checkpoint.status != CheckpointStatus::Completed
+            || !checkpoint.events.is_empty()
+            || current.map_or(self.first != 0, |saved| saved != self)
+            || events.len().checked_add(self.first) != Some(total)
+            || prefix.is_empty()
+            || prefix.len() > 256
+            || prefix.len() >= events.len()
+            || !events.starts_with(prefix)
+            || prefix.iter().any(|event| event.run_id != checkpoint.run_id)
+        {
+            return Err(DurableError::Conflict);
+        }
+        events.drain(..prefix.len());
+        Ok(Self {
+            first: self.first + prefix.len(),
+            ..self
+        })
+    }
+
+    pub fn page(
+        self,
+        run_id: &str,
+        cursor: Option<&EventCursor>,
+        limit: usize,
+        events: &[OrchestrationEvent],
+    ) -> Result<EventPage, DurableError> {
+        if cursor.is_some_and(|cursor| cursor.run_id != run_id) {
+            return Err(DurableError::Conflict);
+        }
+        let start = cursor
+            .map_or(0, |c| c.offset)
+            .checked_sub(self.first)
+            .ok_or(DurableError::Conflict)?
+            .min(events.len());
+        let end = start.saturating_add(limit).min(events.len());
+        let offset = self.first.checked_add(end).ok_or(DurableError::Conflict)?;
+        Ok(EventPage {
+            events: events[start..end].to_vec(),
+            next: (end < events.len()).then(|| EventCursor {
+                run_id: run_id.into(),
+                offset,
+            }),
+        })
+    }
+}
+
 #[async_trait]
 pub trait EventStore: Send + Sync {
+    async fn retention(&self, _run_id: &str) -> Result<Option<EventRetention>, DurableError> {
+        Ok(None)
+    }
+    /// Optional maintenance for dedicated, immutable event logs only.
+    /// Implementations must compare and advance the floor atomically.
+    async fn trim_completed_prefix(
+        &self,
+        _checkpoint: &RunCheckpoint,
+        _expected: EventRetention,
+        _total: usize,
+        _prefix: &[OrchestrationEvent],
+    ) -> Result<(), DurableError> {
+        Err(DurableError::Store(
+            "event retention is not supported".into(),
+        ))
+    }
     async fn append(&self, event: OrchestrationEvent) -> Result<(), DurableError>;
     async fn read(&self, run_id: &str) -> Result<Vec<OrchestrationEvent>, DurableError>;
 
@@ -1657,6 +1739,7 @@ pub struct MemoryAtomicDurableStore {
 
 #[derive(Default)]
 struct MemoryAtomicState {
+    retention: HashMap<String, EventRetention>,
     feeds: HashMap<String, feed::LocalFeed>,
     checkpoints: HashMap<String, RunCheckpoint>,
     tenants: HashMap<String, String>,
@@ -1677,6 +1760,9 @@ impl AtomicDurableStore for MemoryAtomicDurableStore {
     ) -> Result<(), DurableError> {
         let mut state = self.state.write().await;
         let run_id = request.checkpoint.run_id.clone();
+        if state.retention.contains_key(&run_id) {
+            return Err(DurableError::Fenced);
+        }
         let current = state.checkpoints.get(&run_id);
         if current
             .map(|checkpoint| checkpoint.fencing_token > request.fencing_token)
@@ -1812,6 +1898,9 @@ impl CheckpointStore for MemoryAtomicDurableStore {
 
     async fn save(&self, checkpoint: RunCheckpoint) -> Result<(), DurableError> {
         let mut state = self.state.write().await;
+        if state.retention.contains_key(&checkpoint.run_id) {
+            return Err(DurableError::Fenced);
+        }
         if state
             .checkpoints
             .get(&checkpoint.run_id)
@@ -1856,6 +1945,9 @@ impl CheckpointStore for MemoryAtomicDurableStore {
         checkpoint: RunCheckpoint,
     ) -> Result<(), DurableError> {
         let mut state = self.state.write().await;
+        if state.retention.contains_key(run_id) {
+            return Err(DurableError::Fenced);
+        }
         if state
             .checkpoints
             .get(run_id)
@@ -1892,6 +1984,9 @@ impl CheckpointStore for MemoryAtomicDurableStore {
             return Err(DurableError::Fenced);
         }
         let mut state = self.state.write().await;
+        if state.retention.contains_key(run_id) {
+            return Err(DurableError::Fenced);
+        }
         let current = state.checkpoints.get(run_id);
         if current.is_some_and(|value| value.fencing_token > fencing_token) {
             return Err(DurableError::Fenced);
@@ -1909,6 +2004,51 @@ impl CheckpointStore for MemoryAtomicDurableStore {
 
 #[async_trait]
 impl EventStore for MemoryAtomicDurableStore {
+    async fn retention(&self, run_id: &str) -> Result<Option<EventRetention>, DurableError> {
+        Ok(self.state.read().await.retention.get(run_id).copied())
+    }
+
+    async fn trim_completed_prefix(
+        &self,
+        checkpoint: &RunCheckpoint,
+        expected: EventRetention,
+        total: usize,
+        prefix: &[OrchestrationEvent],
+    ) -> Result<(), DurableError> {
+        let mut state = self.state.write().await;
+        let key = &checkpoint.run_id;
+        if state.checkpoints.get(key) != Some(checkpoint) {
+            return Err(DurableError::Conflict);
+        }
+        let current = state.retention.get(key).copied();
+        let events = state.events.get_mut(key).ok_or(DurableError::Conflict)?;
+        let next = expected.trim(current, checkpoint, total, events, prefix)?;
+        state.retention.insert(key.clone(), next);
+        Ok(())
+    }
+
+    async fn read_from(
+        &self,
+        run_id: &str,
+        cursor: Option<&EventCursor>,
+        limit: usize,
+    ) -> Result<EventPage, DurableError> {
+        let state = self.state.read().await;
+        let floor = state
+            .retention
+            .get(run_id)
+            .copied()
+            .unwrap_or(EventRetention {
+                first: 0,
+                binding: [0; 32],
+            });
+        floor.page(
+            run_id,
+            cursor,
+            limit,
+            state.events.get(run_id).map_or(&[], Vec::as_slice),
+        )
+    }
     async fn append(&self, event: OrchestrationEvent) -> Result<(), DurableError> {
         self.append_unique(&event.run_id, None, std::slice::from_ref(&event))
             .await
@@ -1937,6 +2077,9 @@ impl MemoryAtomicDurableStore {
         events: &[OrchestrationEvent],
     ) -> Result<(), DurableError> {
         let mut state = self.state.write().await;
+        if state.retention.contains_key(run_id) {
+            return Err(DurableError::Fenced);
+        }
         let current = state
             .events
             .get(run_id)

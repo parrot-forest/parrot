@@ -145,6 +145,59 @@ async fn postgres_checkpoint_boundary_fenced_first_write_has_one_winner() {
 }
 
 #[tokio::test]
+async fn postgres_sealed_log_compares_prefix_and_serializes_reclamation() {
+    use parrot_orchestration_runtime::EventRetention;
+    let Some(db) = store().await else { return };
+    let run = "run-1";
+    let mut cp = checkpoint(run, 1, 1);
+    cp.completed = true;
+    cp.status = CheckpointStatus::Completed;
+    cp.output = Some(OrchestrationValue::text("done"));
+    let events = [event(run, "a"), event(run, "b"), event(run, "c")];
+    db.append_batch_if(run, 0, events.to_vec()).await.unwrap();
+    db.save(cp.clone()).await.unwrap();
+    let floor = EventRetention {
+        first: 0,
+        binding: [1; 32],
+    };
+    assert!(db
+        .trim_completed_prefix(&cp, floor, 3, &events[1..])
+        .await
+        .is_err());
+    assert_eq!(db.retention(run).await.unwrap(), None);
+    assert_eq!(db.read(run).await.unwrap(), events);
+    let (a, b) = tokio::join!(
+        db.trim_completed_prefix(&cp, floor, 3, &events[..1]),
+        db.trim_completed_prefix(&cp, floor, 3, &events[..1]),
+    );
+    assert_ne!(a.is_ok(), b.is_ok(), "{a:?} {b:?}");
+    let current = db.retention(run).await.unwrap().unwrap();
+    assert_eq!(current, EventRetention { first: 1, ..floor });
+    assert!(db.read_from(run, None, 1).await.is_err());
+    let cursor = EventCursor {
+        run_id: run.into(),
+        offset: 1,
+    };
+    assert_eq!(
+        db.read_from(run, Some(&cursor), 1).await.unwrap().events,
+        events[1..2]
+    );
+    assert!(db
+        .trim_completed_prefix(&cp, current, 3, &events[1..])
+        .await
+        .is_err());
+    db.trim_completed_prefix(&cp, current, 3, &events[1..2])
+        .await
+        .unwrap();
+    assert_eq!(db.retention(run).await.unwrap().unwrap().first, 2);
+    assert!(matches!(
+        db.append(event(run, "d")).await,
+        Err(DurableError::Fenced)
+    ));
+    assert!(matches!(db.save(cp).await, Err(DurableError::Fenced)));
+}
+
+#[tokio::test]
 async fn postgres_event_conflicting_batch_leaves_cursor_unchanged() {
     let Some(db) = store().await else { return };
     let run = "run-1";

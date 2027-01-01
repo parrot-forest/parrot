@@ -37,7 +37,8 @@ pub use stream::credit::{ActorStreamEndpoint, ActorStreamGrant, ActorStreamWindo
 mod tell;
 pub use stream::journal::{
     ActorStreamJournal, ActorStreamManifest, ActorStreamOutcome, ActorStreamProgress,
-    ActorStreamReceipt, ActorStreamRecovery, ActorStreamRecoveryError, JournaledStreamSink,
+    ActorStreamReceipt, ActorStreamRecovery, ActorStreamRecoveryError, ActorStreamRetention,
+    JournaledStreamSink,
 };
 pub use stream::{
     ActorStreamCommand, ActorStreamFrame, ActorStreamId, ActorStreamItem, ActorStreamServer,

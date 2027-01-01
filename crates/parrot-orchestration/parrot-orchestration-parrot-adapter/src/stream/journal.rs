@@ -14,10 +14,12 @@ use tokio::sync::Mutex;
 
 mod operation;
 mod receipt;
+mod retention;
 pub use operation::ActorStreamRecovery;
 pub(crate) use operation::Subscription;
 use receipt::Producer;
 pub use receipt::{ActorStreamManifest, ActorStreamOutcome, ActorStreamReceipt};
+pub use retention::ActorStreamRetention;
 
 trait Store: AtomicDurableStore + CheckpointStore + EventStore {}
 impl<T: AtomicDurableStore + CheckpointStore + EventStore> Store for T {}
@@ -307,7 +309,21 @@ impl ActorStreamJournal {
             run_id: key.clone(),
             offset: usize::try_from(offset).map_err(|_| DurableError::Conflict)?,
         };
-        let page = self.store.read_from(&key, Some(&position), count).await?;
+        let page = match self.store.read_from(&key, Some(&position), count).await {
+            Err(DurableError::Conflict) => {
+                if let Some(floor) = self.store.retention(&key).await? {
+                    if position.offset < floor.first && (floor.first as u64) < source.next_sequence
+                    {
+                        return Err(ActorStreamRecoveryError::Gap {
+                            requested_from: offset,
+                            available_from: Some(floor.first as u64),
+                        });
+                    }
+                }
+                return Err(DurableError::Conflict.into());
+            }
+            result => result?,
+        };
         let available_from = page
             .events
             .first()
@@ -647,6 +663,120 @@ mod tests {
             }
             Ok(events)
         }
+    }
+
+    #[tokio::test]
+    async fn retention_loop_stops_on_cancellation_or_terminal_window() {
+        let store = Arc::new(MemoryAtomicDurableStore::default());
+        let journal = ActorStreamJournal::new(store.clone());
+        let id = id();
+        let key = stream_key(&id);
+        let policy = ActorStreamRetention::new(&["consumer"], 2, 1).unwrap();
+        journal.begin(&id, u64::MAX).await.unwrap();
+        for n in 0..5 {
+            journal.append(&id, n, Value::Null, n == 4).await.unwrap();
+        }
+        let stop = CancellationHandle::new();
+        let interval = std::time::Duration::from_millis(1);
+        let stopped = journal.run_retention(&id, &policy, interval, &stop);
+        let (result, ()) = tokio::join!(stopped, async {
+            tokio::task::yield_now().await;
+            stop.cancel();
+        });
+        result.unwrap();
+        assert_eq!(store.events(&key).await.len(), 5);
+        journal
+            .replay(&id, "consumer", Arc::new(Sink::default()), 5)
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            journal.run_retention(&id, &policy, interval, &CancellationHandle::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(store.events(&key).await.len(), 2);
+        assert_eq!(store.retention(&key).await.unwrap().unwrap().first, 3);
+    }
+
+    #[tokio::test]
+    async fn retention_protects_slow_consumer_and_preserves_absolute_offsets() {
+        let store = Arc::new(MemoryAtomicDurableStore::default());
+        let journal = ActorStreamJournal::new(store.clone());
+        let id = id();
+        let key = stream_key(&id);
+        let policy = ActorStreamRetention::new(&["fast", "slow"], 1, 2).unwrap();
+        for invalid in [
+            ActorStreamRetention::new(&[], 1, 1),
+            ActorStreamRetention::new(&["a", "a"], 1, 1),
+            ActorStreamRetention::new(&["a"], 0, 1),
+            ActorStreamRetention::new(&["a"], 1, 257),
+        ] {
+            assert!(invalid.is_err());
+        }
+        journal.begin(&id, u64::MAX).await.unwrap();
+        for n in 0..5 {
+            journal
+                .append(&id, n, Value::Integer(n as i64), false)
+                .await
+                .unwrap();
+        }
+        let fast = Arc::new(Sink::default());
+        journal.replay(&id, "fast", fast.clone(), 10).await.unwrap();
+        assert_eq!(journal.maintain_retention(&id, &policy).await.unwrap(), 0);
+        journal
+            .append(&id, 5, Value::Integer(5), true)
+            .await
+            .unwrap();
+        journal.replay(&id, "fast", fast, 10).await.unwrap();
+        assert_eq!(journal.maintain_retention(&id, &policy).await.unwrap(), 0);
+        let slow = Arc::new(Sink::default());
+        journal.replay(&id, "slow", slow.clone(), 3).await.unwrap();
+        assert_eq!(journal.maintain_retention(&id, &policy).await.unwrap(), 2);
+        let changed = ActorStreamRetention::new(&["fast"], 1, 2).unwrap();
+        assert!(journal.maintain_retention(&id, &changed).await.is_err());
+        assert_eq!(journal.maintain_retention(&id, &policy).await.unwrap(), 1);
+        assert_eq!(journal.maintain_retention(&id, &policy).await.unwrap(), 0);
+        assert_eq!(store.events(&key).await.len(), 3);
+        let restarted = ActorStreamJournal::new(store.clone());
+        assert!(matches!(
+            restarted
+                .replay(&id, "late", Arc::new(Sink::default()), 1)
+                .await,
+            Err(ActorStreamRecoveryError::Gap {
+                requested_from: 0,
+                available_from: Some(3)
+            })
+        ));
+        restarted
+            .replay(&id, "slow", slow.clone(), 1)
+            .await
+            .unwrap();
+        let done = restarted
+            .replay(&id, "slow", slow.clone(), 10)
+            .await
+            .unwrap();
+        assert_eq!(done.summary, Some(Value::Integer(5)));
+        assert_eq!(
+            slow.0
+                .lock()
+                .await
+                .iter()
+                .map(|c| c.sequence)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2, 3, 4, 5]
+        );
+        assert_eq!(restarted.maintain_retention(&id, &policy).await.unwrap(), 2);
+        assert_eq!(
+            store.events(&key).await,
+            vec![event(&key, 5, Value::Integer(5), true)]
+        );
+        assert_eq!(restarted.replay(&id, "slow", slow, 1).await.unwrap(), done);
+        assert!(store
+            .append(event(&key, 6, Value::Null, false))
+            .await
+            .is_err());
     }
 
     #[tokio::test]

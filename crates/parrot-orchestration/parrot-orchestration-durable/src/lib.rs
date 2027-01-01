@@ -148,8 +148,12 @@ struct FileStore {
     lock: Arc<Mutex<()>>,
 }
 
+use parrot_orchestration_runtime::EventRetention;
+
 #[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
 struct FileAtomicRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retention: Option<EventRetention>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     feed_version: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -161,6 +165,9 @@ struct FileAtomicRecord {
 
 impl FileAtomicRecord {
     fn set_checkpoint(&mut self, cp: RunCheckpoint) -> Result<(), DurableError> {
+        if self.retention.is_some() {
+            return Err(DurableError::Fenced);
+        }
         // A bound inbox consults the standalone checkpoint file, never this
         // aggregate. Preserve historical proofs but cannot issue new ones.
         if checkpoint_delta(self.checkpoint.as_ref(), &cp)?
@@ -787,6 +794,58 @@ impl CheckpointStore for FileAtomicDurableStore {
 
 #[async_trait]
 impl EventStore for FileAtomicDurableStore {
+    async fn retention(&self, run_id: &str) -> Result<Option<EventRetention>, DurableError> {
+        Ok(self.load_record(run_id).await?.retention)
+    }
+
+    async fn trim_completed_prefix(
+        &self,
+        checkpoint: &RunCheckpoint,
+        expected: EventRetention,
+        total: usize,
+        prefix: &[parrot_orchestration_core::OrchestrationEvent],
+    ) -> Result<(), DurableError> {
+        let key = &checkpoint.run_id;
+        let _guard = self.store.lock.lock().await;
+        self.store.ensure_root().await.map_err(DurableError::from)?;
+        let _lease = self
+            .store
+            .acquire_file_lock("atomic", key)
+            .await
+            .map_err(DurableError::from)?;
+        let mut record = self.load_record(key).await?;
+        if record.checkpoint.as_ref() != Some(checkpoint) {
+            return Err(DurableError::Conflict);
+        }
+        record.retention = Some(expected.trim(
+            record.retention,
+            checkpoint,
+            total,
+            &mut record.events,
+            prefix,
+        )?);
+        self.store
+            .write(&self.store.path("atomic", key), &record)
+            .await
+            .map_err(DurableError::from)
+    }
+
+    async fn read_from(
+        &self,
+        run_id: &str,
+        cursor: Option<&parrot_orchestration_runtime::EventCursor>,
+        limit: usize,
+    ) -> Result<parrot_orchestration_runtime::EventPage, DurableError> {
+        let record = self.load_record(run_id).await?;
+        record
+            .retention
+            .unwrap_or(EventRetention {
+                first: 0,
+                binding: [0; 32],
+            })
+            .page(run_id, cursor, limit, &record.events)
+    }
+
     async fn append(
         &self,
         event: parrot_orchestration_core::OrchestrationEvent,
@@ -800,6 +859,9 @@ impl EventStore for FileAtomicDurableStore {
             .await
             .map_err(DurableError::from)?;
         let mut record = self.load_record(&run_id).await?;
+        if record.retention.is_some() {
+            return Err(DurableError::Fenced);
+        }
         validate_event_batch(&run_id, &record.events, std::slice::from_ref(&event))?;
         if record.events.iter().any(|e| e.event_id == event.event_id) {
             return Ok(());
@@ -832,6 +894,9 @@ impl EventStore for FileAtomicDurableStore {
             .await
             .map_err(DurableError::from)?;
         let mut record = self.load_record(run_id).await?;
+        if record.retention.is_some() {
+            return Err(DurableError::Fenced);
+        }
         validate_event_batch(run_id, &record.events, &events)?;
         let replay = events.iter().all(|event| {
             record
@@ -2801,6 +2866,80 @@ mod tests {
             kind: parrot_orchestration_core::EventKind::ExternalEventAccepted,
             payload: None,
         }
+    }
+
+    #[tokio::test]
+    async fn file_retention_reopens_with_absolute_offsets_and_rejects_stale_trim() {
+        use parrot_orchestration_runtime::EventCursor;
+        let dir = tempdir().unwrap();
+        let store = FileAtomicDurableStore::new(dir.path());
+        let mut cp = cas_checkpoint();
+        cp.completed = true;
+        cp.status = CheckpointStatus::Completed;
+        cp.checkpoint_version = 4;
+        cp.output = Some(OrchestrationValue::Null);
+        let events: Vec<_> = (0..3)
+            .map(|n| OrchestrationEvent {
+                event_id: format!("frame-{n}"),
+                kind: if n == 2 {
+                    parrot_orchestration_core::EventKind::NodeCompleted
+                } else {
+                    parrot_orchestration_core::EventKind::ExternalEventAccepted
+                },
+                payload: Some(OrchestrationValue::Null),
+                ..receipt_event()
+            })
+            .collect();
+        store
+            .append_batch_if("cas", 0, events.clone())
+            .await
+            .unwrap();
+        store.save(cp.clone()).await.unwrap();
+        let expected = EventRetention {
+            first: 0,
+            binding: [7; 32],
+        };
+        assert!(store
+            .trim_completed_prefix(&cp, expected, 3, &events)
+            .await
+            .is_err());
+        assert!(store
+            .trim_completed_prefix(&cp, expected, 3, &events[1..])
+            .await
+            .is_err());
+        store
+            .trim_completed_prefix(&cp, expected, 3, &events[..1])
+            .await
+            .unwrap();
+        drop(store);
+        let reopened = FileAtomicDurableStore::new(dir.path());
+        let current = reopened.retention("cas").await.unwrap().unwrap();
+        assert_eq!(
+            current,
+            EventRetention {
+                first: 1,
+                ..expected
+            }
+        );
+        assert!(reopened
+            .trim_completed_prefix(&cp, expected, 3, &events[..1])
+            .await
+            .is_err());
+        assert!(reopened.read_from("cas", None, 1).await.is_err());
+        let cursor = EventCursor {
+            run_id: "cas".into(),
+            offset: 1,
+        };
+        let page = reopened.read_from("cas", Some(&cursor), 1).await.unwrap();
+        assert_eq!(page.events, events[1..2]);
+        assert_eq!(page.next.unwrap().offset, 2);
+        reopened
+            .trim_completed_prefix(&cp, current, 3, &events[1..2])
+            .await
+            .unwrap();
+        assert_eq!(reopened.events("cas").await.unwrap(), events[2..]);
+        assert!(reopened.save(cp).await.is_err());
+        assert!(reopened.append(events[0].clone()).await.is_err());
     }
 
     #[tokio::test]
