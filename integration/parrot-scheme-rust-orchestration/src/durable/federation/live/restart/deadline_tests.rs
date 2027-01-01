@@ -128,6 +128,22 @@ async fn check(stall: Stall, lookup: bool) {
     assert_eq!(calls, usize::from(committed));
     let saved = store.load("handoff").await.unwrap().unwrap();
     assert_eq!(saved.version, if committed { 2 } else { 1 });
+    // The first attempt has its own conservative monotonic deadline. A new
+    // process reads the persisted Unix deadline, so establish expiry on that
+    // clock before asserting that even an unclaimed operation cannot start.
+    let expires = expected.deadline_unix_ms.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+            < u128::from(expires)
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("persisted continuation deadline did not elapse");
     let recovered = Service::restore(store.clone(), "handoff", authority)
         .await
         .unwrap();

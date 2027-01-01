@@ -283,14 +283,15 @@ impl SchemeContinuationService {
         if !matches!(pending.state, State::Pending) {
             return Ok(pending);
         }
+        let scope = self.journal.scope.clone();
+        let args = (scope.clone(), pending.clone());
         let remaining = pending
             .authorize_dispatch(&self.expected)?
             .min(deadline.saturating_duration_since(Instant::now()));
         if remaining.is_zero() {
             return Err(unknown());
         }
-        let scope = self.journal.scope.clone();
-        let receipt = lookup(scope.clone(), pending.clone(), remaining)
+        let receipt = lookup(args.0, args.1, remaining)
             .await
             .map_err(|_| unknown())?
             .ok_or_else(unknown)?;
@@ -370,6 +371,8 @@ impl SchemeContinuationService {
             .refresh_for_callback(&pending, "dispatch")
             .await
             .map_err(|_| unknown())?;
+        // Prepare the owned argument before the final budget check.
+        let argument = pending.clone();
         let remaining = pending
             .authorize_dispatch(&self.expected)
             .map_err(|_| unknown())?
@@ -377,9 +380,7 @@ impl SchemeContinuationService {
         if remaining.is_zero() {
             return Err(unknown());
         }
-        let state = submit(pending.clone(), remaining)
-            .await
-            .map_err(|_| unknown())?;
+        let state = submit(argument, remaining).await.map_err(|_| unknown())?;
         if Instant::now() >= end {
             return Err(unknown());
         }
