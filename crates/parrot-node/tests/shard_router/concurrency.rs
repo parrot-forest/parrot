@@ -5,6 +5,7 @@ use parrot_node::sharding::{
     ShardMigrationPhase, ShardMigrationSnapshot, ShardMigrationSnapshotStore, ShardMigrationStore,
 };
 use parrot_remote::roles::directory::ownership::OwnershipCommand;
+#[cfg(feature = "scheme")]
 use parrot_remote::sharding::HashRingAlgorithm;
 
 struct MemberCounter(u64);
