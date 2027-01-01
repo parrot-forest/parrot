@@ -477,6 +477,7 @@
 644 crates/parrot-node/src/sharding/host/idle.rs
 644 crates/parrot-node/src/sharding/layout.rs
 644 crates/parrot-node/src/sharding/lifecycle.rs
+644 crates/parrot-node/src/sharding/managed.rs
 644 crates/parrot-node/src/sharding/migration.rs
 644 crates/parrot-node/src/sharding/migration_limit.rs
 644 crates/parrot-node/src/sharding/owned.rs
