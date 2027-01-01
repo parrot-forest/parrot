@@ -133,6 +133,30 @@ pub struct ToolRunner {
 }
 
 impl ToolRunner {
+    pub(crate) fn snapshot(&self, tools: &[ToolDefinition]) -> Result<Self, ToolRuntimeError> {
+        let registry = self.registry.tools.lock().unwrap();
+        let mut selected = HashMap::new();
+        for def in tools {
+            let registered = registry
+                .get(&def.name)
+                .ok_or_else(|| ToolRuntimeError::NotFound(def.name.clone()))?;
+            if registered.definition != *def
+                || !self.policy.capabilities.allows_tool(def)
+                || selected
+                    .insert(def.name.clone(), registered.clone())
+                    .is_some()
+            {
+                return Err(ToolRuntimeError::PermissionDenied(def.name.clone()));
+            }
+        }
+        Ok(Self {
+            registry: ToolRegistry {
+                tools: Arc::new(Mutex::new(selected)),
+            },
+            ..self.clone()
+        })
+    }
+
     pub fn new(registry: ToolRegistry) -> Self {
         Self {
             registry,

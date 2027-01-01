@@ -12,6 +12,8 @@ use thiserror::Error;
 
 pub type ProviderId = String;
 pub type RequestId = String;
+mod tool_delta;
+pub use tool_delta::ToolCallDelta;
 
 tokio::task_local! {
     static RUN_USAGE: RunUsage;

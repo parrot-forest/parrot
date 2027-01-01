@@ -26,12 +26,14 @@ mod mailbox;
 mod persistent;
 pub use mailbox::ActixRunActor;
 mod session;
+mod tool_loop;
 mod tools;
 pub use events::EventBus;
 pub use parrot_agent_core::{
     ContextCompactor, KeepLastMessages, Session, SessionError, SessionId, Turn, TurnId,
 };
 pub use session::{ApprovalDecision, InterruptRequest};
+pub use tool_loop::{ToolLoopError, ToolLoopExecutor, ToolLoopPolicy};
 pub use tools::{
     ActorToolAdapter, ActorToolRequest, ActorToolResponse, ToolExecutor, ToolNodeAdapter,
     ToolPolicy, ToolRegistry, ToolRunner, ToolRuntimeError,

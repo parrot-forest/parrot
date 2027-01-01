@@ -10,6 +10,10 @@ pub use parrot_agent_providers as providers;
 #[cfg(not(target_arch = "wasm32"))]
 pub use parrot_agent_runtime as runtime;
 pub use parrot_agent_wire as wire;
+#[cfg(not(target_arch = "wasm32"))]
+mod mcp_tool;
+#[cfg(not(target_arch = "wasm32"))]
+pub use mcp_tool::register_mcp_tool;
 
 pub mod prelude {
     pub use parrot_agent_core::{
