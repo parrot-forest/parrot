@@ -15,7 +15,9 @@ use std::thread;
 use std::time::Duration;
 mod compiled;
 mod expression;
+mod history;
 pub use expression::{Arithmetic, Comparison, DateExpr, NumericExpr};
+pub use history::{DecisionHistoryDiff, DecisionHistorySample, HistoricalChange};
 mod publication;
 pub use compiled::CompiledRuleSet;
 use publication::PolicyEntry;
@@ -3044,7 +3046,7 @@ impl RuleSet {
             .collect();
         let changed_rules = left
             .keys()
-            .filter(|id| right.get(*id) != left.get(*id))
+            .filter(|id| right.contains_key(*id) && right.get(*id) != left.get(*id))
             .map(|id| (*id).into())
             .collect();
         Ok(DecisionDiff {

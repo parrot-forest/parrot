@@ -12,6 +12,11 @@ use std::sync::{Arc, OnceLock};
 
 static L1_DSL_TEMPLATE: OnceLock<Arc<VmTemplate>> = OnceLock::new();
 
+fn checked_integer<T: TryFrom<i64>>(datum: &Datum, field: &str) -> Result<T, FsmError> {
+    T::try_from(datum_to_i64(datum)?)
+        .map_err(|_| FsmError::InvalidArgument(format!("{field} out of range")))
+}
+
 fn l1_pure_template_vm() -> Result<Arc<VmTemplate>, parrot_scheme_rust::Error> {
     if let Some(t) = L1_DSL_TEMPLATE.get() {
         return Ok(t.clone());
@@ -237,11 +242,11 @@ fn parse_state_datum(datum: &Datum) -> Result<StateDefinition<String>, FsmError>
             }
             "timeout-ms" => {
                 require_len(p, 2, "timeout-ms")?;
-                def.timeout_ms = Some(datum_to_i64(&p[1])? as u64);
+                def.timeout_ms = Some(checked_integer(&p[1], "timeout-ms")?);
             }
             "completion-delay-ms" => {
                 require_len(p, 2, "completion-delay-ms")?;
-                def.completion_delay_ms = Some(datum_to_i64(&p[1])? as u64);
+                def.completion_delay_ms = Some(checked_integer(&p[1], "completion-delay-ms")?);
             }
             "description" => {
                 require_len(p, 2, "description")?;
@@ -317,7 +322,7 @@ pub fn parse_distribution_datum(datum: &Datum) -> Result<DistributionSpec, FsmEr
         "binomial" => {
             require_len(parts, 3, "binomial")?;
             Ok(DistributionSpec::Binomial {
-                n: datum_to_i64(&parts[1])? as u32,
+                n: checked_integer(&parts[1], "binomial n")?,
                 p: datum_to_prob(&parts[2])?,
             })
         }
@@ -518,7 +523,7 @@ fn parse_transition_datum(
             "on-any" | "on-any-event" => trigger = Trigger::AnyEvent,
             "priority" => {
                 require_len(p, 2, "priority")?;
-                priority = datum_to_i64(&p[1])? as i32;
+                priority = checked_integer(&p[1], "priority")?;
             }
             "guard" => {
                 require_len(p, 2, "guard")?;
@@ -599,7 +604,7 @@ fn parse_stochastic_group_datum(
             "on-timeout" => trigger = Trigger::Timeout,
             "priority" => {
                 require_len(p, 2, "priority")?;
-                priority = datum_to_i64(&p[1])? as i32;
+                priority = checked_integer(&p[1], "priority")?;
             }
             "guard" => {
                 require_len(p, 2, "guard")?;
@@ -792,7 +797,7 @@ pub fn parse_guard_datum(datum: &Datum) -> Result<GuardExpr, FsmError> {
                     "at-least requires (at-least k expr1 ...)".into(),
                 ));
             }
-            let k = datum_to_i64(&parts[1])? as usize;
+            let k = checked_integer(&parts[1], "guard threshold")?;
             let mut exprs = Vec::with_capacity(parts.len() - 2);
             for e in &parts[2..] {
                 exprs.push(parse_guard_datum(e)?);

@@ -837,6 +837,34 @@ fn b03b_replay_mismatch_rejected() {
         eng.replay_step(&snap, "flip", &InputMap::new(), &tampered),
         Err(FsmError::ReplayMismatch(_))
     ));
+    let bound = eng.with_handler_revision(7).unwrap();
+    assert!(matches!(
+        bound.replay_step(&snap, "flip", &InputMap::new(), &res.decisions[0]),
+        Err(FsmError::DefinitionMismatch { .. })
+    ));
+    let current = bound.create("rm-2", ContextMap::new()).unwrap();
+    let current_result = bound
+        .fire_with_options("rm-2", FireRequest::new("flip").with_seed(1))
+        .unwrap();
+    bound
+        .replay_step(
+            &current,
+            "flip",
+            &InputMap::new(),
+            &current_result.decisions[0],
+        )
+        .unwrap();
+    let next = bound.with_handler_revision(8).unwrap();
+    assert!(matches!(
+        next.replay_step(
+            &current,
+            "flip",
+            &InputMap::new(),
+            &current_result.decisions[0]
+        ),
+        Err(FsmError::DefinitionMismatch { .. })
+    ));
+    assert!(next.with_handler_revision(0).is_err());
 }
 
 #[test]

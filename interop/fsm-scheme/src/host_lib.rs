@@ -38,7 +38,15 @@ pub fn fsm_engine_host_type() -> &'static HostType<FsmEngineHandle> {
 
 static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
 
-type HandlerMap<T> = Arc<RwLock<HashMap<String, Arc<T>>>>;
+#[derive(Default)]
+struct Handlers {
+    actions: HashMap<String, Arc<dyn ActionHandler<ContextMap>>>,
+    conditions: HashMap<String, Arc<dyn ConditionEvaluator<ContextMap>>>,
+    distributions: HashMap<String, Arc<dyn DistributionEvaluator<ContextMap>>>,
+    revision: Option<u64>,
+    dirty: bool,
+    clock: Option<Arc<dyn Clock>>,
+}
 
 /// Scoped handle table & configuration backing `(import (parrot fsm))`.
 #[derive(Clone)]
@@ -47,9 +55,7 @@ pub struct FsmHostContext {
     registry: FsmEngineRegistry,
     handles: Arc<RwLock<HashMap<u64, Arc<dyn DynFsmEngine>>>>,
     next_handle: Arc<AtomicU64>,
-    default_actions: HandlerMap<dyn ActionHandler<ContextMap>>,
-    default_conditions: HandlerMap<dyn ConditionEvaluator<ContextMap>>,
-    default_distributions: HandlerMap<dyn DistributionEvaluator<ContextMap>>,
+    handlers: Arc<RwLock<Handlers>>,
     allowed_file_root: Arc<RwLock<Option<PathBuf>>>,
     remote_transport: Arc<RwLock<Option<Arc<dyn FsmWireTransport>>>>,
 }
@@ -67,9 +73,7 @@ impl FsmHostContext {
             registry,
             handles: Arc::new(RwLock::new(HashMap::new())),
             next_handle: Arc::new(AtomicU64::new(0)),
-            default_actions: Arc::new(RwLock::new(HashMap::new())),
-            default_conditions: Arc::new(RwLock::new(HashMap::new())),
-            default_distributions: Arc::new(RwLock::new(HashMap::new())),
+            handlers: Arc::new(RwLock::new(Handlers::default())),
             allowed_file_root: Arc::new(RwLock::new(None)),
             remote_transport: Arc::new(RwLock::new(None)),
         }
@@ -95,12 +99,34 @@ impl FsmHostContext {
         self.handles.write().clear();
     }
 
+    /// Pin a complete deployment revision. Registering another callback
+    /// invalidates the binding for subsequent definitions until republished.
+    /// Existing engines retain their handlers and their original clock.
+    pub fn bind_handler_revision(
+        &self,
+        revision: u64,
+        clock: Option<Arc<dyn Clock>>,
+    ) -> Result<(), FsmError> {
+        let mut handlers = self.handlers.write();
+        if revision == 0 || handlers.revision.is_some_and(|old| old >= revision) {
+            return Err(FsmError::InvalidArgument(
+                "handler revision must increase".into(),
+            ));
+        }
+        handlers.revision = Some(revision);
+        handlers.clock = clock;
+        handlers.dirty = false;
+        Ok(())
+    }
+
     pub fn register_action_handler(
         &self,
         name: impl Into<String>,
         handler: Arc<dyn ActionHandler<ContextMap>>,
     ) {
-        self.default_actions.write().insert(name.into(), handler);
+        let mut handlers = self.handlers.write();
+        handlers.dirty = true;
+        handlers.actions.insert(name.into(), handler);
     }
 
     pub fn register_scheme_action(&self, name: impl Into<String>, proc_source: impl Into<String>) {
@@ -112,7 +138,9 @@ impl FsmHostContext {
         name: impl Into<String>,
         eval: Arc<dyn ConditionEvaluator<ContextMap>>,
     ) {
-        self.default_conditions.write().insert(name.into(), eval);
+        let mut handlers = self.handlers.write();
+        handlers.dirty = true;
+        handlers.conditions.insert(name.into(), eval);
     }
 
     pub fn register_scheme_condition(
@@ -131,7 +159,9 @@ impl FsmHostContext {
         name: impl Into<String>,
         eval: Arc<dyn DistributionEvaluator<ContextMap>>,
     ) {
-        self.default_distributions.write().insert(name.into(), eval);
+        let mut handlers = self.handlers.write();
+        handlers.dirty = true;
+        handlers.distributions.insert(name.into(), eval);
     }
 
     pub fn register_scheme_distribution(
@@ -184,9 +214,22 @@ impl FsmHostContext {
         &self,
         def: StateMachineDefinition<String>,
     ) -> Result<HostReference, VmError> {
-        let actions = self.default_actions.read().clone();
-        let conditions = self.default_conditions.read().clone();
-        let distributions = self.default_distributions.read().clone();
+        let (actions, conditions, distributions, revision, clock) = {
+            let handlers = self.handlers.read();
+            if handlers.revision.is_some() && handlers.dirty {
+                return Err(VmError::new(
+                    ErrorKind::Restriction,
+                    "unpublished FSM handler changes",
+                ));
+            }
+            (
+                handlers.actions.clone(),
+                handlers.conditions.clone(),
+                handlers.distributions.clone(),
+                handlers.revision,
+                handlers.clock.clone(),
+            )
+        };
         let engine = StateMachineEngine::new(
             def,
             actions,
@@ -194,10 +237,14 @@ impl FsmHostContext {
             distributions,
             None,
             None,
-            None,
+            clock,
             None,
             ExecutionOptions::default(),
         )
+        .and_then(|engine| match revision {
+            Some(revision) => engine.with_handler_revision(revision),
+            None => Ok(engine),
+        })
         .map_err(|e| VmError::new(ErrorKind::Assertion, e.to_string()))?;
         let dyn_eng: Arc<dyn DynFsmEngine> = Arc::new(TypedEngineAdapter::new(Arc::new(engine)));
         self.registry.register_dyn(dyn_eng.clone());
@@ -649,9 +696,11 @@ pub(super) fn build_library_inner(
                     .map_err(|e| VmError::new(ErrorKind::Type, e.to_string()))?;
                 let event = datum_to_symbol_or_string(&ctx.export(&args[2])?)
                     .map_err(|e| VmError::new(ErrorKind::Type, e.to_string()))?;
-                let seed = datum_to_i64(&ctx.export(&args[3])?)
-                    .map_err(|e| VmError::new(ErrorKind::Type, e.to_string()))?
-                    as u64;
+                let seed = u64::try_from(
+                    datum_to_i64(&ctx.export(&args[3])?)
+                        .map_err(|e| VmError::new(ErrorKind::Type, e.to_string()))?,
+                )
+                .map_err(|_| VmError::new(ErrorKind::Type, "negative FSM seed"))?;
                 let input = if args.len() >= 5 {
                     datum_to_context_map(&ctx.export(&args[4])?)
                         .map_err(|e| VmError::new(ErrorKind::Type, e.to_string()))?
@@ -713,9 +762,11 @@ pub(super) fn build_library_inner(
                 let eng = resolve_arg_engine(&h, ctx, &args[0])?;
                 let inst_id = datum_to_symbol_or_string(&ctx.export(&args[1])?)
                     .map_err(|e| VmError::new(ErrorKind::Type, e.to_string()))?;
-                let ver = datum_to_i64(&ctx.export(&args[2])?)
-                    .map_err(|e| VmError::new(ErrorKind::Type, e.to_string()))?
-                    as u64;
+                let ver = u64::try_from(
+                    datum_to_i64(&ctx.export(&args[2])?)
+                        .map_err(|e| VmError::new(ErrorKind::Type, e.to_string()))?,
+                )
+                .map_err(|_| VmError::new(ErrorKind::Type, "negative FSM version"))?;
                 let st = datum_to_symbol_or_string(&ctx.export(&args[3])?)
                     .map_err(|e| VmError::new(ErrorKind::Type, e.to_string()))?;
                 dispatch_op(ctx, &tx, move || {
@@ -879,11 +930,19 @@ pub(super) fn build_library_inner(
                 if args.len() >= 5 {
                     let opts_val = datum_to_json(&ctx.export(&args[4])?)
                         .map_err(|e| VmError::new(ErrorKind::Type, e.to_string()))?;
-                    if let Some(t) = opts_val.get("trials").and_then(Value::as_u64) {
-                        cfg.trials = (t as usize).clamp(1, 100_000);
+                    if let Some(t) = opts_val.get("trials") {
+                        cfg.trials = t
+                            .as_u64()
+                            .and_then(|n| usize::try_from(n).ok())
+                            .filter(|n| (1..=100_000).contains(n))
+                            .ok_or_else(|| {
+                                VmError::new(ErrorKind::Type, "trials outside 1..=100000")
+                            })?;
                     }
-                    if let Some(s) = opts_val.get("seed").and_then(Value::as_u64) {
-                        cfg.seed = s;
+                    if let Some(s) = opts_val.get("seed") {
+                        cfg.seed = s
+                            .as_u64()
+                            .ok_or_else(|| VmError::new(ErrorKind::Type, "invalid FSM seed"))?;
                     }
                     if opts_val.get("action-mode").and_then(Value::as_str)
                         == Some("pure-context-actions")
@@ -893,10 +952,16 @@ pub(super) fn build_library_inner(
                     if opts_val.get("mode").and_then(Value::as_str) == Some("repeat-until-terminal")
                         && let Some(ev) = steps.first().cloned()
                     {
-                        let max_steps = opts_val
-                            .get("max-steps")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(100) as usize;
+                        let max_steps = match opts_val.get("max-steps") {
+                            None => 100,
+                            Some(value) => value
+                                .as_u64()
+                                .and_then(|n| usize::try_from(n).ok())
+                                .filter(|n| *n > 0)
+                                .ok_or_else(|| {
+                                    VmError::new(ErrorKind::Type, "invalid FSM max-steps")
+                                })?,
+                        };
                         plan = SimulationPlan::RepeatUntilTerminal {
                             event: ev,
                             max_steps,

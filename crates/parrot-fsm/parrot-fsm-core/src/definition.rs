@@ -352,6 +352,20 @@ impl<S: StateKey> CompiledMachine<S> {
         &self.definition_version
     }
 
+    pub(crate) fn bind_handler_revision(&mut self, revision: u64) -> Result<(), FsmError> {
+        if revision == 0 {
+            return Err(FsmError::InvalidArgument(
+                "handler revision must be positive".into(),
+            ));
+        }
+        let mut digest = Sha256::new();
+        digest.update(b"parrot.fsm.handlers.v1");
+        digest.update(compute_fingerprint(&self.definition)?.as_bytes());
+        digest.update(revision.to_be_bytes());
+        self.definition_version = hex_encode(&digest.finalize()[..16]);
+        Ok(())
+    }
+
     pub fn initial_state(&self) -> &S {
         &self.definition.initial_state
     }

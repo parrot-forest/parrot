@@ -251,6 +251,13 @@ impl<S: StateKey, C: FsmContext> StateMachineEngine<S, C> {
         &self.compiled
     }
 
+    /// Bind the deployment's immutable handler revision to snapshot identity.
+    /// Supply the same revision across restarts only for the same handler set.
+    pub fn with_handler_revision(mut self, revision: u64) -> Result<Self, FsmError> {
+        self.compiled.bind_handler_revision(revision)?;
+        Ok(self)
+    }
+
     pub fn validation_warnings(&self) -> &[crate::error::ValidationIssue] {
         &self.validation_report.warnings
     }
@@ -612,6 +619,13 @@ impl<S: StateKey, C: FsmContext> StateMachineEngine<S, C> {
                 instance_id: snapshot.instance_id.clone(),
                 expected: self.compiled.machine_id().to_owned(),
                 actual: snapshot.machine_id.clone(),
+            });
+        }
+        if snapshot.definition_version != self.compiled.definition_version() {
+            return Err(FsmError::DefinitionMismatch {
+                instance_id: snapshot.instance_id.clone(),
+                expected: self.compiled.definition_version().to_owned(),
+                actual: snapshot.definition_version.clone(),
             });
         }
         let replay_rng = ReplaySource::from_record(record);
