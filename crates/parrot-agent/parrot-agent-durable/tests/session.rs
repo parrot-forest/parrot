@@ -303,10 +303,20 @@ async fn malformed_changes_preserve_state() {
 #[ignore = "requires PARROT_ORCHESTRATION_DATABASE_URL"]
 async fn postgres_session_handoff() {
     use parrot_agent_durable::postgres::{PgPool, PostgresAgentStore};
+    use parrot_agent_durable::{ClaimState, IdempotencyClaim, IdempotencyStore};
     let url = std::env::var("PARROT_ORCHESTRATION_DATABASE_URL").unwrap();
     let db = PgPool::connect(&url).await.unwrap();
     if let Ok(app) = std::env::var("PARROT_TEST_SESSION_RECEIVER") {
         let target = PostgresAgentStore::new(db.clone(), &app, "r", "t").unwrap();
+        assert_eq!(
+            target.inspect_claim("charge", "intent").await.unwrap(),
+            Some(ClaimState::Pending)
+        );
+        assert_eq!(
+            target.claim("charge", "intent").await.unwrap(),
+            IdempotencyClaim::Existing
+        );
+        assert!(target.claim("charge", "different").await.is_err());
         let cursor = SessionCursor {
             generation: 1,
             revision: 2,
@@ -324,6 +334,10 @@ async fn postgres_session_handoff() {
                 revision: 3
             })
         );
+        target
+            .complete("charge", AgentValue::Integer(1))
+            .await
+            .unwrap();
         return;
     }
     let app = format!(
@@ -338,6 +352,15 @@ async fn postgres_session_handoff() {
     store.migrate().await.unwrap();
     let second = PgPool::connect(&url).await.unwrap();
     let peer = PostgresAgentStore::new(second.clone(), &app, "r", "t").unwrap();
+    assert!(store.complete("charge", AgentValue::Null).await.is_err());
+    let (left, right) = tokio::join!(
+        store.claim("charge", "intent"),
+        peer.claim("charge", "intent")
+    );
+    let outcomes = [left.unwrap(), right.unwrap()];
+    assert!(
+        outcomes.contains(&IdempotencyClaim::New) && outcomes.contains(&IdempotencyClaim::Existing)
+    );
     handoff(&store, &peer, "s").await;
     for n in 0..10 {
         race(&store, &peer, &format!("race-{n}")).await;
@@ -348,6 +371,11 @@ async fn postgres_session_handoff() {
         (&app, "r", "other"),
     ] {
         let other = PostgresAgentStore::new(db.clone(), a, r, t).unwrap();
+        assert!(other
+            .inspect_claim("charge", "intent")
+            .await
+            .unwrap()
+            .is_none());
         assert!(other.load_session("s").await.unwrap().is_none());
         assert!(other
             .commit_session(
@@ -389,6 +417,23 @@ async fn postgres_session_handoff() {
     assert!(status.success());
     let db = PgPool::connect(&url).await.unwrap();
     let resumed = PostgresAgentStore::new(db.clone(), &app, "r", "t").unwrap();
+    assert_eq!(
+        resumed.result("charge").await.unwrap(),
+        Some(AgentValue::Integer(1))
+    );
+    resumed
+        .complete("charge", AgentValue::Integer(1))
+        .await
+        .unwrap();
+    assert!(resumed
+        .complete("charge", AgentValue::Integer(2))
+        .await
+        .is_err());
+    assert!(resumed.inspect_claim("charge", "changed").await.is_err());
+    assert_eq!(
+        resumed.inspect_claim("charge", "intent").await.unwrap(),
+        Some(ClaimState::Completed(AgentValue::Integer(1)))
+    );
     let saved = resumed.load_session("transfer").await.unwrap().unwrap();
     assert_eq!(saved.owner, "b");
     let frozen = SessionCursor {

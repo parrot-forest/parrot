@@ -3,9 +3,15 @@
 use super::*;
 pub use sqlx::PgPool;
 use sqlx::{Postgres, Transaction};
+mod ledger;
 mod sessions;
 
 pub const POSTGRES_SCHEMA: &str = r#"
+create table if not exists parrot_agent_claims (
+    application_id text not null, runtime_id text not null, tenant_id text not null,
+    operation_id text not null, fingerprint text not null, result bytea,
+    primary key(application_id,runtime_id,tenant_id,operation_id)
+);
 create table if not exists parrot_agent_children (
     application_id text not null, runtime_id text not null, tenant_id text not null,
     child_id text not null, binding bytea check (octet_length(binding)=32),

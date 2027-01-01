@@ -3,7 +3,7 @@ use parrot_agent_core::{
     validate_tool_effect, AgentValue, ApprovalPolicy, CapabilityPolicy, EffectClass, ToolCall,
     ToolDefinition, ToolError, UsageBudget, UsageTotals,
 };
-use parrot_agent_durable::{IdempotencyClaim, IdempotencyStore, StoreError};
+use parrot_agent_durable::{ClaimState, IdempotencyClaim, IdempotencyStore, StoreError};
 use parrot_api::types::BoxedActorRef;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -197,26 +197,43 @@ impl ToolRunner {
     ) -> Result<(), ToolRuntimeError> {
         let conflict = || ToolRuntimeError::IdempotencyConflict(call.call_id.clone());
         let key = self.key(call).ok_or_else(conflict)?;
-        let entry = self
-            .entries
-            .lock()
-            .unwrap()
-            .get(&key)
-            .cloned()
-            .ok_or_else(conflict)?;
-        let mut state = entry.lock().await;
         let intent = Self::intent(call)?;
-        if !matches!(&*state, Effect::Pending(old) if old==&intent) {
-            return Err(conflict());
-        }
         let tool = self
             .registry
             .definition(&call.tool.name)
             .ok_or_else(conflict)?;
-        if tool != call.tool || !self.policy.capabilities.allows_tool(&tool) {
+        if tool != call.tool
+            || tool.effect_class == EffectClass::ReadOnly
+            || !self.policy.capabilities.allows_tool(&tool)
+        {
             return Err(conflict());
         }
         tool.validate_output(&output)?;
+        let entry = self
+            .entries
+            .lock()
+            .unwrap()
+            .entry(key.clone())
+            .or_default()
+            .clone();
+        let mut state = entry.lock().await;
+        match &*state {
+            Effect::Pending(old) if old == &intent => (),
+            Effect::New => {
+                let ledger = self.ledger.as_ref().ok_or_else(conflict)?;
+                let fingerprint = format!("{:x}", Sha256::digest(&intent));
+                match ledger
+                    .inspect_claim(&Self::ledger_key(&key), &fingerprint)
+                    .await?
+                {
+                    Some(ClaimState::Pending) => (),
+                    Some(ClaimState::Completed(saved)) if saved == output => (),
+                    _ => return Err(conflict()),
+                }
+            }
+            Effect::Done(old, saved) if old == &intent && saved == &output => return Ok(()),
+            _ => return Err(conflict()),
+        }
         if let Some(ledger) = &self.ledger {
             ledger
                 .complete(&Self::ledger_key(&key), output.clone())
@@ -272,10 +289,31 @@ impl ToolRunner {
             Some(e) => Some(e.lock_owned().await),
             None => None,
         };
+        let claim = self
+            .ledger
+            .as_ref()
+            .zip(self.key(&call))
+            .filter(|_| write)
+            .map(|(ledger, key)| {
+                (
+                    ledger,
+                    Self::ledger_key(&key),
+                    format!("{:x}", Sha256::digest(&intent)),
+                )
+            });
         match guard.as_deref() {
             Some(Effect::Done(old, out)) if old == &intent => return Ok(out.clone()),
             Some(Effect::Pending(old)) if old == &intent => {
-                return Err(ToolRuntimeError::OutcomeUnknown(call.call_id))
+                if let Some((ledger, key, fingerprint)) = &claim {
+                    if let Some(ClaimState::Completed(output)) =
+                        ledger.inspect_claim(key, fingerprint).await?
+                    {
+                        def.validate_output(&output)?;
+                        *guard.as_deref_mut().unwrap() = Effect::Done(intent, output.clone());
+                        return Ok(output);
+                    }
+                }
+                return Err(ToolRuntimeError::OutcomeUnknown(call.call_id));
             }
             Some(Effect::New) | None => (),
             _ => {
@@ -284,25 +322,32 @@ impl ToolRunner {
                 ))
             }
         }
+        if let Some((ledger, key, fingerprint)) = &claim {
+            if let Some(existing) = ledger.inspect_claim(key, fingerprint).await? {
+                let ClaimState::Completed(output) = existing else {
+                    return Err(ToolRuntimeError::OutcomeUnknown(call.call_id));
+                };
+                def.validate_output(&output)?;
+                if let Some(state) = guard.as_deref_mut() {
+                    *state = Effect::Done(intent, output.clone());
+                }
+                return Ok(output);
+            }
+        }
         self.usage
             .lock()
             .unwrap()
             .charge(self.policy.budget, 0, 0, intent.len() as u64, 0)
             .map_err(|e| ToolRuntimeError::BudgetExceeded(e.to_string()))?;
-        if write {
-            if let Some(state) = guard.as_deref_mut() {
-                *state = Effect::Pending(intent.clone());
+        if let Some((ledger, key, fingerprint)) = &claim {
+            let result = ledger.claim(key, fingerprint).await;
+            if !matches!(result, Ok(IdempotencyClaim::New)) {
+                // Another worker won, or admission failed before dispatch.
+                let mut usage = self.usage.lock().unwrap();
+                usage.calls -= 1;
+                usage.bytes -= intent.len() as u64;
             }
-        }
-        let claim = self
-            .ledger
-            .as_ref()
-            .zip(self.key(&call))
-            .filter(|_| write)
-            .map(|(l, k)| (l, Self::ledger_key(&k)));
-        if let Some((ledger, key)) = &claim {
-            let fingerprint = format!("{:x}", Sha256::digest(&intent));
-            if ledger.claim(key, &fingerprint).await? == IdempotencyClaim::Existing {
+            if result? == IdempotencyClaim::Existing {
                 let output = ledger
                     .result(key)
                     .await?
@@ -314,6 +359,11 @@ impl ToolRunner {
                 return Ok(output);
             }
         }
+        if write {
+            if let Some(state) = guard.as_deref_mut() {
+                *state = Effect::Pending(intent.clone());
+            }
+        }
         let execute = registered.executor.execute(call);
         let output = match def.timeout() {
             Some(limit) => timeout(limit, execute)
@@ -322,7 +372,7 @@ impl ToolRunner {
             None => execute.await?,
         };
         def.validate_output(&output)?;
-        if let Some((ledger, key)) = claim {
+        if let Some((ledger, key, _)) = claim {
             ledger.complete(&key, output.clone()).await?;
         }
         let bytes = serde_json::to_vec(&output)

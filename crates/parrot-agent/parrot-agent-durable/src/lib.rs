@@ -247,6 +247,13 @@ impl EventStore for ExternalStoreAdapter {
 }
 #[async_trait]
 impl IdempotencyStore for ExternalStoreAdapter {
+    async fn inspect_claim(
+        &self,
+        key: &str,
+        fingerprint: &str,
+    ) -> Result<Option<ClaimState>, StoreError> {
+        self.idempotency.inspect_claim(key, fingerprint).await
+    }
     async fn claim(&self, key: &str, fingerprint: &str) -> Result<IdempotencyClaim, StoreError> {
         self.idempotency.claim(key, fingerprint).await
     }
@@ -298,8 +305,39 @@ pub enum IdempotencyClaim {
     New,
     Existing,
 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClaimState {
+    Pending,
+    Completed(AgentValue),
+}
+
+fn inspect_bound(
+    saved: &str,
+    fingerprint: &str,
+    result: Option<AgentValue>,
+) -> Result<Option<ClaimState>, StoreError> {
+    if saved != fingerprint {
+        return Err(StoreError::Failure(
+            "idempotency fingerprint conflict".into(),
+        ));
+    }
+    Ok(Some(
+        result.map_or(ClaimState::Pending, ClaimState::Completed),
+    ))
+}
+
 #[async_trait]
 pub trait IdempotencyStore: Send + Sync {
+    /// Read an existing binding without creating a claim. Fingerprint mismatch
+    /// must fail. Legacy stores cannot prove ownership after a restart.
+    async fn inspect_claim(
+        &self,
+        _key: &str,
+        _fingerprint: &str,
+    ) -> Result<Option<ClaimState>, StoreError> {
+        Ok(None)
+    }
     async fn claim(&self, key: &str, fingerprint: &str) -> Result<IdempotencyClaim, StoreError>;
     async fn complete(&self, key: &str, result: AgentValue) -> Result<(), StoreError>;
     async fn result(&self, key: &str) -> Result<Option<AgentValue>, StoreError>;
@@ -863,6 +901,22 @@ struct FileIdempotencyEntry {
 
 #[async_trait]
 impl IdempotencyStore for FileStore {
+    async fn inspect_claim(
+        &self,
+        key: &str,
+        fingerprint: &str,
+    ) -> Result<Option<ClaimState>, StoreError> {
+        let path = self.path("idempotency", "ledger");
+        let _lock = self.lock()?;
+        if !path.exists() {
+            return Ok(None);
+        }
+        let mut ledger = self.read_json::<BTreeMap<String, FileIdempotencyEntry>>(&path)?;
+        match ledger.remove(key) {
+            Some(entry) => inspect_bound(&entry.fingerprint, fingerprint, entry.result),
+            None => Ok(None),
+        }
+    }
     async fn claim(&self, key: &str, fingerprint: &str) -> Result<IdempotencyClaim, StoreError> {
         let path = self.path("idempotency", "ledger");
         let _lock = self.lock()?;
@@ -1246,6 +1300,17 @@ pub struct MemoryIdempotencyStore {
 
 #[async_trait]
 impl IdempotencyStore for MemoryIdempotencyStore {
+    async fn inspect_claim(
+        &self,
+        key: &str,
+        fingerprint: &str,
+    ) -> Result<Option<ClaimState>, StoreError> {
+        let entries = self.entries.lock().expect("idempotency mutex poisoned");
+        match entries.get(key) {
+            Some((saved, result)) => inspect_bound(saved, fingerprint, result.clone()),
+            None => Ok(None),
+        }
+    }
     async fn claim(&self, key: &str, fingerprint: &str) -> Result<IdempotencyClaim, StoreError> {
         let mut entries = self.entries.lock().expect("idempotency mutex poisoned");
         if let Some((existing, _)) = entries.get(key) {

@@ -219,6 +219,63 @@ fn write_call() -> ToolCall {
 }
 
 #[tokio::test]
+async fn conflicting_request_cannot_resolve_another_pending_effect() {
+    let ledger = Arc::new(parrot_agent_durable::MemoryIdempotencyStore::default());
+    let reg = ToolRegistry::default();
+    let mut call = write_call();
+    call.tool.timeout_ms = Some(1);
+    reg.register(call.tool.clone(), Arc::new(SlowTool)).unwrap();
+    let runner = || {
+        ToolRunner::new(reg.clone())
+            .with_ledger(ledger.clone())
+            .with_approval(|_, _| true)
+    };
+    let first = runner();
+    assert!(first.call(call.clone()).await.is_err());
+    let mut changed = call.clone();
+    changed.input = AgentValue::Integer(3);
+    let peer = runner();
+    assert!(peer.call(changed.clone()).await.is_err());
+    assert!(peer
+        .reconcile(&changed, AgentValue::Integer(7))
+        .await
+        .is_err());
+    let recovered = runner();
+    recovered
+        .reconcile(&call, AgentValue::Integer(9))
+        .await
+        .unwrap();
+    assert_eq!(first.call(call).await.unwrap(), AgentValue::Integer(9));
+    assert_eq!(first.usage().calls, 1);
+    assert_eq!(peer.usage().calls, 0);
+}
+
+#[tokio::test]
+async fn ledger_replay_does_not_charge_a_second_execution() {
+    let ledger = Arc::new(parrot_agent_durable::MemoryIdempotencyStore::default());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let reg = ToolRegistry::default();
+    let call = write_call();
+    reg.register(
+        call.tool.clone(),
+        Arc::new(EchoTool {
+            calls: calls.clone(),
+        }),
+    )
+    .unwrap();
+    let runner = || {
+        ToolRunner::new(reg.clone())
+            .with_ledger(ledger.clone())
+            .with_approval(|_, _| true)
+    };
+    runner().call(call.clone()).await.unwrap();
+    let replay = runner();
+    assert_eq!(replay.call(call).await.unwrap(), AgentValue::Null);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(replay.usage(), Default::default());
+}
+
+#[tokio::test]
 async fn trusted_approval_is_bound_to_intent_and_tenant() {
     let reg = ToolRegistry::default();
     let calls = Arc::new(AtomicUsize::new(0));
