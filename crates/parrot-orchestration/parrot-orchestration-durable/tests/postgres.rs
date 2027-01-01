@@ -100,7 +100,14 @@ async fn store() -> Option<PostgresAtomicDurableStore> {
         "run-1",
     );
     let store = PostgresAtomicDurableStore::new(pool, namespace);
-    store.migrate().await.expect("apply orchestration schema");
+    // All fixtures in this test binary share one server and schema. Keep
+    // per-test pools and namespaces, but do not enqueue another schema
+    // transaction alongside every short-lived lease. Migration contract
+    // tests still invoke migrate() directly with concurrent writers.
+    static SCHEMA: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    SCHEMA
+        .get_or_init(|| async { store.migrate().await.expect("apply orchestration schema") })
+        .await;
     Some(store)
 }
 

@@ -1192,6 +1192,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run PostgreSQL transaction, fencing and recovery contracts
         env:
+          # Concurrent test cases share the runner with a PostgreSQL service.
+          # Each case still creates its own competing pools and workers.
+          RUST_TEST_THREADS: '2'
           PARROT_ORCHESTRATION_DATABASE_URL: postgres://parrot:parrot@127.0.0.1:5432/orchestration
           CARGO_INCREMENTAL: '0'
           CARGO_BUILD_JOBS: '2'
