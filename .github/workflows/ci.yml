@@ -1042,10 +1042,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      # The media consumer uses the standard json module introduced in OTP 27.
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: '27'
       - name: Prepare the gateway processes exercised by workspace tests
         run: |
           sudo apt-get update
-          sudo apt-get install -y erlang-nox erlang-dev clang unzip
+          sudo apt-get install -y clang unzip
+          erl -noshell -eval 'true = is_map(json:decode(<<"{}">>)), halt().'
           npm ci --prefix interop/typescript-lite
           sh deploy/images/install-ray.sh
           python3 -m pip install --no-deps -e './interop/python'

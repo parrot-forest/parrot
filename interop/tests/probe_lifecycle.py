@@ -21,6 +21,9 @@ from owned_process import OwnedProcess, process_exited
 
 FIXTURE = r"""import os,sys,json,socket,subprocess,time
 from pathlib import Path
+if Path(os.environ['PROBE_PID_FILE']).exists():
+ for key in ('PROBE_PID_FILE','PROBE_REQUESTS'):
+  os.environ[key]+='.restart'
 listener=socket.socket();listener.bind(('127.0.0.1',0));listener.listen()
 child=subprocess.Popen([sys.executable,'-c','import time;time.sleep(120)'],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
 port=listener.getsockname()[1]
@@ -145,6 +148,16 @@ def run(out):
                     expected=[dict(key='bin:u:Ping',payload=struct.pack('<Q',100).hex())]
                     if mode in ['success','wrong-add']:expected.append(dict(key='bin:u:Add',payload=struct.pack('<QQ',3,4).hex()))
                     assert requests==expected,(label,requests)
+                    if mode=='success':
+                        replacement=json.loads(Path(str(record)+'.restart').read_text())
+                        assert replacement['pid']!=state['pid']
+                        assert all(process_exited(replacement[k]) for k in ('pid','child'))
+                        assert closed(replacement['port'])
+                        assert not Path(replacement['token_path']).exists()
+                        second=json.loads(Path(env['PROBE_REQUESTS']+'.restart').read_text())
+                        # Cancellation can win before Ping(102) reaches the socket.
+                        cancelled=dict(key='bin:u:Ping',payload=struct.pack('<Q',102).hex())
+                        assert second in ([expected[0]],[expected[0],cancelled]),(label,second)
                 if mode=='wrong-ping':assert 'Ping(100): expected' in text
                 if mode=='wrong-add':assert 'Add(3,4): expected' in text
                 if mode=='wrong-type':assert 'unexpected Ping response type' in text

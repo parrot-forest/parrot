@@ -31,6 +31,11 @@ while True:time.sleep(.1)
 """
 FIXTURE=r"""import os,sys,json,subprocess,time,socket,struct
 from pathlib import Path
+incompatible='wire-version=2' in sys.argv
+replacement=not incompatible and Path(os.environ['PROBE_PID_FILE']).exists()
+if incompatible or replacement:
+ for key in ('PROBE_PID_FILE','PROBE_CHILD_FILE','PROBE_REQUESTS'):
+  os.environ[key]+='.v2' if incompatible else '.restart'
 child=subprocess.Popen([sys.executable,'-c',CHILD_CODE,os.environ['PROBE_CHILD_FILE']],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
 s=socket.socket();s.bind(('127.0.0.1',0));s.listen()
 while not Path(os.environ['PROBE_CHILD_FILE']).exists():time.sleep(.01)
@@ -69,7 +74,11 @@ if mode in ('success','wrong-cpu','missing-overflow','wrong-recovery','wrong-ech
    while (frame:=decoder.next_frame()) is not None:
     if frame.ft==FT_HANDSHAKE:
      hello=decode_handshake(frame.payload)
-     peer.sendall(build_frame(FT_HANDSHAKE_ACK,frame.cid,'','__handshake__',handshake_ack_body('jvm-gw-1',chosen_codec=hello['chosen_codec'])))
+     ack=bytearray(build_frame(FT_HANDSHAKE_ACK,frame.cid,'','__handshake__',handshake_ack_body('jvm-gw-1',chosen_codec=hello['chosen_codec'])))
+     if incompatible:
+      ack[4]=2  # Version follows the four-byte frame length.
+      receipt()
+     peer.sendall(ack)
     elif frame.ft==FT_HEARTBEAT:peer.sendall(build_frame(FT_HEARTBEAT_ACK,frame.cid,'','',b''))
     elif frame.ft==FT_ASK:
      reply_to,payload=split_reply_to(frame.payload);n=decode(payload);assert encode(n)==payload
@@ -82,7 +91,7 @@ if mode in ('success','wrong-cpu','missing-overflow','wrong-recovery','wrong-ech
      elif frame.type_key=='bin:parrot.interop.Echo#v1':
       echo.append(n);value=n+1 if mode=='wrong-echo' else n;key='bin:parrot.interop.Echoed#v1'
       if mode=='slow-rtt':time.sleep(.0005)
-      if (mode=='wrong-echo' and len(echo)==1) or len(echo)==2500:receipt()
+      if replacement or (mode=='wrong-echo' and len(echo)==1) or len(echo)==2500:receipt()
      else:raise AssertionError('unexpected request key')
      peer.sendall(build_frame(FT_REPLY,frame.cid,reply_to,key,encode(value)))
  except (ConnectionResetError,BrokenPipeError):
@@ -165,6 +174,16 @@ def run(out):
             if mode=='slow-rtt':assert 'interop RTT gate FAILED' in text
             if mode in ['success','raw-classpath','slow-rtt']:
                 values=json.loads(requests.read_text());assert values['cpu']==BOUNDARIES+[(1<<64)-1,41];assert values['echo']==list(range(2500))
+            if mode in ['success','raw-classpath']:
+                for suffix in ('.v2','.restart'):
+                    other=json.loads(Path(str(record)+suffix).read_text())
+                    descendant=json.loads(Path(str(child)+suffix).read_text())
+                    assert other['pid']!=state['pid'] and other['child']==descendant['pid']
+                    assert process_exited(other['pid']) and process_exited(descendant['pid'])
+                    assert closed(other['port']) and closed(descendant['port'])
+                assert json.loads(Path(str(requests)+'.v2').read_text())==dict(cpu=[],echo=[])
+                resumed=json.loads(Path(str(requests)+'.restart').read_text())
+                assert resumed['cpu']==[] and resumed['echo'] in ([42],[42,44]),resumed
             assert bytes.fromhex(state['argv_hex'][2])==(b'fixture-\xff-classpath' if mode=='raw-classpath' else b'fixture classpath with spaces')
             rows.append(dict(mode=mode,exit=code,seconds=time.monotonic()-start,descendants_retired=True,ports_retired=True,sentinel_alive=True))
             (out/'results.json').write_text(json.dumps(rows,indent=2)+'\n')
