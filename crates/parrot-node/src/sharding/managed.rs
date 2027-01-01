@@ -45,6 +45,8 @@ impl PostgresPartitionMember {
 
     /// Holds the partition and member locks until commit or rollback. A stale
     /// activation fails with SQLSTATE 55000. Authorization stays with the host.
+    /// This check alone does not fence layout changes. Use routed operations
+    /// for units that can migrate independently of their partition.
     pub async fn require_current(
         &self,
         tx: &mut sqlx::PgTransaction<'_>,

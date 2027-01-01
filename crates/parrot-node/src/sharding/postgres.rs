@@ -57,6 +57,14 @@ pub struct Route<'a> {
     pub layout: i64,
 }
 
+/// Durable position returned by a single-key seal. A controller that lost the
+/// commit response can recover both fields from a sealed routing gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemberSeal {
+    pub version: i64,
+    pub watermark: i64,
+}
+
 /// A transaction-scoped API bound to one direct shard or partition member.
 pub struct Operations<'a> {
     activation: &'a Activation,
@@ -72,6 +80,42 @@ impl ShardEntity {
 }
 
 impl super::PostgresPartitionMember {
+    /// Seal a settled, single-entity unit in a shared PostgreSQL database
+    /// (migration 015). All writes must use routed operations. Commit before
+    /// passivating this key and keep its source ingress closed until cutover.
+    /// Sibling keys on separate units keep their partition lease.
+    pub async fn seal_single_member(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        route: Route<'_>,
+    ) -> Result<MemberSeal, Error> {
+        let row = self.postgres_operations(route)?
+            .query("SELECT * FROM parrot_shard.seal_single_member(ROW($1,$2,$3,$4,$5,$6,$7,$8,$9::text::uuid)::parrot_shard.route_proof,$10)")
+            .fetch_one(&mut **tx)
+            .await?;
+        Ok(MemberSeal {
+            version: row.try_get("sealed_version")?,
+            watermark: row.try_get("watermark")?,
+        })
+    }
+
+    /// Reopen a sealed, single-key unit on a different partition at a newer
+    /// layout. Supply the sealed gate version in route.version. Publish the
+    /// returned version only after this transaction commits.
+    pub async fn open_single_member(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        route: Route<'_>,
+        restored_seq: i64,
+    ) -> Result<i64, Error> {
+        self.postgres_operations(route)?
+            .query(routed!("open_single_member", "$11"))
+            .bind(restored_seq)
+            .fetch_one(&mut **tx)
+            .await?
+            .try_get(0)
+    }
+
     /// Creates a previously absent route at version 1 and returns the active
     /// version. Only a trusted controller should bootstrap a route. Reconcile
     /// ambiguous commits with PostgresRoutingGate::observe before retrying.

@@ -162,6 +162,69 @@ check "SELECT count(*) FROM parrot_shard.partition_member" 0
 reject "$activate,2,'b','left','$third')" 55000
 printf 'PASS partition member isolation, reactivation, stale retirement and takeover\n'
 
+unit="'live','app','family','one'"
+initial="ROW($unit,1,1,$partition,'$old')::parrot_shard.route_proof"
+active="ROW($unit,2,1,$partition,'$old')::parrot_shard.route_proof"
+sealed="ROW($unit,4,2,$next_partition,'$third')::parrot_shard.route_proof"
+opened="ROW($unit,5,2,$next_partition,'$third')::parrot_shard.route_proof"
+seal="SELECT * FROM parrot_shard.seal_single_member($active,'left')"
+open_unit="SELECT parrot_shard.open_single_member($sealed,'left',1)"
+check "$activate,5,'a','left','$old')" "$old"
+check "$activate,5,'a','right','$new')" "$new"
+check "SELECT parrot_shard.activate_member($next_partition,2,'c','left','$third')" "$third"
+check "SELECT parrot_shard.create_member_route($initial,'left')" 2
+reject "$seal" 55000
+check "SELECT * FROM parrot_shard.accept_operation($active,'left',$member_args)" '1|Pending||t'
+reject "$seal" 55000
+check "SELECT epoch FROM parrot_shard.claim_operation($active,'left',60000)" 1
+check "SELECT parrot_shard.complete_operation($active,'left',1,1,0,'one','first')" 1
+right="ROW($unit,2,1,$partition,'$new')::parrot_shard.route_proof"
+reject "BEGIN;
+    SELECT * FROM parrot_shard.accept_operation($right,'right',$member_args);
+    SELECT epoch FROM parrot_shard.claim_operation($right,'right',60000);
+    SELECT parrot_shard.complete_operation($right,'right',1,1,0,'one','two');
+    $seal" 55000
+reject "SET ROLE app_reader; $seal" 42501
+check "BEGIN; $seal; ROLLBACK" '4|1'
+check "SELECT phase,gate_version FROM parrot_shard.observe_route($unit)" 'active|2'
+check "$seal" '4|1'
+reject "$open_unit" 55000
+check "$retire,'left','$old')" ""
+check "$require,'right','$new')" ""
+reject "SET ROLE app_reader; $open_unit" 42501
+reject "SET synchronous_commit=local; $open_unit" 55000
+reject "SELECT parrot_shard.open_single_member($sealed,'left',0)" 55000
+reject "SELECT parrot_shard.open_single_member($sealed,'right',1)" 55000
+reject "SELECT parrot_shard.activate_route($unit,4,2,$next_partition,
+    (SELECT parent_ticket FROM parrot_shard.partition_member WHERE member_ticket='$third'),1)" 55000
+check "BEGIN; $open_unit; ROLLBACK" 5
+pg_ctl -D "$data" -m immediate -w stop >/dev/null
+start_cluster
+check "SELECT phase,gate_version,watermark FROM parrot_shard.observe_route($unit)" 'sealed|4|1'
+check "$open_unit" 5
+reject "$open_unit" 55000
+check "$activate,5,'a','left','$old')" "$old"
+reject "SELECT * FROM parrot_shard.accept_operation($active,'left',$member_args)" 55000
+check "SELECT outcome,inserted FROM parrot_shard.accept_operation($opened,'left',$member_args)" 'Completed|f'
+check "SELECT parrot_shard.activate_member($next_partition,2,'c','right','$new')" "$new"
+other="ROW($unit,5,2,$next_partition,'$new')::parrot_shard.route_proof"
+reject "SELECT * FROM parrot_shard.accept_operation($other,'right',$member_args)" 55000
+printf 'PASS single-key seal, sibling continuity, rollback, restart and stale route rejection\n'
+check "SELECT * FROM parrot_shard.accept_operation($opened,'left','caller','second','data',now()+interval '5 minutes',1,4)" '2|Pending||t'
+check "SELECT epoch FROM parrot_shard.claim_operation($opened,'left',60000)" 1
+check "SELECT parrot_shard.complete_operation($opened,'left',2,1,1,'two','second')" 2
+check "SELECT * FROM parrot_shard.seal_single_member($opened,'left')" '7|2'
+check "SELECT parrot_shard.retire_member($next_partition,'left','$third')" ""
+reverse="ROW($unit,7,3,$partition,'$old')::parrot_shard.route_proof"
+reject "SELECT parrot_shard.open_single_member($reverse,'left',1)" 55000
+check "SELECT parrot_shard.open_single_member($reverse,'left',2)" 8
+check "SELECT phase,gate_version,active_layout,watermark FROM parrot_shard.observe_route($unit)" 'active|8|3|2'
+check "SELECT convert_from(response,'UTF8') FROM parrot_shard.lookup_operation('live','app','family','left','caller','second')" second
+check "$require,'right','$new')" ""
+check "SELECT parrot_shard.install($partition,5,'a',NULL)" ""
+check "SELECT parrot_shard.install($next_partition,2,'c',NULL)" ""
+printf 'PASS single-key reverse migration retains target writes and rejects previous watermark\n'
+
 journal="SELECT parrot_shard.compare_migration_journal('tenant','app','family'"
 read_journal="SELECT convert_from(parrot_shard.read_migration_journal('tenant','app','family'),'UTF8')"
 reject "SET ROLE app_reader; $read_journal" 42501
@@ -442,6 +505,8 @@ printf 'PASS expiry before dispatch, partial effects and skipped unsent rows\n'
 check "$read_journal" b
 printf 'PASS migration journal survived database crashes\n'
 if [[ "${1:-}" == "--rust" ]]; then
+    PARROT_GATE_TEST_SOCKET="$base" cargo test --locked -p parrot-node --features postgres \
+        --test shard_router -- --ignored --exact concurrency::postgres_online_member_migration
     PARROT_GATE_TEST_SOCKET="$base" cargo test --locked -p parrot-node --features postgres \
         --test shard_router -- --ignored --exact concurrency::postgres_partition_members_retire_independently
     PARROT_GATE_TEST_SOCKET="$base" cargo test --locked -p parrot-node --features postgres \

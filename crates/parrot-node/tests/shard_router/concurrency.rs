@@ -154,14 +154,8 @@ async fn managed_partition_shares_ownership_but_not_key_state() {
 }
 
 #[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "run bash tools/shard_routing_gate.sh --rust"]
-async fn postgres_partition_members_retire_independently() {
-    use parrot_node::sharding::postgres::{Admission, Next, Route, Status, Submission};
-    use parrot_node::sharding::{
-        PostgresPartitionMember, PostgresPartitionMemberFactory, ShardMembership,
-    };
-    let pool = sqlx::PgPool::connect_with(
+async fn gate_pool() -> sqlx::PgPool {
+    sqlx::PgPool::connect_with(
         sqlx::postgres::PgConnectOptions::new()
             .socket(std::env::var("PARROT_GATE_TEST_SOCKET").unwrap())
             .port(5432)
@@ -169,7 +163,215 @@ async fn postgres_partition_members_retire_independently() {
             .database("postgres"),
     )
     .await
-    .unwrap();
+    .unwrap()
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "run bash tools/shard_routing_gate.sh --rust"]
+async fn postgres_online_member_migration() {
+    use parrot_node::sharding::postgres::{Admission, Next, Route, Submission};
+    use parrot_node::sharding::{PostgresPartitionMemberFactory, ShardMembership};
+
+    const FAMILY: &str = "live-members";
+    const CHILD: &str = "PARROT_GATE_LIVE_TARGET";
+    async fn run_child(directory: &std::path::Path, revision: u64) {
+        let child = tokio::time::timeout(
+            Duration::from_secs(30),
+            tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "concurrency::postgres_online_member_migration",
+                    "--nocapture",
+                ])
+                .env(CHILD, revision.to_string())
+                .env("PARROT_GATE_SOURCE_DIR", directory)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+            "{} {}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+    }
+    let revision = std::env::var(CHILD).map_or(1, |s| s.parse::<u64>().unwrap());
+    let target = revision == 2;
+    let group = if target { "live-dst" } else { "live-src" };
+    let pool = gate_pool().await;
+    let data = tempfile::tempdir().unwrap();
+    let path = if revision == 3 {
+        std::path::PathBuf::from(std::env::var_os("PARROT_GATE_SOURCE_DIR").unwrap())
+    } else {
+        data.path().to_owned()
+    };
+    let (mut directory, node, routes) = isolated_group_at(30000, group, &path).await;
+    let input = |operation| Submission {
+        caller: "client",
+        operation,
+        canonical_input: b"change",
+        deadline_ms: 4_102_444_800_000,
+        max_items: 1,
+        max_bytes: 6,
+    };
+    let mut route = Route {
+        tenant: "live-host",
+        application: "test",
+        unit: b"a",
+        version: 1,
+        layout: 1,
+    };
+    {
+        let mut layout = PartitionLayout::partitioned(FAMILY, 1);
+        layout.revision = revision;
+        let history = Arc::new(Mutex::new(Vec::new()));
+        let seen = history.clone();
+        let router = node
+            .install_postgres_managed_partitions(
+                ShardConfig::new(
+                    FAMILY,
+                    vec![NodeAddr::mem("capacity-host")],
+                    group,
+                    routes.clone(),
+                ),
+                layout,
+                pool.clone(),
+                PostgresPartitionMemberFactory::Memory(Arc::new(move |member| {
+                    let generation = member.member().generation;
+                    seen.lock().unwrap().push(member);
+                    Ok(Box::new(MemberCounter(generation)))
+                })),
+                ShardMembership::DirectProbes,
+                Default::default(),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let a = reference(&node, &router, "a").await;
+        assert!(generation(a.as_ref()).await > 0);
+        let member = history.lock().unwrap()[0].clone();
+        let mut tx = pool.begin().await.unwrap();
+        route.layout = revision as i64;
+        let step = route.layout - 1;
+        route.version = 1 + 3 * step;
+        route.version = if step == 0 {
+            member.create_route(&mut tx, route).await.unwrap()
+        } else {
+            member
+                .open_single_member(&mut tx, route, step)
+                .await
+                .unwrap()
+        };
+        assert_eq!(route.version, 2 + 3 * step);
+        let ops = member.postgres_operations(route).unwrap();
+        if step > 0 {
+            let Admission::Replay(receipt) = ops.accept(&mut tx, input("first")).await.unwrap()
+            else {
+                panic!("lost source receipt");
+            };
+            assert_eq!(receipt.result.as_deref(), Some(b"first".as_slice()));
+        }
+        let operation = ["first", "second", "third"][step as usize];
+        assert!(matches!(
+            ops.accept(&mut tx, input(operation)).await.unwrap(),
+            Admission::Inserted(_)
+        ));
+        let Next::Compute(claim) = ops.claim(&mut tx, 60_000).await.unwrap() else {
+            panic!("missing member claim");
+        };
+        assert_eq!(claim.sequence, step + 1);
+        assert_eq!(claim.revision, step);
+        assert_eq!(
+            claim.snapshot.as_deref(),
+            [None, Some(b"first".as_slice()), Some(b"second".as_slice())][step as usize]
+        );
+        ops.complete(&mut tx, &claim, operation.as_bytes(), operation.as_bytes())
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        if step == 2 {
+            router.close().await.unwrap();
+            node.shutdown().await.unwrap();
+            directory.close().await.unwrap();
+            return;
+        }
+
+        // Keep a sibling writer open across the entire remote cutover.
+        let mut sibling_tx = pool.begin().await.unwrap();
+        let sibling = if !target {
+            let b = reference(&node, &router, "b").await;
+            assert_eq!(generation(b.as_ref()).await, member.member().generation);
+            let sibling = history.lock().unwrap()[1].clone();
+            let mut other = Route {
+                unit: b"b",
+                version: 1,
+                ..route
+            };
+            other.version = sibling.create_route(&mut sibling_tx, other).await.unwrap();
+            sibling
+                .postgres_operations(other)
+                .unwrap()
+                .accept(&mut sibling_tx, input("sibling"))
+                .await
+                .unwrap();
+            Some((sibling, other))
+        } else {
+            None
+        };
+        let mut freeze = pool.begin().await.unwrap();
+        let seal = member.seal_single_member(&mut freeze, route).await.unwrap();
+        assert_eq!(
+            (seal.version, seal.watermark),
+            (route.version + 2, step + 1)
+        );
+        freeze.commit().await.unwrap();
+        router.passivate("a").await.unwrap();
+        if let Some((sibling, other)) = sibling {
+            run_child(&path, 2).await;
+            let mut stale = pool.begin().await.unwrap();
+            let Err(err) = ops.accept(&mut stale, input("late")).await else {
+                panic!("late source accepted");
+            };
+            assert_eq!(
+                err.as_database_error().unwrap().code().as_deref(),
+                Some("55000")
+            );
+            stale.rollback().await.unwrap();
+            let sibling_ops = sibling.postgres_operations(other).unwrap();
+            let Next::Compute(sibling_claim) =
+                sibling_ops.claim(&mut sibling_tx, 60_000).await.unwrap()
+            else {
+                panic!("sibling stopped");
+            };
+            sibling_ops
+                .complete(&mut sibling_tx, &sibling_claim, b"state", b"ok")
+                .await
+                .unwrap();
+        }
+        sibling_tx.commit().await.unwrap();
+        router.close().await.unwrap();
+    }
+    node.shutdown().await.unwrap();
+    directory.close().await.unwrap();
+    if revision == 1 {
+        run_child(&path, 3).await;
+    }
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "run bash tools/shard_routing_gate.sh --rust"]
+async fn postgres_partition_members_retire_independently() {
+    use parrot_node::sharding::postgres::{Admission, Next, Route, Status, Submission};
+    use parrot_node::sharding::{
+        PostgresPartitionMember, PostgresPartitionMemberFactory, ShardMembership,
+    };
+    let pool = gate_pool().await;
     const TARGET: &str = "PARROT_GATE_RESTORE_MEMBERS";
     if std::env::var_os(TARGET).is_some() {
         return restore_partition_members(pool).await;
@@ -2394,8 +2596,18 @@ async fn isolated_group(
     Vec<NodeAddr>,
 ) {
     let data = tempfile::tempdir().unwrap();
+    let (directory, node, routes) =
+        isolated_group_at(shutdown_timeout_ms, group, data.path()).await;
+    (data, directory, node, routes)
+}
+
+async fn isolated_group_at(
+    shutdown_timeout_ms: u64,
+    group: &str,
+    path: &std::path::Path,
+) -> (NetworkDirectory, RunningNode, Vec<NodeAddr>) {
     let directory = NetworkDirectory::start_with_timing(
-        data.path(),
+        path,
         group,
         RemoteConfig::mem("capacity-authority"),
         vec![],
@@ -2417,7 +2629,7 @@ async fn isolated_group(
     .unwrap();
     let node = capacity_host(shutdown_timeout_ms).await;
     let routes = vec![NodeAddr::mem("capacity-authority")];
-    (data, directory, node, routes)
+    (directory, node, routes)
 }
 
 async fn capacity_host(shutdown_timeout_ms: u64) -> RunningNode {
