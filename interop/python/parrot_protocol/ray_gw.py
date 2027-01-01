@@ -1560,6 +1560,7 @@ class _DirectLinks:
         self._lock = threading.Lock()
         self._closed = False
         self._links = {}
+        self._handshakes = {}
         self._max_links = max_links
         self._pool = ThreadPoolExecutor(max_workers=max_links, thread_name_prefix="parrot-direct")
 
@@ -1583,12 +1584,32 @@ class _DirectLinks:
         except (ValueError, UnicodeError):
             return
         with self._lock:
-            if self._closed or node in self._links or len(self._links) >= self._max_links:
+            if self._closed or (generation is not None and generation.is_set()):
                 return
-            self._links[node] = None
+            if node in self._handshakes:
+                # The peer can see a failed handshake before _dial retires.
+                # Keep only the newest hint, never a queue of dial attempts.
+                self._handshakes[node] = (host, port, generation)
+                return
+            if node in self._links or len(self._links) >= self._max_links:
+                return
+            self._start_locked(node, host, port, generation)
+
+    def _start_locked(self, node, host, port, generation):
+        self._links[node] = None
+        self._handshakes[node] = None
+        try:
             self._pool.submit(self._dial, node, host, port, generation)
+        except BaseException:
+            self._links.pop(node, None)
+            self._handshakes.pop(node, None)
+            raise
 
     def _dial(self, node, host, port, generation):
+        def established():
+            with self._lock:
+                self._handshakes.pop(node, None)
+
         sock = None
         try:
             if generation is not None and generation.is_set():
@@ -1600,7 +1621,7 @@ class _DirectLinks:
                 self._links[node] = sock
             _serve_connection_guarded(sock, self._dispatch, self._worker, self._ray,
                                       self._admin_state, initiator=True, expected_node=node,
-                                      idle_timeout=10.0, parent_generation=generation)
+                                      idle_timeout=10.0, parent_generation=generation, ready=established)
         except (OSError, ValueError) as error:
             print(f"[ray-gw] direct dial {node!r} failed: {error!r}", file=sys.stderr, flush=True)
         finally:
@@ -1608,10 +1629,14 @@ class _DirectLinks:
                 sock.close()
             with self._lock:
                 self._links.pop(node, None)
+                pending = self._handshakes.pop(node, None)
+                if pending and not self._closed and (pending[2] is None or not pending[2].is_set()):
+                    self._start_locked(node, *pending)
 
     def close(self):
         with self._lock:
             self._closed = True
+            self._handshakes.clear()
             sockets = [sock for sock in self._links.values() if sock is not None]
         for sock in sockets:
             try:

@@ -170,6 +170,69 @@ def test_partial_handshake_times_out_and_repeated_handshake_is_not_a_second_succ
     assert sample['connections'] == 0 and sample['handshakes_ok'] == sample['handshakes_failed'] == 1
 
 
+@pytest.mark.parametrize('outcome', ['rejected', 'accepted', 'revoked', 'closed'])
+def test_direct_hint_during_handshake_cleanup(monkeypatch, outcome):
+    entered, resume, retried = threading.Event(), threading.Event(), threading.Event()
+    generation, finished = threading.Event(), threading.Event()
+    addresses = []
+
+    def connect(address, timeout):
+        addresses.append(address)
+        return socket.socket()
+
+    def serve(*args, **options):
+        if len(addresses) == 1:
+            entered.set()
+            resume.wait(3)
+            if outcome == 'accepted':
+                options['ready']()
+        else:
+            retried.set()
+
+    def hint(port):
+        address = f'127.0.0.1:{port}'.encode()
+        return b'\x05\0child' + struct.pack('<H', len(address)) + address
+
+    monkeypatch.setattr(socket, 'create_connection', connect)
+    monkeypatch.setattr(gateway, '_serve_connection_guarded', serve)
+    links = gateway._DirectLinks(gateway.ParrotDispatcher(), None, None, gateway.RayAdminState(), 1)
+    dial = links._dial
+
+    def observe(*args):
+        try:
+            dial(*args)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(links, '_dial', observe)
+    try:
+        links.hint(hint(9001), generation)
+        assert entered.wait(2)
+        for port in range(9002, 9011):
+            links.hint(hint(port), generation)
+        assert len(addresses) == 1
+        if outcome == 'revoked':
+            generation.set()
+        if outcome == 'closed':
+            shutdown = links._pool.shutdown
+            def on_shutdown(**kwargs):
+                resume.set()
+                shutdown(**kwargs)
+            monkeypatch.setattr(links._pool, 'shutdown', on_shutdown)
+            links.close()
+        resume.set()
+        assert finished.wait(2)
+        if outcome == 'rejected':
+            assert retried.wait(2)
+        else:
+            assert not links._links
+            assert not links._handshakes
+    finally:
+        resume.set()
+        links.close()
+    assert [port for _, port in addresses] == ([9001, 9010] if outcome == 'rejected' else [9001])
+
+
 def test_direct_children_are_bounded_deduplicated_and_joined(metrics):
     listener = socket.socket()
     listener.bind(('127.0.0.1',0))
