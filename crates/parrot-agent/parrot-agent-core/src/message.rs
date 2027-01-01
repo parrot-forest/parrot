@@ -22,6 +22,13 @@ pub struct MediaRef {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub checksum: Option<[u8; 32]>,
+    /// Store or producer version bound to the bytes. `None` is retained for
+    /// legacy inline values that have no external lifetime.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// UTC milliseconds after which the reference must be rejected.
+    #[serde(default)]
+    pub expires_at_ms: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,12 +80,48 @@ impl MediaRef {
             width: None,
             height: None,
             checksum: Some(checksum),
+            version: None,
+            expires_at_ms: None,
         }
+    }
+
+    pub fn is_expired(&self) -> bool {
+        self.expires_at_ms
+            .is_some_and(|deadline| deadline <= unix_time_ms())
+    }
+
+    /// Stable string metadata sent to an authenticated URI resolver. The
+    /// resolver must bind every supplied value to the returned reference.
+    pub fn authorization_metadata(&self) -> BTreeMap<String, String> {
+        let mut metadata = BTreeMap::new();
+        if let Some(version) = &self.version {
+            metadata.insert("version".into(), version.clone());
+        }
+        if let Some(size) = self.size_bytes {
+            metadata.insert("size_bytes".into(), size.to_string());
+        }
+        if let Some(checksum) = self.checksum {
+            metadata.insert("checksum_sha256".into(), hex_string(&checksum));
+        }
+        if let Some(expires_at_ms) = self.expires_at_ms {
+            metadata.insert("expires_at_ms".into(), expires_at_ms.to_string());
+        }
+        metadata
     }
 
     pub fn validate(&self, limits: MediaLimits) -> Result<(), MediaError> {
         if self.media_type.trim().is_empty() {
             return Err(MediaError::EmptyMediaType);
+        }
+        if self
+            .version
+            .as_deref()
+            .is_some_and(|version| version.trim().is_empty())
+        {
+            return Err(MediaError::InvalidMetadata);
+        }
+        if self.is_expired() {
+            return Err(MediaError::Unavailable);
         }
         if self.width.is_some() != self.height.is_some()
             || self.width == Some(0)
@@ -232,8 +275,24 @@ impl MediaStore for MemoryMediaStore {
             width: None,
             height: None,
             checksum: Some(checksum_bytes(&data)),
+            version: Some(key.clone()),
+            expires_at_ms: Some(
+                unix_time_ms()
+                    .checked_add(
+                        self.ttl
+                            .as_millis()
+                            .try_into()
+                            .map_err(|_| MediaError::InvalidMetadata)?,
+                    )
+                    .ok_or(MediaError::InvalidMetadata)?,
+            ),
         };
-        media.validate(MediaLimits::default())?;
+        // A zero TTL is a valid store policy for a write that must be
+        // immediately unavailable on read. Validate the content contract
+        // independently from the generated lifetime.
+        let mut content = media.clone();
+        content.expires_at_ms = None;
+        content.validate(MediaLimits::default())?;
         self.purge_expired();
         let mut entries = self.entries.lock().unwrap();
         let used: u64 = entries
@@ -283,6 +342,12 @@ fn checksum_bytes(data: &[u8]) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update(data);
     digest.finalize().into()
+}
+fn unix_time_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(u64::MAX)
 }
 fn hex_string(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()

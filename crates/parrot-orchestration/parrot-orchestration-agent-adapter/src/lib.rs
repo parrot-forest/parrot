@@ -1613,6 +1613,8 @@ fn to_agent_value(
                     height: metadata_u64(&v.metadata, "height")
                         .and_then(|value| u32::try_from(value).ok()),
                     checksum: metadata_checksum(&v.metadata),
+                    version: v.metadata.get("version").cloned(),
+                    expires_at_ms: metadata_u64(&v.metadata, "expires_at_ms"),
                 },
                 (Some(uri), _, None) => {
                     if let Some(authorized) = authorized_media.get(&MediaAuthorization {
@@ -1644,6 +1646,8 @@ fn to_agent_value(
                         height: metadata_u64(&v.metadata, "height")
                             .and_then(|value| u32::try_from(value).ok()),
                         checksum: None,
+                        version: v.metadata.get("version").cloned(),
+                        expires_at_ms: metadata_u64(&v.metadata, "expires_at_ms"),
                     }
                 }
                 (None, Some(bytes), None) => parrot_agent_core::MediaRef::inline(media_type, bytes),
@@ -1911,6 +1915,8 @@ mod tests {
                 width: None,
                 height: None,
                 checksum: Some([7; 32]),
+                version: None,
+                expires_at_ms: None,
             })
         }
     }

@@ -1,11 +1,12 @@
 %% Test-only bridge to Python's standard JSON parser, including on OTP24.
 -module(parrot_test_vectors).
--export([wire/0,admin/0,read/2]).
+-export([wire/0,admin/0,agent_media/0,read/2]).
 
 wire() -> read(wire,"../../protocol/vectors/wire1.json").
 admin() -> read(admin,"../../protocol/vectors/admin_v2.json").
+agent_media() -> [Document] = read(agent_media,"../../protocol/vectors/agent-media-auth-v1.json"), Document.
 
-read(Kind,Path) when Kind=:=wire; Kind=:=admin ->
+read(Kind,Path) when Kind=:=wire; Kind=:=admin; Kind=:=agent_media ->
     Python=case os:getenv("PARROT_VECTOR_PYTHON") of
         false -> os:find_executable("python3"); P -> P end,
     true=is_list(Python),

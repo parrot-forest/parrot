@@ -1,0 +1,29 @@
+{
+  "format": "parrot-agent-media-auth-v1",
+  "frozen": true,
+  "schema_version": 1,
+  "tenant_id": "tenant-a",
+  "media_ref": {
+    "source": {
+      "Reference": {
+        "namespace": "memory:tenant-a",
+        "key": "asset-42"
+      }
+    },
+    "media_type": "image/png",
+    "size_bytes": 3,
+    "duration_ms": null,
+    "width": 1,
+    "height": 1,
+    "checksum": [38, 166, 107, 6, 30, 143, 72, 243, 153, 39, 195, 18, 242, 82, 147, 149, 151, 41, 238, 233, 89, 120, 226, 137, 45, 73, 211, 81, 42, 92, 192, 146],
+    "version": "v3",
+    "expires_at_ms": 4102444800000
+  },
+  "authorization": {
+    "tenant_id": "tenant-a",
+    "version": "v3",
+    "size_bytes": "3",
+    "checksum_sha256": "26a66b061e8f48f39927c312f25293959729eee95978e2892d49d3512a5cc092",
+    "expires_at_ms": "4102444800000"
+  }
+}

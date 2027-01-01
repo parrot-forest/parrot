@@ -9,7 +9,7 @@ use parrot_agent_providers::*;
 use serde_json::Value;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -217,6 +217,126 @@ async fn uri_is_resolved_again_and_revocation_denies_dispatch() {
     );
     store.0.store(false, Ordering::SeqCst);
     reject(&server, &p, r).await;
+}
+
+type AuthorizationObservation = (
+    String,
+    String,
+    String,
+    std::collections::BTreeMap<String, String>,
+);
+
+struct RecordingUriStore {
+    resolved: MediaRef,
+    seen: Mutex<Vec<AuthorizationObservation>>,
+}
+
+#[async_trait::async_trait]
+impl MediaStore for RecordingUriStore {
+    async fn authorize_uri(
+        &self,
+        tenant: &str,
+        uri: &str,
+        media_type: &str,
+        metadata: &std::collections::BTreeMap<String, String>,
+    ) -> Result<MediaRef, MediaError> {
+        self.seen.lock().unwrap().push((
+            tenant.into(),
+            uri.into(),
+            media_type.into(),
+            metadata.clone(),
+        ));
+        Ok(self.resolved.clone())
+    }
+    async fn open(&self, _: &MediaRef) -> Result<MediaReader, MediaError> {
+        unreachable!()
+    }
+    async fn put(&self, _: &str, _: Vec<u8>) -> Result<MediaRef, MediaError> {
+        unreachable!()
+    }
+    async fn delete(&self, _: &MediaRef) -> Result<(), MediaError> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn uri_authorization_binds_version_expiry_and_digest_before_dispatch() {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut requested = inline("image/png", PNG);
+    requested.source = MediaSource::Uri {
+        value: "store:versioned".into(),
+        allowlisted: true,
+    };
+    requested.version = Some("asset-v7".into());
+    requested.expires_at_ms = Some(4_102_444_800_000);
+    let mut resolved = inline("image/png", PNG);
+    resolved.version = requested.version.clone();
+    resolved.expires_at_ms = requested.expires_at_ms;
+    let store = Arc::new(RecordingUriStore {
+        resolved,
+        seen: Mutex::new(Vec::new()),
+    });
+    let provider = provider(&server, store.clone(), Default::default());
+    let (result, body) = timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            provider.complete(request(vec![image(requested)])),
+            receive(&server, false)
+        )
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    assert_eq!(body["stream"], false);
+    assert_eq!(
+        body["messages"][0]["content"][1]["image_url"]["url"],
+        format!("data:image/png;base64,{PNG}")
+    );
+    let seen = store.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0, "a");
+    assert_eq!(seen[0].1, "store:versioned");
+    assert_eq!(seen[0].2, "image/png");
+    assert_eq!(seen[0].3.get("version"), Some(&"asset-v7".to_string()));
+    assert_eq!(
+        seen[0].3.get("size_bytes"),
+        Some(&STANDARD.decode(PNG).unwrap().len().to_string())
+    );
+    assert_eq!(
+        seen[0].3.get("expires_at_ms"),
+        Some(&"4102444800000".to_string())
+    );
+    assert_eq!(seen[0].3.get("checksum_sha256").map(String::len), Some(64));
+}
+
+#[tokio::test]
+async fn uri_authorization_rejects_version_mismatch_and_expiry_before_http() {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut resolved = inline("image/png", PNG);
+    resolved.version = Some("asset-v8".into());
+    resolved.expires_at_ms = Some(4_102_444_800_000);
+    let store = Arc::new(RecordingUriStore {
+        resolved,
+        seen: Mutex::new(Vec::new()),
+    });
+    let provider = provider(&server, store.clone(), Default::default());
+    let mut mismatch = inline("image/png", PNG);
+    mismatch.source = MediaSource::Uri {
+        value: "store:versioned".into(),
+        allowlisted: true,
+    };
+    mismatch.version = Some("asset-v7".into());
+    mismatch.expires_at_ms = Some(4_102_444_800_000);
+    reject(&server, &provider, request(vec![image(mismatch)])).await;
+    assert_eq!(store.seen.lock().unwrap().len(), 1);
+
+    let mut expired = inline("image/png", PNG);
+    expired.source = MediaSource::Uri {
+        value: "store:expired".into(),
+        allowlisted: true,
+    };
+    expired.expires_at_ms = Some(1);
+    reject(&server, &provider, request(vec![image(expired)])).await;
+    assert_eq!(store.seen.lock().unwrap().len(), 1);
 }
 #[tokio::test]
 async fn invalid_metadata_content_or_authority_never_opens_http() {

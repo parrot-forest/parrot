@@ -87,6 +87,8 @@ fn multimedia_message_checks_inline_uri_and_pixel_boundaries() {
         width: Some(10),
         height: Some(10),
         checksum: None,
+        version: None,
+        expires_at_ms: None,
     };
     let message = ChatMessage {
         role: MessageRole::User,
@@ -110,6 +112,8 @@ fn multimedia_message_checks_inline_uri_and_pixel_boundaries() {
         width: None,
         height: None,
         checksum: None,
+        version: None,
+        expires_at_ms: None,
     };
     assert_eq!(
         uri.validate(Default::default()),
@@ -123,6 +127,8 @@ fn multimedia_message_checks_inline_uri_and_pixel_boundaries() {
         width: Some(10),
         height: Some(10),
         checksum: None,
+        version: None,
+        expires_at_ms: None,
     };
     assert_eq!(
         pixels.validate(MediaLimits {
@@ -147,6 +153,8 @@ fn multimedia_message_covers_all_content_kinds() {
         width: Some(2),
         height: Some(2),
         checksum: None,
+        version: None,
+        expires_at_ms: None,
     };
     let file = MediaRef::inline("application/pdf", vec![5]);
     let message = ChatMessage {
@@ -177,6 +185,34 @@ fn multimedia_message_covers_all_content_kinds() {
         metadata: BTreeMap::new(),
     };
     assert!(message.validate(MediaLimits::default()).is_ok());
+}
+
+#[test]
+fn media_reference_authorization_metadata_binds_version_and_expiry() {
+    let mut media = MediaRef::inline("image/png", vec![1, 2, 3]);
+    media.version = Some("asset-v7".into());
+    media.expires_at_ms = Some(4_102_444_800_000);
+    let metadata = media.authorization_metadata();
+    assert_eq!(metadata.get("version"), Some(&"asset-v7".to_string()));
+    assert_eq!(metadata.get("size_bytes"), Some(&"3".to_string()));
+    assert_eq!(
+        metadata.get("expires_at_ms"),
+        Some(&"4102444800000".to_string())
+    );
+    assert_eq!(metadata.get("checksum_sha256").map(String::len), Some(64));
+    assert!(media.validate(Default::default()).is_ok());
+
+    media.version = Some(" ".into());
+    assert_eq!(
+        media.validate(Default::default()),
+        Err(MediaError::InvalidMetadata)
+    );
+    media.version = Some("asset-v7".into());
+    media.expires_at_ms = Some(1);
+    assert_eq!(
+        media.validate(Default::default()),
+        Err(MediaError::Unavailable)
+    );
 }
 
 #[test]
@@ -263,6 +299,11 @@ async fn tenant_media_quota_integrity_and_expiry() {
     let a = root.scoped("a", 3, Duration::from_secs(60));
     let b = root.scoped("b", 3, Duration::ZERO);
     let m = a.put("image/png", vec![1, 2, 3]).await.unwrap();
+    assert!(m
+        .version
+        .as_deref()
+        .is_some_and(|version| !version.is_empty()));
+    assert!(m.expires_at_ms.is_some());
     assert_eq!(b.open(&m).await.unwrap_err(), MediaError::Unavailable);
     assert!(b.delete(&m).await.is_err());
     let mut tampered = m.clone();

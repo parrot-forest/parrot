@@ -56,6 +56,8 @@ impl MediaStore for DelayedMedia {
             width: None,
             height: None,
             checksum: None,
+            version: None,
+            expires_at_ms: None,
         })
     }
 }

@@ -10,7 +10,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.9, which remains supported by the repo tools.
+    tomllib = None
 
 ROOT = Path(__file__).resolve().parents[1]
 REVISION = "f2815f959ed0331ccb44b2fc1e28fc2161d0f32b"
@@ -35,8 +38,28 @@ def snapshot(folder, history=None):
 
 
 def packages(lock):
+    if tomllib is not None:
+        records = tomllib.loads(lock.read_text())["package"]
+    else:
+        # Cargo.lock package records use simple quoted scalar fields.  Keep the
+        # fallback deliberately narrow so it cannot become a second TOML parser.
+        records = []
+        current = None
+        for line in lock.read_text().splitlines() + ["[[reset]]"]:
+            if line == "[[package]]":
+                if current is not None:
+                    records.append(current)
+                current = {}
+                continue
+            if current is None or " = " not in line:
+                continue
+            key, value = line.strip().split(" = ", 1)
+            if key in {"name", "version", "source", "checksum"} and value.startswith('"') and value.endswith('"'):
+                current[key] = value[1:-1]
+        if current is not None:
+            records.append(current)
     return {(p["name"], p["version"], p["source"], p["checksum"])
-            for p in tomllib.loads(lock.read_text())["package"] if "source" in p}
+            for p in records if "source" in p}
 
 
 def verify(work, history, release):

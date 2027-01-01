@@ -46,10 +46,14 @@ def unhex(value, name):
 
 
 def load(kind, path):
-    require(kind in ('wire', 'admin'), 'unknown fixture kind')
+    require(kind in ('wire', 'admin', 'agent_media'), 'unknown fixture kind')
     value = json.loads(Path(path).read_text(encoding='utf-8'), object_pairs_hook=unique_object,
                        parse_constant=invalid_constant)
     require(isinstance(value, dict), 'fixture must be an object')
+    if kind == 'agent_media':
+        require(value.get('format') == 'parrot-agent-media-auth-v1', 'wrong media fixture format')
+        require(value.get('frozen') is True and value.get('schema_version') == 1, 'media fixture is not frozen v1')
+        return [value]
     require(value.get('format') == ('parrot-wire-1.0' if kind == 'wire' else 'parrot-admin-v2'), 'wrong fixture format')
     require(value.get('frozen') is True, 'fixture must be frozen')
     rows = value.get('vectors')
@@ -81,6 +85,12 @@ def load(kind, path):
 
 def external_term(value):
     """The data-only ETF subset: binary keys/values, unsigned integers, lists, maps."""
+    if type(value) is bool:
+        atom = b'true' if value else b'false'
+        return b'w' + bytes([len(atom)]) + atom
+    if value is None:
+        atom = b'null'
+        return b'w' + bytes([len(atom)]) + atom
     if isinstance(value, str):
         value = value.encode('utf-8', errors='strict')
     if isinstance(value, bytes):
@@ -101,7 +111,7 @@ def external_term(value):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('kind', choices=['wire', 'admin'])
+    parser.add_argument('kind', choices=['wire', 'admin', 'agent_media'])
     parser.add_argument('path', type=Path)
     options = parser.parse_args()
     try:

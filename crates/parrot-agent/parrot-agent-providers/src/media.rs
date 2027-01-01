@@ -103,14 +103,17 @@ impl NativeMedia {
         input.validate(self.limits).map_err(|_| invalid())?;
         let resolved;
         let source = if let MediaSource::Uri { value, .. } = &input.source {
+            let requested_metadata = input.authorization_metadata();
             resolved = self
                 .store
-                .authorize_uri(&self.tenant, value, &input.media_type, &Default::default())
+                .authorize_uri(&self.tenant, value, &input.media_type, &requested_metadata)
                 .await
                 .map_err(|_| invalid())?;
             if resolved.media_type != input.media_type
                 || resolved.size_bytes != input.size_bytes
                 || resolved.checksum != input.checksum
+                || (input.version.is_some() && resolved.version != input.version)
+                || (input.expires_at_ms.is_some() && resolved.expires_at_ms != input.expires_at_ms)
             {
                 return Err(invalid());
             }

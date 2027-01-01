@@ -79,7 +79,7 @@ SHELL := /bin/bash -eu -o pipefail
 .PHONY: help build build-all build-ts build-cpp build-jvm build-python \
         test test-fast test-full test-stress test-polyglot test-full-polyglot test-lab \
         lint fmt clippy bench matrix clean distclean \
-        ts py jvm erl cpp check-ts check-py check-jvm check-erl check-cpp test-jvm-gateway \
+        ts py jvm erl cpp test-agent-media-tcp test-historical-wire check-ts check-py check-jvm check-erl check-cpp test-jvm-gateway \
         build-release-bins twin-app build-probe probe obs-up obs-down
 
 # ── 帮助 ──────────────────────────────────────────────────────────────────
@@ -542,7 +542,14 @@ py: build-python
 
 jvm: build-jvm
 
-ERL_RUN := erl -noshell -pa . -eval '{ok,parrot_test_vectors}=c:c(parrot_test_vectors), {ok,parrot_trace}=c:c(parrot_trace), {ok,parrot_beam_snapshot}=c:c(parrot_beam_snapshot), {ok,parrot_beam_guest}=c:c(parrot_beam_guest), {ok,parrot_beam_host}=c:c(parrot_beam_host), {ok,parrot_component_runtime}=c:c(parrot_component_runtime), {ok,parrot_gw}=c:c(parrot_gw), {ok,parrot_partition}=c:c(parrot_partition), {ok,test_wire}=c:c(test_wire), {ok,test_admin_v2}=c:c(test_admin_v2), {ok,test_measured}=c:c(test_measured), {ok,test_partition_layout}=c:c(test_partition_layout), ok=test_wire:run(), ok=test_admin_v2:run(), ok=test_measured:run(), ok=test_partition_layout:run(), {ok,test_component_routes}=c:c(test_component_routes), ok=test_component_routes:run(), {ok,test_endpoints}=c:c(test_endpoints), ok=test_endpoints:run(), halt().'
+test-agent-media-tcp: ## Rust Agent Wire 与 Python/JVM/BEAM MediaRef TCP 端到端门禁
+	$(CARGO) test --locked -p parrot-agent-wire --test interop -- --nocapture
+
+test-historical-wire: ## 固定旧 Wire v1 对端的 debug/release 双方向 TCP 矩阵
+	python3 -B scripts/check_historical_wire.py
+	python3 -B scripts/check_historical_wire.py --release
+
+ERL_RUN := erl -noshell -pa . -eval '{ok,parrot_test_vectors}=c:c(parrot_test_vectors), {ok,parrot_trace}=c:c(parrot_trace), {ok,parrot_beam_snapshot}=c:c(parrot_beam_snapshot), {ok,parrot_beam_guest}=c:c(parrot_beam_guest), {ok,parrot_beam_host}=c:c(parrot_beam_host), {ok,parrot_component_runtime}=c:c(parrot_component_runtime), {ok,parrot_gw}=c:c(parrot_gw), {ok,parrot_partition}=c:c(parrot_partition), {ok,parrot_agent_media}=c:c(parrot_agent_media), {ok,test_agent_media}=c:c(test_agent_media), {ok,test_wire}=c:c(test_wire), {ok,test_admin_v2}=c:c(test_admin_v2), {ok,test_measured}=c:c(test_measured), {ok,test_partition_layout}=c:c(test_partition_layout), ok=test_wire:run(), ok=test_admin_v2:run(), ok=test_measured:run(), ok=test_partition_layout:run(), ok=test_agent_media:run(), {ok,test_component_routes}=c:c(test_component_routes), ok=test_component_routes:run(), {ok,test_endpoints}=c:c(test_endpoints), ok=test_endpoints:run(), halt().'
 
 ERL_VECTOR_RUN := python3 scripts/tests/test_protocol_vectors.py
 
