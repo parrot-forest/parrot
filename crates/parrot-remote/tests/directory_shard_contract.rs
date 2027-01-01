@@ -13,6 +13,18 @@ fn directory() -> DirectoryShards {
     }
     d
 }
+
+#[test]
+fn directory_ring_virtual_node_budget_is_configurable() {
+    let clock = Arc::new(ManualClock::new());
+    let directory = DirectoryShards::try_new_with_vnodes(3, clock, 11).unwrap();
+    assert_eq!(directory.vnodes_per_shard(), 11);
+    assert!(directory.route("node-1").is_some());
+
+    let compact =
+        DirectoryShards::new_compact_with_vnodes(3, Arc::new(ManualClock::new()), 5).unwrap();
+    assert_eq!(compact.vnodes_per_shard(), 5);
+}
 fn node_on(d: &DirectoryShards, shard: &str) -> String {
     (0..10_000)
         .map(|n| format!("node-{n}"))

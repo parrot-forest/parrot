@@ -316,6 +316,7 @@ pub struct DirectoryShards<N = HashMap<String, DirEntry>> {
     /// shard id → 本地嵌入副本；new 创建单副本组，网络复制宿主尚未接线。
     pub shards: HashMap<String, DirectoryReplica<N>>,
     ring: crate::sharding::HashRing,
+    vnodes_per_shard: usize,
     // Keep the configured participants even if a public test/embedded replica
     // is temporarily absent. Iterating only the live map would hide lost shards.
     shard_ids: Vec<String>,
@@ -387,6 +388,28 @@ impl DirectoryShards {
         Self::with_nodes(shard_count, clock)
     }
 
+    /// N 个 shard with an explicit virtual-node budget for the routing ring.
+    ///
+    /// The value is part of the placement contract. Persist it with the
+    /// directory topology and use a coordinated migration before changing it.
+    pub fn new_with_vnodes(
+        shard_count: usize,
+        clock: std::sync::Arc<dyn Clock>,
+        vnodes_per_shard: usize,
+    ) -> Self {
+        Self::try_new_with_vnodes(shard_count, clock, vnodes_per_shard)
+            .expect("invalid directory shard routing configuration")
+    }
+
+    /// Fallible form of [`Self::new_with_vnodes`].
+    pub fn try_new_with_vnodes(
+        shard_count: usize,
+        clock: std::sync::Arc<dyn Clock>,
+        vnodes_per_shard: usize,
+    ) -> Result<Self, crate::sharding::HashRingError> {
+        Self::try_with_nodes(shard_count, clock, vnodes_per_shard)
+    }
+
     /// Create shards with packed node registrations and the same Raft and query semantics.
     pub fn new_compact(
         shard_count: usize,
@@ -394,10 +417,28 @@ impl DirectoryShards {
     ) -> DirectoryShards<CompactNodes> {
         DirectoryShards::with_nodes(shard_count, clock)
     }
+
+    /// Compact-node directory shards with an explicit virtual-node budget.
+    pub fn new_compact_with_vnodes(
+        shard_count: usize,
+        clock: std::sync::Arc<dyn Clock>,
+        vnodes_per_shard: usize,
+    ) -> Result<DirectoryShards<CompactNodes>, crate::sharding::HashRingError> {
+        DirectoryShards::<CompactNodes>::try_with_nodes(shard_count, clock, vnodes_per_shard)
+    }
 }
 #[allow(private_bounds)]
 impl<N: Nodes> DirectoryShards<N> {
     fn with_nodes(shard_count: usize, clock: std::sync::Arc<dyn Clock>) -> Self {
+        Self::try_with_nodes(shard_count, clock, 256)
+            .expect("invalid directory shard routing configuration")
+    }
+
+    fn try_with_nodes(
+        shard_count: usize,
+        clock: std::sync::Arc<dyn Clock>,
+        vnodes_per_shard: usize,
+    ) -> Result<Self, crate::sharding::HashRingError> {
         let ids: Vec<String> = (0..shard_count).map(|i| format!("dir-s{i}")).collect();
         let mut shards = HashMap::new();
         for id in &ids {
@@ -406,12 +447,18 @@ impl<N: Nodes> DirectoryShards<N> {
                 DirectoryReplica::with_nodes(id.clone(), vec![], clock.clone()),
             );
         }
-        Self {
+        Ok(Self {
             shards,
-            ring: crate::sharding::HashRing::new(&ids, 256),
+            ring: crate::sharding::HashRing::try_new(&ids, vnodes_per_shard)?,
             shard_ids: ids,
             identity: std::sync::Arc::new(()),
-        }
+            vnodes_per_shard,
+        })
+    }
+
+    /// The configured virtual-node count used by this directory ring.
+    pub fn vnodes_per_shard(&self) -> usize {
+        self.vnodes_per_shard
     }
 
     /// key → 目标 shard id（读写同环）。

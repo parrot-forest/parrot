@@ -11,6 +11,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
+const DEFAULT_VNODES_PER_NODE: usize = 256;
+
 /// 一致性哈希环：虚节点 256/node（防雪崩——DEV_04 §2.1）。
 pub struct HashRing {
     nodes: Vec<String>,
@@ -106,6 +108,14 @@ impl HashRing {
         self.nodes.clone()
     }
 
+    /// Number of virtual nodes currently allocated across all members.
+    ///
+    /// This is an observation hook for capacity checks and tests. It does not
+    /// expose the ring's hash positions as a stable wire contract.
+    pub fn virtual_node_count(&self) -> usize {
+        self.vnodes.len()
+    }
+
     /// Returns whether this identity participates in the current placement.
     pub fn contains(&self, node: &str) -> bool {
         self.nodes
@@ -171,6 +181,7 @@ struct EntityRecord {
 
 struct CoordinatorState {
     ring: HashRing,
+    vnodes_per_node: usize,
     entities: HashMap<String, EntityRecord>,
 }
 
@@ -185,22 +196,47 @@ impl ShardCoordinator {
     }
 
     pub fn try_new(nodes: &[String]) -> Result<Self, HashRingError> {
+        Self::try_new_with_vnodes(nodes, DEFAULT_VNODES_PER_NODE)
+    }
+
+    /// Construct a coordinator with an explicit virtual-node budget.
+    ///
+    /// All subsequent rebalances retain this value, so changing placement
+    /// cannot silently change the hash contract. Use a coordinated drain and
+    /// reinstall when changing the value for an existing family.
+    pub fn new_with_vnodes(nodes: &[String], vnodes_per_node: usize) -> Self {
+        Self::try_new_with_vnodes(nodes, vnodes_per_node)
+            .expect("invalid shard coordinator configuration")
+    }
+
+    /// Fallible form of [`Self::new_with_vnodes`].
+    pub fn try_new_with_vnodes(
+        nodes: &[String],
+        vnodes_per_node: usize,
+    ) -> Result<Self, HashRingError> {
         Ok(Self {
             state: RwLock::new(CoordinatorState {
-                ring: HashRing::try_new(nodes, 256)?,
+                ring: HashRing::try_new(nodes, vnodes_per_node)?,
+                vnodes_per_node,
                 entities: HashMap::new(),
             }),
         })
+    }
+
+    /// The configured virtual-node count used for initial placement and
+    /// every future rebalance.
+    pub fn vnodes_per_node(&self) -> usize {
+        self.state.read().unwrap().vnodes_per_node
     }
 
     /// Atomically replace placement and return all pending retirements in key
     /// order. Invalid membership leaves the previous state intact. A draining
     /// generation cannot become active again if membership later returns.
     pub fn rebalance(&self, alive: &[String]) -> Result<Vec<ShardMigration>, HashRingError> {
-        let replacement = HashRing::try_new(alive, 256)?;
         let mut state = self.state.write().unwrap();
+        let replacement = HashRing::try_new(alive, state.vnodes_per_node)?;
         state.ring = replacement;
-        let CoordinatorState { ring, entities } = &mut *state;
+        let CoordinatorState { ring, entities, .. } = &mut *state;
         let mut moves = Vec::new();
         for (key, record) in entities.iter_mut() {
             if record.status == EntityStatus::Passivated {

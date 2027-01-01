@@ -410,6 +410,18 @@ fn ring_rejects_invalid_configuration_and_unrepresentable_capacity() {
 }
 
 #[test]
+fn custom_virtual_node_budget_is_retained_across_rebalance() {
+    let coordinator = ShardCoordinator::new_with_vnodes(&nodes(), 7);
+    assert_eq!(coordinator.vnodes_per_node(), 7);
+    assert!(coordinator.route("key").is_some());
+    coordinator.rebalance(&["a".into(), "b".into()]).unwrap();
+    assert_eq!(coordinator.vnodes_per_node(), 7);
+
+    let ring = HashRing::try_new(&nodes(), 7).unwrap();
+    assert_eq!(ring.virtual_node_count(), 21);
+}
+
+#[test]
 fn concurrent_reservations_admit_exactly_one_generation() {
     let coordinator = std::sync::Arc::new(ShardCoordinator::new(&["a".into()]));
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(16));
