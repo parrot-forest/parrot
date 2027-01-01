@@ -500,6 +500,48 @@ mod tests {
     }
 
     #[test]
+    fn shared_partition_algorithm_fixture_matches_rust_contract() {
+        for line in
+            include_str!("../../../../protocol/vectors/partition-layout-algorithms-v1.tsv").lines()
+        {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let fields: Vec<_> = line.split('\t').collect();
+            assert_eq!(fields.len(), 11, "malformed algorithm vector: {line}");
+            let layout = PartitionLayout {
+                layout_id: fields[3].to_owned(),
+                revision: fields[4].parse().unwrap(),
+                mode: PartitionMode::Partitioned,
+                partition_count: fields[5].parse().unwrap(),
+                hash_algorithm: match fields[1] {
+                    "fnv1a-split-mix64" => PartitionHashAlgorithm::Fnv1aSplitMix64,
+                    other => panic!("unknown partition hash algorithm {other}"),
+                },
+                hash_seed: fields[6].parse().unwrap(),
+                key_codec: match fields[7] {
+                    "utf8" => PartitionKeyCodec::Utf8,
+                    "length-prefixed" => PartitionKeyCodec::LengthPrefixed,
+                    other => panic!("unknown codec {other}"),
+                },
+                authority_group_map: Vec::new(),
+            };
+            assert_eq!(
+                layout.partition_for(fields[8]).unwrap(),
+                fields[9].parse::<usize>().unwrap(),
+                "{}",
+                fields[0]
+            );
+            assert_eq!(
+                layout.routing_key(fields[8]).unwrap(),
+                fields[10],
+                "{}",
+                fields[0]
+            );
+        }
+    }
+
+    #[test]
     fn malformed_layout_is_rejected_without_partial_state() {
         let mut layout = PartitionLayout::partitioned("orders", 4);
         layout.authority_group_map = vec!["directory".into()];

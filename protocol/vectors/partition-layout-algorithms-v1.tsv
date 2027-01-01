@@ -1,0 +1,7 @@
+# name	algorithm	mode	layout_id	revision	partition_count	hash_seed	key_codec	key	partition	routing_key
+fnv-utf8-customer	fnv1a-split-mix64	partitioned	orders	7	32	42	utf8	customer-1	27	orders@7:00000027
+fnv-utf8-device	fnv1a-split-mix64	partitioned	orders	7	32	42	utf8	sensor-42	4	orders@7:00000004
+fnv-utf8-accent	fnv1a-split-mix64	partitioned	orders	7	32	42	utf8	cafe	25	orders@7:00000025
+fnv-lp-customer	fnv1a-split-mix64	partitioned	orders	7	32	42	length-prefixed	customer-1	16	orders@7:00000016
+fnv-lp-device	fnv1a-split-mix64	partitioned	orders	7	32	42	length-prefixed	sensor-42	1	orders@7:00000001
+fnv-lp-accent	fnv1a-split-mix64	partitioned	orders	7	32	42	length-prefixed	cafe	10	orders@7:00000010
