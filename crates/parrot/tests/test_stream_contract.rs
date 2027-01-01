@@ -526,9 +526,9 @@ enum Backend {
 }
 impl Backend {
     async fn new(index: usize, limit: usize) -> Self {
-        Self::with_thread_budget(index, limit, Duration::from_secs(2)).await
+        Self::with_shutdown_budget(index, limit, Duration::from_secs(2)).await
     }
-    async fn with_thread_budget(index: usize, limit: usize, shutdown_timeout: Duration) -> Self {
+    async fn with_shutdown_budget(index: usize, limit: usize, shutdown_timeout: Duration) -> Self {
         if index == 0 {
             Self::Actix(Box::new(
                 parrot::actix::ActixActorSystem::with_settings(
@@ -538,7 +538,7 @@ impl Backend {
                         load_balancing: Default::default(),
                         mailbox_capacity: 2,
                         ask_timeout: Duration::from_millis(100),
-                        shutdown_timeout: Duration::from_millis(100),
+                        shutdown_timeout,
                     },
                 )
                 .await
@@ -1076,7 +1076,7 @@ impl Backend {
 #[actix::test]
 async fn slow_stream_disposal_retains_registration_past_stop_timeout() {
     for mode in 0..4 {
-        let backend = Backend::with_thread_budget(mode, 1, Duration::from_millis(100)).await;
+        let backend = Backend::with_shutdown_budget(mode, 1, Duration::from_millis(100)).await;
         let (mut data, mut events) = Data::new();
         let gate = Arc::new(DropGate::default());
         let release = ReleaseOnDrop(gate.clone());

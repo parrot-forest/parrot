@@ -103,6 +103,13 @@ impl Scope {
         owned: &mut OwnedReferences,
         actor: BoxedActorRef,
     ) -> Result<(), DeployError> {
+        if let Err(error) = self.bind(owned, actor) {
+            return Err(self.rollback(std::mem::take(owned), error).await);
+        }
+        Ok(())
+    }
+
+    fn bind(&self, owned: &mut OwnedReferences, actor: BoxedActorRef) -> Result<(), DeployError> {
         let index = owned.len();
         let result = self.ingress.as_ref().map_or(Ok(()), |roots| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -114,19 +121,32 @@ impl Scope {
             })
         });
         owned.push(actor);
-        if let Err(reason) = result {
-            let error =
-                DeployError::Engine(format!("bind ingress {}: {reason}", self.paths[index]));
-            return Err(self.rollback(std::mem::take(owned), error).await);
-        }
-        Ok(())
+        result.map_err(|reason| {
+            DeployError::Engine(format!("bind ingress {}: {reason}", self.paths[index]))
+        })
     }
     #[cfg(any(feature = "wasm", feature = "dylib"))]
-    pub(super) async fn confirm_guest_start(
+    pub(super) async fn record_guest(
         &self,
         owned: &mut OwnedReferences,
-        initialized: Result<(), DeployError>,
+        actor: BoxedActorRef,
+        mut startup: tokio::sync::oneshot::Receiver<Result<(), DeployError>>,
+        kind: &str,
     ) -> Result<(), DeployError> {
+        if let Err(bind_error) = self.bind(owned, actor) {
+            // A fast failing guest can send its diagnostic and retire before
+            // adoption. Never wait on a guest whose ingress could not bind.
+            let error = match startup.try_recv() {
+                Ok(Err(error)) => error,
+                _ => bind_error,
+            };
+            return Err(self.rollback(std::mem::take(owned), error).await);
+        }
+        let initialized = startup.await.unwrap_or_else(|_| {
+            Err(DeployError::Engine(format!(
+                "{kind} initializer retired before startup acknowledgement"
+            )))
+        });
         let result = match (initialized, &self.ingress) {
             (Ok(()), Some(roots)) => roots
                 .wait_member_started(owned.len() - 1)
@@ -213,6 +233,64 @@ async fn stop(actor: &dyn ActorRef) -> Outcome {
         }
     }
 }
+
+#[cfg(all(test, any(feature = "wasm", feature = "dylib")))]
+#[tokio::test]
+async fn retired_guest_preserves_initialization_error_before_ingress_binding() {
+    use parrot::thread::{context::ThreadContext, system::ThreadActorSystem};
+    use parrot_api::actor::{Actor, ActorState, EmptyConfig};
+    use std::sync::atomic::AtomicBool;
+
+    struct Guest;
+    impl Actor for Guest {
+        type Config = EmptyConfig;
+        type Context = ThreadContext<Self>;
+
+        fn state(&self) -> ActorState {
+            ActorState::Running
+        }
+
+        fn receive_message<'a>(
+            &'a mut self,
+            msg: BoxedMessage,
+            _: &'a mut Self::Context,
+        ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
+            Box::pin(async move { Ok(msg) })
+        }
+    }
+
+    let engine = ThreadActorSystem::shared(Default::default());
+    let registry = Registry::new(engine.runtime_handle().clone());
+    let paths = ["/user/early-retirement".to_owned()];
+    let mut scope = registry.reserve(&paths).unwrap();
+    scope.ingress = Some(
+        engine
+            .reserve_inbound_roots(&paths, Arc::new(AtomicBool::new(true)))
+            .unwrap(),
+    );
+    let actor = engine
+        .spawn_at(Guest, &paths[0], None, Default::default())
+        .await
+        .unwrap();
+    let (send, receipt) = tokio::sync::oneshot::channel();
+    send.send(Err(DeployError::Engine("guest init failed".into())))
+        .unwrap();
+    actor.stop().await.unwrap();
+    let mut owned = OwnedReferences::default();
+    let error = scope
+        .record_guest(&mut owned, Box::new(actor), receipt, "test")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, DeployError::Engine(ref reason) if reason == "guest init failed"),
+        "{error}"
+    );
+    assert_eq!(owned.len(), 0);
+    assert!(registry.pending().is_empty());
+    assert!(engine.get_actor_ref(&paths[0]).is_none());
+    engine.shutdown_internal().await.unwrap();
+}
+
 struct State {
     done: bool,
     error: String,

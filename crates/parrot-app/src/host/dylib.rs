@@ -495,13 +495,9 @@ impl DylibHost {
             .await;
             match result {
                 Ok((actor, started)) => {
-                    cleanup.record(&mut owned, actor).await?;
-                    let result = started.await.unwrap_or_else(|_| {
-                        Err(DeployError::Engine(
-                            "native initializer retired before startup acknowledgement".into(),
-                        ))
-                    });
-                    cleanup.confirm_guest_start(&mut owned, result).await?;
+                    cleanup
+                        .record_guest(&mut owned, actor, started, "native")
+                        .await?;
                 }
                 Err(error) => return Err(cleanup.rollback(owned, error).await),
             }

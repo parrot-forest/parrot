@@ -479,7 +479,9 @@ async fn unbound_context_rejection_retires_inputs_without_unwinding() {
 async fn child_deadline_returns_without_releasing_pending_input_ownership() {
     let system =
         parrot::thread::ThreadActorSystem::shared(parrot::thread::ThreadActorSystemConfig {
-            shutdown_timeout: std::time::Duration::from_millis(40),
+            // The same deadline governs parent creation. Keep the child
+            // blocked by the gate until the deadline error is observed.
+            shutdown_timeout: std::time::Duration::from_millis(500),
             ..Default::default()
         });
     let parent = system
