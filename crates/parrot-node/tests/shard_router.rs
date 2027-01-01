@@ -161,8 +161,11 @@ async fn shard_worker() {
     let node = RunningNode::start(&settings).await.unwrap();
     let events = new_events();
     let config = ShardConfig::new("process", members.clone(), "router-process", authorities);
+    let shared = std::env::var("SHARD_WORKER_MEMORY").as_deref() == Ok("partition");
     #[cfg(feature = "postgres")]
-    let router = if std::env::var_os("SHARD_WORKER_MEMORY").is_some() {
+    let router = if shared {
+        shared_router(&node, config).await
+    } else if std::env::var_os("SHARD_WORKER_MEMORY").is_some() {
         if std::env::var_os("SHARD_WORKER_PG_INPUT").is_some() {
             let socket = std::env::var("PARROT_GATE_TEST_SOCKET").expect("isolated gate fixture");
             let pool = sqlx::PgPool::connect_with(
@@ -239,7 +242,9 @@ async fn shard_worker() {
         node.install_shards(config, factory(&events)).await.unwrap()
     };
     #[cfg(not(feature = "postgres"))]
-    let router = if std::env::var_os("SHARD_WORKER_MEMORY").is_some() {
+    let router = if shared {
+        shared_router(&node, config).await
+    } else if std::env::var_os("SHARD_WORKER_MEMORY").is_some() {
         if let Some(root) = std::env::var_os("SHARD_WORKER_INPUT_ROOT") {
             node.install_memory_shards_with_input_store(
                 config,
@@ -343,6 +348,22 @@ async fn process_with_authorities(
 ) -> Process {
     worker(config, members, authorities, postgres, None).await
 }
+async fn shared_router(node: &RunningNode, config: ShardConfig) -> ShardRouter {
+    use parrot_node::sharding::PartitionMemberFactory;
+    node.install_managed_partitions(
+        config,
+        PartitionLayout::partitioned("shared", 1),
+        PartitionMemberFactory::Memory(Arc::new(|member| {
+            Ok(Box::new(concurrency::MemberCounter(member.generation)))
+        })),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+    )
+    .await
+    .unwrap()
+}
+
 async fn memory_process(
     config: &std::path::Path,
     members: &[NodeAddr],
@@ -387,7 +408,7 @@ async fn postgres_managed_memory_process(
         std::slice::from_ref(authority),
         true,
         None,
-        true,
+        Some("1"),
         None,
         Some(gate_version),
     )
@@ -436,7 +457,7 @@ async fn worker_with_mode_and_input(
         authorities,
         postgres,
         swim_seed,
-        memory,
+        memory.then_some("1"),
         input_root,
         None,
     )
@@ -449,7 +470,7 @@ async fn worker_with_mode_and_input_and_pg(
     authorities: &[NodeAddr],
     postgres: bool,
     swim_seed: Option<&NodeAddr>,
-    memory: bool,
+    memory: Option<&str>,
     input_root: Option<&std::path::Path>,
     #[cfg(feature = "postgres")] pg_input_gate_version: Option<i64>,
     #[cfg(not(feature = "postgres"))] _pg_input_gate_version: Option<i64>,
@@ -472,8 +493,8 @@ async fn worker_with_mode_and_input_and_pg(
     if postgres {
         cmd.env("SHARD_TEST_FENCE", "1");
     }
-    if memory {
-        cmd.env("SHARD_WORKER_MEMORY", "1");
+    if let Some(mode) = memory {
+        cmd.env("SHARD_WORKER_MEMORY", mode);
     }
     if let Some(input_root) = input_root {
         cmd.env("SHARD_WORKER_INPUT_ROOT", input_root);
@@ -581,10 +602,15 @@ async fn mtls_processes_route_both_ways_handoff_state_and_refuse_crash_takeover(
 async fn mtls_processes_managed_memory_entity_single_activation_and_handoff() {
     process_contract(Scenario::Memory).await;
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mtls_processes_share_one_partition_and_reverse_handoff() {
+    process_contract(Scenario::Shared).await;
+}
 #[derive(Clone, Copy)]
 enum Scenario {
     Graceful,
     Memory,
+    Shared,
     #[cfg(feature = "postgres")]
     FenceOrder,
     #[cfg(feature = "postgres")]
@@ -610,7 +636,10 @@ async fn process_contract(scenario: Scenario) {
         "router-dir.test",
         "router-client.test",
     ];
-    let postgres = !matches!(scenario, Scenario::Graceful | Scenario::Memory);
+    let postgres = !matches!(
+        scenario,
+        Scenario::Graceful | Scenario::Memory | Scenario::Shared
+    );
     #[cfg(feature = "postgres")]
     let third = matches!(
         scenario,
@@ -722,6 +751,66 @@ async fn process_contract(scenario: Scenario) {
             matches!(scenario, Scenario::SuccessorLoss),
         )
         .await;
+        remote.shutdown().await.unwrap();
+        directory.close().await.unwrap();
+        return;
+    }
+    if matches!(scenario, Scenario::Shared) {
+        let mut children = Vec::new();
+        for i in 0..2 {
+            drop(sockets[i].take());
+            children.push(
+                worker_with_mode_and_input_and_pg(
+                    &configs[i],
+                    &members,
+                    std::slice::from_ref(&peer),
+                    false,
+                    None,
+                    Some("partition"),
+                    None,
+                    None,
+                )
+                .await,
+            );
+        }
+        for member in &members {
+            remote.connect(member).await.unwrap();
+        }
+        let resource = "/shards/process/partitions/0";
+        let mut previous = 0;
+        for i in [0, 1, 0] {
+            let (current, other) = (names[i], names[1 - i]);
+            control(&remote, other, "members", current).await;
+            control(&remote, current, "members", current).await;
+            let stale = remote
+                .remote_ref(&format!("parrot://{other}/_shards/process/a"))
+                .unwrap();
+            let result = stale
+                .send_with_timeout(Box::new(NGetTotal), Some(WAIT))
+                .await;
+            assert!(matches!(result,Err(e) if e.to_string().contains("stale shard destination")));
+            let a = remote
+                .remote_ref(&format!("parrot://{other}/shards/process/a"))
+                .unwrap();
+            let b = remote
+                .remote_ref(&format!("parrot://{current}/shards/process/b"))
+                .unwrap();
+            let (left, right) = tokio::join!(generation(&a), generation(&b));
+            assert_eq!(left, right);
+            assert!(left > previous);
+            previous = left;
+            let held = owner(&authority, resource).await.unwrap();
+            assert_eq!(held.holder.as_deref(), Some(current));
+            assert_eq!(held.generation, left);
+            control(&remote, current, "passivate", "a").await;
+            assert_eq!(owner(&authority, resource).await.unwrap(), held);
+            assert_eq!(generation(&a).await, left);
+        }
+        for (child, name) in children.into_iter().zip(names) {
+            control(&remote, name, "close", "").await;
+            finish(child, false).await;
+        }
+        assert!(owner(&authority, resource).await.unwrap().holder.is_none());
         remote.shutdown().await.unwrap();
         directory.close().await.unwrap();
         return;
