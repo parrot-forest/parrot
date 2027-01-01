@@ -440,6 +440,10 @@ impl<N: Nodes> DirectoryShards<N> {
         vnodes_per_shard: usize,
     ) -> Result<Self, crate::sharding::HashRingError> {
         let ids: Vec<String> = (0..shard_count).map(|i| format!("dir-s{i}")).collect();
+        // Validate the complete placement contract before allocating any
+        // embedded Raft replicas. Invalid budgets must have no allocation
+        // side effects in the host constructor.
+        let ring = crate::sharding::HashRing::try_new(&ids, vnodes_per_shard)?;
         let mut shards = HashMap::new();
         for id in &ids {
             shards.insert(
@@ -449,7 +453,7 @@ impl<N: Nodes> DirectoryShards<N> {
         }
         Ok(Self {
             shards,
-            ring: crate::sharding::HashRing::try_new(&ids, vnodes_per_shard)?,
+            ring,
             shard_ids: ids,
             identity: std::sync::Arc::new(()),
             vnodes_per_shard,

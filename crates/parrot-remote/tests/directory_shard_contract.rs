@@ -25,6 +25,16 @@ fn directory_ring_virtual_node_budget_is_configurable() {
         DirectoryShards::new_compact_with_vnodes(3, Arc::new(ManualClock::new()), 5).unwrap();
     assert_eq!(compact.vnodes_per_shard(), 5);
 }
+
+#[test]
+fn directory_ring_rejects_zero_virtual_nodes_before_installing_replicas() {
+    let result = DirectoryShards::try_new_with_vnodes(2, Arc::new(ManualClock::new()), 0);
+    assert!(matches!(
+        result,
+        Err(parrot_remote::sharding::HashRingError::ZeroVirtualNodes)
+    ));
+}
+
 fn node_on(d: &DirectoryShards, shard: &str) -> String {
     (0..10_000)
         .map(|n| format!("node-{n}"))
