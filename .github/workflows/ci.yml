@@ -2002,6 +2002,12 @@ jobs:
     name: Test (debug)
     runs-on: macos-15
     timeout-minutes: 60
+    # Hundreds of test executables share this runner with the gateway builds.
+    # Keep debug assertions and overflow checks, without per-target DWARF.
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
