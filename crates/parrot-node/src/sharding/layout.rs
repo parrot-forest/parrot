@@ -4,9 +4,13 @@
 //! each key to a stable logical partition before selecting a physical member.
 //! Layouts are immutable after installation and changes require migration.
 
-use super::{error, segment, ActorResult};
+use super::{error, segment, ActorResult, ShardConfig};
+use parrot_remote::roles::directory::{
+    network::DirectoryHandle, DirectoryCapacity, DirectoryReserve,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -161,6 +165,89 @@ impl PartitionLayout {
             return Err(error("shard partition is outside layout"));
         }
         Ok(self.authority_group_map.get(partition).map(String::as_str))
+    }
+
+    /// Check the target layout against local Directory replicas before expansion.
+    /// Inputs are unprefixed entity keys. Include estimated checkpoint growth
+    /// in each reserve. Reports cover applied state only and do not reserve space.
+    pub async fn preflight_authorities(
+        &self,
+        config: &ShardConfig,
+        groups: &BTreeMap<String, (DirectoryHandle, DirectoryReserve)>,
+        planned: &[&str],
+        migrating: &[&str],
+    ) -> ActorResult<BTreeMap<String, DirectoryCapacity>> {
+        self.validate()?;
+        if !segment(&config.name, 64)
+            || config.authority_timeout.is_zero()
+            || config.authority_timeout > std::time::Duration::from_secs(60)
+        {
+            return Err(error("invalid shard capacity preview configuration"));
+        }
+        let mut inputs = BTreeMap::new();
+        if self.authority_group_map.is_empty() {
+            inputs.insert(config.directory_group.as_str(), BTreeMap::new());
+        } else {
+            for group in &self.authority_group_map {
+                inputs.entry(group.as_str()).or_default();
+            }
+        }
+        for (index, keys) in [planned, migrating].into_iter().enumerate() {
+            for key in keys {
+                if !segment(key, 256) {
+                    return Err(error("invalid shard entity key"));
+                }
+                let group = self
+                    .authority_group_map
+                    .get(self.partition_index(key))
+                    .unwrap_or(&config.directory_group);
+                // Planned keys take precedence when a key is also migrating.
+                let unique = inputs
+                    .get_mut(group.as_str())
+                    .expect("validated authority map");
+                unique.entry(*key).or_insert(index);
+                if unique.len() > DirectoryCapacity::RECORD_LIMIT {
+                    return Err(error(format!(
+                        "Directory record budget exceeded for {group}"
+                    )));
+                }
+            }
+        }
+        let mut reports = BTreeMap::new();
+        for (group, unique) in inputs {
+            let (handle, reserve) = groups
+                .get(group)
+                .ok_or_else(|| error(format!("missing capacity replica for {group}")))?;
+            let mut resources = [Vec::new(), Vec::new()];
+            for (key, index) in unique {
+                resources[index].push(format!("/shards/{}/{key}", config.name));
+            }
+            let [planned, migrating] = resources;
+            let planned = planned.iter().map(String::as_str).collect::<Vec<_>>();
+            let migrating = migrating.iter().map(String::as_str).collect::<Vec<_>>();
+            let report = tokio::time::timeout(
+                config.authority_timeout,
+                handle.capacity_report(&planned, &migrating, *reserve),
+            )
+            .await
+            .map_err(|_| error(format!("capacity preview timed out for {group}")))?
+            .map_err(|failure| error(format!("capacity preview for {group} failed: {failure}")))?;
+            if report.group != group {
+                return Err(error(format!("wrong capacity replica for {group}")));
+            }
+            if report.remaining_records().is_none() {
+                return Err(error(format!(
+                    "Directory record budget exceeded for {group}"
+                )));
+            }
+            if report.remaining_snapshot_bytes().is_none() {
+                return Err(error(format!(
+                    "Directory snapshot budget exceeded for {group}"
+                )));
+            }
+            reports.insert(group.to_owned(), report);
+        }
+        Ok(reports)
     }
 }
 

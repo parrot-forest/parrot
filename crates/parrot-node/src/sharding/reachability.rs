@@ -47,13 +47,14 @@ pub(super) async fn monitor(shared: Arc<Shared>) {
     let mut retry_drain = false;
     loop {
         tokio::time::sleep(Duration::from_millis(shared.policy.observation_interval_ms)).await;
-        let (routes, configured, layout, active) = {
+        let (routes, configured, layout, active, trusted) = {
             let placement = shared.placement.read().unwrap_or_else(|e| e.into_inner());
             (
                 placement.routes.clone(),
                 placement.configured.clone(),
                 placement.layout.clone(),
                 placement.ring.nodes(),
+                placement.trusted,
             )
         };
         if !observed
@@ -77,6 +78,7 @@ pub(super) async fn monitor(shared: Arc<Shared>) {
             continue;
         };
         let placement = Placement {
+            trusted,
             routes,
             configured,
             ring: Arc::new(ring),

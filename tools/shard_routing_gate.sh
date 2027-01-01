@@ -41,7 +41,7 @@ reject() {
     fi
 }
 sql -c 'SHOW server_version'
-for migration in deploy/postgres-shards/00{1,2,3,4,5,6,7}_*.sql; do
+for migration in deploy/postgres-shards/[0-9][0-9][0-9]_*.sql; do
     sql -f "$migration"
 done
 old="00000000-0000-4000-8000-000000000001"
@@ -71,6 +71,21 @@ reject "SET ROLE app_reader; $observe" 42501
 reject "SET ROLE app_reader; UPDATE parrot_shard.routing_gate SET phase='active'" 42501
 printf 'PASS initialization, scope, group, ticket and role isolation\n'
 
+journal="SELECT parrot_shard.compare_migration_journal('tenant','app','family'"
+read_journal="SELECT convert_from(parrot_shard.read_migration_journal('tenant','app','family'),'UTF8')"
+reject "SET ROLE app_reader; $read_journal" 42501
+reject "SET ROLE app_reader; $journal,NULL,'a')" 42501
+reject "SET synchronous_commit=off; $journal,NULL,'a')" 55000
+check "BEGIN; $journal,NULL,'a'); ROLLBACK" t
+check "$read_journal" ""
+check "$journal,NULL,'a')" t
+check "$journal,NULL,'b')" f
+check "$journal,'a','b')" t
+check "$journal,'a','c')" f
+check "$read_journal" b
+check "SELECT parrot_shard.read_migration_journal('other','app','family')" ""
+printf 'PASS migration journal role, rollback, durable commit and conditional replacement\n'
+
 # Migration snapshots use the source route proof for every write.  Replays are
 # idempotent, conflicting bytes at one revision are rejected, and an older
 # revision cannot move the handoff backwards.
@@ -83,6 +98,49 @@ reject "$snapshot_transfer($snapshot_proof,'entity-snapshot',7,3,2,convert_to('o
 reject "$snapshot_transfer($snapshot_proof,'entity-snapshot',7,2,2,convert_to('older','UTF8'),sha256(convert_to('older','UTF8')))" 55000
 check "SELECT source_generation,state_revision,layout_revision,convert_from(payload,'UTF8') FROM parrot_shard.observe_migration_snapshot($scope,'entity-snapshot')" "7|3|2|state"
 printf 'PASS migration snapshot fencing, digest, replay and monotonic revision\n'
+
+# Block the first conflicting INSERT on a real, uncommitted tuple. A
+# SELECT-before-upsert without a second revision check would lose revision 4.
+mkfifo "$base/snapshot-in"
+sql <"$base/snapshot-in" >"$base/snapshot-out" &
+snapshot_writer=$!
+exec 4>"$base/snapshot-in"
+printf "BEGIN;\n%s;\n" "$snapshot_transfer($snapshot_proof,'race',7,4,2,'new',sha256('new'))" >&4
+printf '\\echo snapshot-ready\n' >&4
+for ((i=0;i<500;i++)); do
+    if grep -q snapshot-ready "$base/snapshot-out"; then break; fi
+    sleep 0.01
+done
+grep -q snapshot-ready "$base/snapshot-out"
+reject "SET application_name='snapshot-contender'; SET lock_timeout='15s'; $snapshot_transfer($snapshot_proof,'race',7,3,2,'old',sha256('old'))" 55000 &
+snapshot_contender=$!
+for ((i=0;i<100;i++)); do
+    blocked="$(sql -c "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE application_name='snapshot-contender' AND cardinality(pg_blocking_pids(pid))>0)")"
+    if [[ "$blocked" == t ]]; then break; fi
+    sleep 0.02
+done
+printf 'COMMIT;\n' >&4
+exec 4>&-
+wait "$snapshot_writer"
+wait "$snapshot_contender"
+test "$blocked" = t
+check "SELECT state_revision,convert_from(payload,'UTF8') FROM parrot_shard.observe_migration_snapshot($scope,'race')" "4|new"
+printf 'PASS concurrent snapshot insert rechecks the winning revision\n'
+
+# Managed entity TELL staging uses the same route proof and keeps completed
+# operation identities for reconciliation after a lost append or ack reply.
+input_proof="ROW($scope,2,1,$source)::parrot_shard.route_proof"
+input_append="SELECT sequence FROM parrot_shard.append_managed_input"
+input_body="convert_to('payload','UTF8')"
+input_digest="sha256($input_body)"
+check "$input_append($input_proof,'input-entity','input-op',1,'test/input',$input_body,$input_digest,2,1024,8)" "1"
+check "$input_append($input_proof,'input-entity','input-op',1,'test/input',$input_body,$input_digest,2,1024,8)" "1"
+reject "$input_append($input_proof,'input-entity','input-op',1,'test/input',convert_to('other','UTF8'),sha256(convert_to('other','UTF8')),2,1024,8)" P0003
+check "SELECT count(*) FROM parrot_shard.pending_managed_input($input_proof,'input-entity')" "1"
+sql -c "SELECT parrot_shard.ack_managed_input($input_proof,'input-entity','input-op',8)" >/dev/null
+check "SELECT count(*) FROM parrot_shard.pending_managed_input($input_proof,'input-entity')" "0"
+check "$input_append($input_proof,'input-entity','input-op',1,'test/input',$input_body,$input_digest,2,1024,8)" "1"
+printf 'PASS managed input route fencing, replay, conflict and acknowledgement\n'
 
 proof="ROW($scope,2,1,$source)::parrot_shard.route_proof"
 accept="SELECT * FROM parrot_shard.accept_operation"
@@ -290,9 +348,25 @@ done
 check "SELECT count(*) FROM parrot_shard.effect_outbox WHERE status='Skipped'" 3
 check "SELECT count(*) FROM parrot_shard.effect_outbox WHERE status='Confirmed'" 3
 printf 'PASS expiry before dispatch, partial effects and skipped unsent rows\n'
+check "$read_journal" b
+printf 'PASS migration journal survived database crashes\n'
 if [[ "${1:-}" == "--rust" ]]; then
+    PARROT_GATE_TEST_SOCKET="$base" cargo test --locked -p parrot-node --features postgres \
+        --lib -- --ignored --exact sharding::postgres::tests::migration_journal_process_recovery
+    PARROT_GATE_TEST_SOCKET="$base" cargo test --locked -p parrot-node --features postgres \
+        --lib -- --ignored --exact sharding::postgres::tests::routing_gate_holds_writer_and_reverses_across_groups
     PARROT_GATE_TEST_SOCKET="$base" cargo test --locked -p parrot-node --features postgres \
         --lib -- --ignored --exact sharding::postgres::tests::host_transactions
     PARROT_GATE_TEST_SOCKET="$base" cargo test --locked -p parrot-node --features postgres \
+        --lib -- --ignored --exact sharding::postgres::tests::managed_input_store_rejects_stale_generation_after_route_cutover
+    PARROT_GATE_TEST_SOCKET="$base" cargo test --locked -p parrot-node --features postgres \
+        --lib -- --ignored --exact sharding::postgres::tests::migration_snapshot_store_runs_real_transfer_and_acquire_cutover
+    PARROT_GATE_TEST_SOCKET="$base" cargo test --locked -p parrot-node --features postgres \
+        --lib -- --ignored --exact sharding::postgres::tests::handoff::restart_and_reverse
+    PARROT_GATE_TEST_SOCKET="$base" cargo test --locked -p parrot-node --features postgres \
+        --test shard_router -- --ignored --exact postgres_managed_memory_input_survives_fenced_worker_takeover
+    PARROT_GATE_TEST_SOCKET="$base" cargo test --locked -p parrot-node --features postgres \
         --test shard_router -- --ignored --exact concurrency::postgres_operation_survives_real_reactivation
+    PARROT_GATE_TEST_SOCKET="$base" cargo test --locked -p parrot-node --features postgres \
+        --test shard_router -- --ignored --exact concurrency::postgres_controller_recovers_partial_snapshot_batches
 fi

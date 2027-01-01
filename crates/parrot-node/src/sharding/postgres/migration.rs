@@ -15,6 +15,9 @@ use async_trait::async_trait;
 use sqlx::{postgres::PgRow, Error, PgPool, PgTransaction, Postgres, Row};
 use uuid::Uuid;
 
+mod handoff;
+pub use handoff::{PostgresHandoffBatch, PostgresHandoffState, PostgresHandoffStep};
+
 /// A route proof used by the migration SQL functions.  The ticket must be the
 /// exact value returned by Directory fencing for the route's current owner.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,7 +85,7 @@ impl SnapshotRoute {
     }
 }
 
-/// Durable migration snapshot store backed by `deploy/postgres-shards/007`.
+/// Durable migration snapshot store backed by migrations 007 and 010.
 #[derive(Clone)]
 pub struct PostgresShardMigrationSnapshotStore {
     pool: PgPool,
@@ -139,20 +142,25 @@ impl PostgresShardMigrationSnapshotStore {
         ))
     }
 
-    fn validate_snapshot(&self, snapshot: &ShardMigrationSnapshot) -> ActorResult<()> {
-        snapshot.validate()?;
-        if snapshot.family != self.source.family {
+    fn validate_target(&self, family: &str, layout: u64) -> ActorResult<()> {
+        if family != self.target.family {
             return Err(error(
                 "migration snapshot family does not match PostgreSQL route",
             ));
         }
         let target_layout = u64::try_from(self.target.layout)
             .map_err(|_| error("invalid PostgreSQL target layout"))?;
-        if snapshot.layout_revision != target_layout {
+        if layout != target_layout {
             return Err(error(
                 "migration snapshot target layout does not match PostgreSQL route",
             ));
         }
+        Ok(())
+    }
+
+    fn validate_snapshot(&self, snapshot: &ShardMigrationSnapshot) -> ActorResult<()> {
+        snapshot.validate()?;
+        self.validate_target(&snapshot.family, snapshot.layout_revision)?;
         if snapshot.payload.len() > MAX_SHARD_MIGRATION_SNAPSHOT_BYTES {
             return Err(error("migration snapshot exceeds PostgreSQL payload limit"));
         }
@@ -321,11 +329,34 @@ impl ShardMigrationSnapshotStore for PostgresShardMigrationSnapshotStore {
 
     async fn acquire(
         &self,
-        _family: &str,
+        family: &str,
         key: &str,
-        _target_layout_revision: u64,
+        target_layout_revision: u64,
     ) -> ActorResult<ShardMigrationSnapshot> {
+        self.validate_target(family, target_layout_revision)?;
         self.acquire_and_commit(key).await
+    }
+
+    async fn acquire_optional(
+        &self,
+        family: &str,
+        key: &str,
+        target_layout_revision: u64,
+    ) -> ActorResult<Option<ShardMigrationSnapshot>> {
+        self.validate_target(family, target_layout_revision)?;
+        let mut tx = self.pool.begin().await.map_err(|e| error(e.to_string()))?;
+        match self.acquire_tx(&mut tx, key).await {
+            Ok(snapshot) => {
+                tx.commit().await.map_err(|e| error(e.to_string()))?;
+                Ok(Some(snapshot))
+            }
+            // 007 checks route and ticket before reporting a missing row.
+            Err(Error::Database(e)) if e.code().as_deref() == Some("02000") => {
+                tx.rollback().await.map_err(|e| error(e.to_string()))?;
+                Ok(None)
+            }
+            Err(e) => Err(error(e.to_string())),
+        }
     }
 
     async fn transfer_batch(&self, snapshots: &[ShardMigrationSnapshot]) -> ActorResult<()> {
@@ -343,10 +374,11 @@ impl ShardMigrationSnapshotStore for PostgresShardMigrationSnapshotStore {
 
     async fn acquire_batch(
         &self,
-        _family: &str,
+        family: &str,
         keys: &[String],
-        _target_layout_revision: u64,
+        target_layout_revision: u64,
     ) -> ActorResult<Vec<ShardMigrationSnapshot>> {
+        self.validate_target(family, target_layout_revision)?;
         let mut tx = self.pool.begin().await.map_err(|e| error(e.to_string()))?;
         let mut acquired = Vec::with_capacity(keys.len());
         for key in keys {

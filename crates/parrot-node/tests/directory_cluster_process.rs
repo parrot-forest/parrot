@@ -142,6 +142,10 @@ fn start(config: &Path) -> Child {
     launch_command(config).spawn().unwrap()
 }
 async fn ready(child: &mut Child) {
+    ready_endpoint(child).await;
+}
+
+async fn ready_endpoint(child: &mut Child) -> String {
     let mut reader = BufReader::new(child.stdout.take().unwrap());
     let mut line = String::new();
     tokio::time::timeout(Duration::from_secs(180), async {
@@ -159,6 +163,10 @@ async fn ready(child: &mut Child) {
     })
     .await
     .expect("process launch deadline");
+    line.trim()
+        .strip_prefix("PARROT_NODE_READY=")
+        .unwrap()
+        .to_owned()
 }
 async fn replicated(
     parent: &RunningNode,

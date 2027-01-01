@@ -2,7 +2,7 @@ use super::*;
 use parrot_node::sharding::{
     FileShardMigrationSnapshotStore, FileShardMigrationStore, MemoryEntity, MemoryEntityFactory,
     PartitionLayout, ShardAuthorityGroups, ShardHostPolicy, ShardMigrationController,
-    ShardMigrationSnapshot, ShardMigrationStore,
+    ShardMigrationPhase, ShardMigrationSnapshot, ShardMigrationSnapshotStore, ShardMigrationStore,
 };
 use parrot_remote::roles::directory::ownership::OwnershipCommand;
 
@@ -16,6 +16,73 @@ fn authority_groups_keep_explicit_route_sets() {
     assert_eq!(groups.get("a"), Some([first].as_slice()));
     assert_eq!(groups.get("b"), Some([second].as_slice()));
     assert_eq!(groups.get("missing"), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trusted_placement_revocation_drains_without_static_fallback() {
+    use parrot_node::sharding::{ShardNodeDescriptor, ShardNodeObservation, ShardPlacementPolicy};
+    run_node_scenario(
+        "concurrency::trusted_placement_revocation_drains_without_static_fallback",
+        async {
+            let (_data, mut directory, node, routes) = isolated(30000).await;
+            let events = new_events();
+            let cfg = ShardConfig::new("trusted", vec![], "full-capacity", routes);
+            let router = node.install_shards(cfg, factory(&events)).await.unwrap();
+            let members = [NodeAddr::mem("capacity-host")];
+            let mut descriptors = [ShardNodeDescriptor {
+                address: members[0].clone(),
+                incarnation: 3,
+                revision: 1,
+                expires_at_ms: u64::MAX,
+                pool: "isolated".into(),
+                zone: "a".into(),
+                capabilities: vec![],
+                capacity: 4,
+            }];
+            let observations = [ShardNodeObservation {
+                address: members[0].clone(),
+                incarnation: 3,
+                healthy: true,
+                available: 4,
+            }];
+            let policy = ShardPlacementPolicy {
+                required_pool: "isolated".into(),
+                required_capabilities: vec![],
+                preferred_zone: None,
+                min_capacity: 2,
+                max_members: 1,
+            };
+            router
+                .update_trusted_members(1, &policy, &members, &descriptors, &observations)
+                .await
+                .unwrap();
+            let actor = reference(&node, &router, "sample").await;
+            let first = generation(actor.as_ref()).await;
+            assert!(router.update_members(members.to_vec()).await.is_err());
+            assert!(router
+                .update_trusted_members(1, &policy, &members, &descriptors, &observations)
+                .await
+                .is_err());
+            descriptors[0].revision = 2;
+            descriptors[0].pool = "revoked".into();
+            router
+                .update_trusted_members(2, &policy, &members, &descriptors, &observations)
+                .await
+                .unwrap();
+            assert_eq!(router.trusted_placement_revision(), Some(2));
+            assert_eq!(events.dropped.load(Ordering::SeqCst), 1);
+            descriptors[0].revision = 3;
+            descriptors[0].pool = "isolated".into();
+            router
+                .update_trusted_members(3, &policy, &members, &descriptors, &observations)
+                .await
+                .unwrap();
+            assert!(generation(actor.as_ref()).await > first);
+            node.shutdown().await.unwrap();
+            directory.close().await.unwrap();
+        },
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -109,6 +176,17 @@ async fn partitioned_family_uses_multiple_directory_authorities() {
             });
             let mut layout = PartitionLayout::partitioned("multi-authority", 2);
             layout.authority_group_map = vec!["full-capacity".into(), "second-capacity".into()];
+            use parrot_remote::roles::directory::DirectoryReserve;
+            let mut previews = std::collections::BTreeMap::from([
+                (
+                    "full-capacity".to_owned(),
+                    (directory.handle(), DirectoryReserve::default()),
+                ),
+                (
+                    "second-capacity".to_owned(),
+                    (secondary.handle(), DirectoryReserve::default()),
+                ),
+            ]);
             let mut authorities = ShardAuthorityGroups::new();
             authorities.insert("second-capacity", vec![NodeAddr::mem("second-authority")]);
             let config = ShardConfig::new(
@@ -118,6 +196,7 @@ async fn partitioned_family_uses_multiple_directory_authorities() {
                 routes,
             );
             let mut invalid_authorities = authorities.clone();
+            let preview_config = config.clone();
             invalid_authorities.insert("unused-capacity", vec![NodeAddr::mem("unused")]);
             let invalid = node
                 .install_memory_shards_with_authorities(
@@ -145,6 +224,65 @@ async fn partitioned_family_uses_multiple_directory_authorities() {
                 .map(|i| format!("authority-key-{i}"))
                 .find(|key| layout.partition_for(key).unwrap() == 1)
                 .unwrap();
+            let primary = (0..100)
+                .map(|i| format!("authority-key-{i}"))
+                .find(|key| layout.partition_for(key).unwrap() == 0)
+                .unwrap();
+            let before = layout
+                .preflight_authorities(&preview_config, &previews, &[&key], &[&primary, &key])
+                .await
+                .unwrap();
+            assert_eq!(before["full-capacity"].new_migration, 1);
+            let second = &before["second-capacity"];
+            assert_eq!((second.new_planned, second.new_migration), (1, 0));
+            let direct = PartitionLayout::direct("preview");
+            let repeated = vec![key.as_str(); second.record_limit + 1];
+            let duplicates = direct
+                .preflight_authorities(&preview_config, &previews, &repeated, &repeated)
+                .await
+                .unwrap();
+            assert_eq!(duplicates["full-capacity"].new_planned, 1);
+            assert_eq!(duplicates["full-capacity"].new_migration, 0);
+            let oversized = (0..=second.record_limit)
+                .map(|index| format!("entity-{index}"))
+                .collect::<Vec<_>>();
+            let oversized = oversized.iter().map(String::as_str).collect::<Vec<_>>();
+            assert!(direct
+                .preflight_authorities(&preview_config, &previews, &oversized, &[])
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("record budget exceeded for full-capacity"));
+            let mut wrong = previews.clone();
+            wrong.get_mut("second-capacity").unwrap().0 = directory.handle();
+            assert!(layout
+                .preflight_authorities(&preview_config, &wrong, &[], &[])
+                .await
+                .is_err());
+            wrong.remove("second-capacity");
+            assert!(layout
+                .preflight_authorities(&preview_config, &wrong, &[], &[])
+                .await
+                .is_err());
+            previews.get_mut("second-capacity").unwrap().1.records = second.record_limit;
+            let overflow = layout
+                .preflight_authorities(&preview_config, &previews, &[&key], &[])
+                .await
+                .unwrap_err();
+            assert!(overflow
+                .to_string()
+                .contains("record budget exceeded for second-capacity"));
+            previews.get_mut("second-capacity").unwrap().1 = DirectoryReserve {
+                records: 0,
+                snapshot_bytes: second.snapshot_limit,
+            };
+            assert!(layout
+                .preflight_authorities(&preview_config, &previews, &[], &[])
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("snapshot budget exceeded for second-capacity"));
+            previews.get_mut("second-capacity").unwrap().1 = DirectoryReserve::default();
             let actor = reference(&node, &router, &key).await;
             let reply = actor
                 .send_with_timeout(Box::new(NInc(1)), Some(WAIT))
@@ -153,6 +291,24 @@ async fn partitioned_family_uses_multiple_directory_authorities() {
                 .downcast::<NTotal>()
                 .unwrap();
             assert_eq!(reply.0, 1);
+            let held = layout
+                .preflight_authorities(&preview_config, &previews, &[&key], &[])
+                .await
+                .unwrap();
+            let held = &held["second-capacity"];
+            assert_eq!((held.held, held.new_planned), (1, 0));
+            assert_eq!(held.remaining_records(), second.remaining_records());
+            router.passivate(&key).await.unwrap();
+            let released = layout
+                .preflight_authorities(&preview_config, &previews, &[], &[&key])
+                .await
+                .unwrap();
+            let released = &released["second-capacity"];
+            assert_eq!(
+                (released.held, released.released, released.new_migration),
+                (0, 1, 0)
+            );
+            assert_eq!(released.remaining_records(), second.remaining_records());
             node.shutdown().await.unwrap();
             disposed(&events);
             secondary.close().await.unwrap();
@@ -219,8 +375,14 @@ async fn layout_migration_is_versioned_and_rejects_stale_plans() {
                 .await
                 .unwrap();
             let mut interrupted = second.clone();
-            interrupted.phase = parrot_node::sharding::ShardMigrationPhase::Acquire;
-            store.save(&interrupted).await.unwrap();
+            while interrupted.phase != ShardMigrationPhase::Acquire {
+                let next = router
+                    .apply_layout_migration(interrupted.clone())
+                    .await
+                    .unwrap();
+                store.compare_and_save(&interrupted, &next).await.unwrap();
+                interrupted = next;
+            }
             let after_rebalance = router.apply_layout_migration(interrupted).await.unwrap();
             assert_eq!(
                 after_rebalance.phase,
@@ -232,11 +394,46 @@ async fn layout_migration_is_versioned_and_rejects_stale_plans() {
                 resumed_after_restart.phase,
                 parrot_node::sharding::ShardMigrationPhase::Complete
             );
+            let at_acquire = |revision| {
+                let mut layout = router.partition_layout();
+                layout.revision = revision;
+                let mut plan = router.prepare_layout_migration(layout).unwrap();
+                while plan.phase != ShardMigrationPhase::Acquire {
+                    plan.advance().unwrap();
+                }
+                plan
+            };
+            let (a, b) = tokio::join!(
+                router.apply_layout_migration(at_acquire(4)),
+                router.apply_layout_migration(at_acquire(5))
+            );
+            assert_ne!(a.is_ok(), b.is_ok());
+            assert_eq!(router.partition_layout(), a.or(b).unwrap().target);
             node.shutdown().await.unwrap();
             directory.close().await.unwrap();
         },
     )
     .await;
+}
+
+struct WrongGeneration(FileShardMigrationSnapshotStore);
+
+#[async_trait::async_trait]
+impl ShardMigrationSnapshotStore for WrongGeneration {
+    async fn transfer(&self, snapshot: &ShardMigrationSnapshot) -> ActorResult<()> {
+        self.0.transfer(snapshot).await
+    }
+
+    async fn acquire(
+        &self,
+        family: &str,
+        key: &str,
+        layout: u64,
+    ) -> ActorResult<ShardMigrationSnapshot> {
+        let mut snapshot = self.0.acquire(family, key, layout).await?;
+        snapshot.source_generation += 1;
+        Ok(snapshot)
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -261,7 +458,7 @@ async fn layout_migration_controller_transfers_and_acquires_snapshots() {
             target.partition_count = 8;
             let journal = FileShardMigrationStore::new(_data.path());
             let snapshot_store = FileShardMigrationSnapshotStore::new(_data.path());
-            let controller = ShardMigrationController::new(router.clone(), journal);
+            let controller = ShardMigrationController::new(router.clone(), journal.clone());
             let plan = controller.prepare(target).await.unwrap();
             let snapshots = vec![
                 ShardMigrationSnapshot::new(
@@ -283,8 +480,48 @@ async fn layout_migration_controller_transfers_and_acquires_snapshots() {
                 )
                 .unwrap(),
             ];
-            let (completed, acquired) = controller
-                .apply_with_snapshots(plan, &snapshots, &snapshot_store)
+            use parrot_node::sharding::{ShardMigrationLimiter, ShardMigrationLimits};
+            let limited = |burst_bytes| {
+                controller.clone().with_limiter(
+                    ShardMigrationLimiter::new(ShardMigrationLimits {
+                        burst_bytes,
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                )
+            };
+            assert!(limited(5)
+                .apply_with_snapshots(plan.clone(), &snapshots, &snapshot_store)
+                .await
+                .is_err());
+            assert_eq!(
+                journal.load("migration-snapshot").await.unwrap().as_ref(),
+                Some(&plan)
+            );
+            assert!(limited(6)
+                .apply_with_snapshots(plan, &snapshots, &WrongGeneration(snapshot_store.clone()))
+                .await
+                .is_err());
+            let interrupted = journal.load("migration-snapshot").await.unwrap().unwrap();
+            assert_eq!(interrupted.phase, ShardMigrationPhase::Acquire);
+            assert_eq!(router.partition_layout().revision, 1);
+            let restarted = ShardMigrationController::new(router.clone(), journal.clone());
+            assert!(restarted.resume().await.is_err());
+            assert!(router
+                .apply_layout_migration(interrupted.clone())
+                .await
+                .is_err());
+            assert!(restarted
+                .apply_with_snapshots(interrupted.clone(), &snapshots[..1], &snapshot_store)
+                .await
+                .is_err());
+            assert_eq!(
+                journal.load("migration-snapshot").await.unwrap().unwrap(),
+                interrupted
+            );
+            assert_eq!(router.partition_layout().revision, 1);
+            let (completed, acquired) = restarted
+                .resume_with_snapshots(&snapshots, &snapshot_store)
                 .await
                 .unwrap();
             assert_eq!(
@@ -293,6 +530,11 @@ async fn layout_migration_controller_transfers_and_acquires_snapshots() {
             );
             assert_eq!(acquired, snapshots);
             assert_eq!(router.partition_layout().revision, 2);
+            let replay = restarted
+                .resume_with_snapshots(&snapshots, &snapshot_store)
+                .await
+                .unwrap();
+            assert_eq!(replay, (completed, snapshots));
             node.shutdown().await.unwrap();
             directory.close().await.unwrap();
         },
@@ -1013,6 +1255,129 @@ async fn ten_thousand_requests_share_one_cold_activation() {
 #[cfg(feature = "postgres")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the isolated database from tools/shard_routing_gate.sh --rust"]
+async fn postgres_controller_recovers_partial_snapshot_batches() {
+    use parrot_node::sharding::postgres::PostgresShardMigrationStore;
+    const FAMILY: &str = "controller-recovery";
+    const WORKER: &str = "PARROT_JOURNAL_RESTART_PHASE";
+    const ROOT: &str = "PARROT_JOURNAL_SNAPSHOTS";
+    let Ok(phase) = std::env::var(WORKER) else {
+        let root = tempfile::tempdir().unwrap();
+        for (phase, code) in [("transfer", 41), ("acquire", 42), ("finish", 0)] {
+            let output = tokio::time::timeout(
+                Duration::from_secs(45),
+                tokio::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--ignored",
+                        "--exact",
+                        "concurrency::postgres_controller_recovers_partial_snapshot_batches",
+                        "--nocapture",
+                    ])
+                    .env(ROOT, root.path())
+                    .env(WORKER, phase)
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(output.status.code(), Some(code), "{phase}: {output:?}");
+            if code == 0 {
+                assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            }
+        }
+        return;
+    };
+    struct Interrupted {
+        store: FileShardMigrationSnapshotStore,
+        phase: String,
+    }
+    #[async_trait::async_trait]
+    impl ShardMigrationSnapshotStore for Interrupted {
+        async fn transfer(&self, snapshot: &ShardMigrationSnapshot) -> ActorResult<()> {
+            self.store.transfer(snapshot).await?;
+            if self.phase == "transfer" && snapshot.key == "first" {
+                std::process::exit(41);
+            }
+            Ok(())
+        }
+        async fn acquire(
+            &self,
+            family: &str,
+            key: &str,
+            layout: u64,
+        ) -> ActorResult<ShardMigrationSnapshot> {
+            let value = self.store.acquire(family, key, layout).await?;
+            if self.phase == "acquire" && key == "first" {
+                std::process::exit(42);
+            }
+            Ok(value)
+        }
+    }
+    let pool = sqlx::PgPool::connect_with(
+        sqlx::postgres::PgConnectOptions::new()
+            .socket(std::env::var("PARROT_GATE_TEST_SOCKET").unwrap())
+            .port(5432)
+            .username("postgres")
+            .database("postgres"),
+    )
+    .await
+    .unwrap();
+    let journal = PostgresShardMigrationStore::new(pool, "tenant", "app").unwrap();
+    let (_data, mut directory, node, routes) = isolated(30000).await;
+    let config = ShardConfig::new(
+        FAMILY,
+        vec![NodeAddr::mem("capacity-host")],
+        "full-capacity",
+        routes,
+    );
+    let router = node
+        .install_shards(config, factory(&new_events()))
+        .await
+        .unwrap();
+    let controller = ShardMigrationController::new(router.clone(), journal.clone());
+    let snapshots = [
+        ShardMigrationSnapshot::new(FAMILY, "first", 5, 12, 2, vec![1]).unwrap(),
+        ShardMigrationSnapshot::new(FAMILY, "second", 8, 14, 2, vec![2]).unwrap(),
+    ];
+    let backend = Interrupted {
+        store: FileShardMigrationSnapshotStore::new(std::env::var_os(ROOT).unwrap()),
+        phase: phase.clone(),
+    };
+    let expected = match phase.as_str() {
+        "transfer" => {
+            let mut target = router.partition_layout();
+            target.revision += 1;
+            controller
+                .prepare_with_snapshots(target, &snapshots)
+                .await
+                .unwrap();
+            ShardMigrationPhase::Prepare
+        }
+        "acquire" => ShardMigrationPhase::Transfer,
+        "finish" => ShardMigrationPhase::Acquire,
+        _ => unreachable!(),
+    };
+    let stored = journal.load(FAMILY).await.unwrap().unwrap();
+    assert_eq!(stored.phase, expected);
+    assert!(stored.snapshot_manifest.is_some());
+    assert!(controller.resume().await.is_err());
+    assert_eq!(router.partition_layout().revision, 1);
+    let (completed, acquired) = controller
+        .resume_with_snapshots(&snapshots, &backend)
+        .await
+        .unwrap();
+    assert_eq!(acquired, snapshots);
+    assert_eq!(completed.phase, ShardMigrationPhase::Complete);
+    assert_eq!(completed.plan_id, stored.plan_id);
+    assert_eq!(router.partition_layout(), completed.target);
+    assert_eq!(journal.load(FAMILY).await.unwrap(), Some(completed));
+    node.shutdown().await.unwrap();
+    directory.close().await.unwrap();
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the isolated database from tools/shard_routing_gate.sh --rust"]
 async fn postgres_operation_survives_real_reactivation() {
     use parrot_node::sharding::postgres::{Admission, Next, Route, Status, Submission};
     let socket = std::env::var("PARROT_GATE_TEST_SOCKET").unwrap();
@@ -1096,6 +1461,13 @@ async fn postgres_operation_survives_real_reactivation() {
     };
     tx.commit().await.unwrap();
     router.passivate("document").await.unwrap();
+    let generation_two = generation(actor.as_ref()).await;
+    assert!(generation_two > generation_one);
+    let current = rx.recv().await.unwrap();
+    assert_ne!(
+        old.postgres_effect_ticket(),
+        current.postgres_effect_ticket()
+    );
     let mut tx = db.begin().await.unwrap();
     let failure = original
         .complete(&mut tx, &stale, b"old", b"late")
@@ -1106,13 +1478,6 @@ async fn postgres_operation_survives_real_reactivation() {
         Some("55000")
     );
     tx.rollback().await.unwrap();
-    let generation_two = generation(actor.as_ref()).await;
-    assert!(generation_two > generation_one);
-    let current = rx.recv().await.unwrap();
-    assert_ne!(
-        old.postgres_effect_ticket(),
-        current.postgres_effect_ticket()
-    );
     let live = current.postgres_operations(route).unwrap();
     let mut tx = db.begin().await.unwrap();
     let Next::Compute(recovered) = live.claim(&mut tx, 60000).await.unwrap() else {

@@ -382,6 +382,9 @@ impl RunningNode {
                 policy,
                 budget: self.shard_budget.clone(),
                 authorities: Some(authorities),
+                snapshot_store: None,
+                input_store: None,
+                input_store_factory: None,
             },
         )
     }
@@ -425,6 +428,176 @@ impl RunningNode {
                 policy,
                 budget: self.shard_budget.clone(),
                 authorities: None,
+                snapshot_store: None,
+                input_store: None,
+                input_store_factory: None,
+            },
+        )
+    }
+
+    /// Install managed memory entities with an optional durable business
+    /// snapshot store. A configured store receives a snapshot from each entity
+    /// before explicit, idle or node-shutdown retirement and injects the last
+    /// committed snapshot into the next generation's
+    /// [`crate::sharding::ShardEntity`].
+    pub fn install_memory_shards_with_snapshot_store(
+        &self,
+        config: crate::sharding::ShardConfig,
+        layout: crate::sharding::PartitionLayout,
+        factory: crate::sharding::MemoryEntityFactory,
+        policy: crate::sharding::ShardHostPolicy,
+        lifecycle: crate::sharding::ShardLifecyclePolicy,
+        snapshot_store: std::sync::Arc<dyn crate::sharding::ShardMigrationSnapshotStore>,
+    ) -> parrot_api::types::BoxedFuture<'_, Result<crate::sharding::ShardRouter, NodeError>> {
+        self.install_shard_host(
+            config,
+            crate::sharding::ShardEntityFactory::Memory(factory),
+            crate::sharding::fence::Fencing::Graceful,
+            crate::sharding::ShardMembership::DirectProbes,
+            crate::sharding::capacity::Installation {
+                layout,
+                lifecycle,
+                policy,
+                budget: self.shard_budget.clone(),
+                authorities: None,
+                snapshot_store: Some(snapshot_store),
+                input_store: None,
+                input_store_factory: None,
+            },
+        )
+    }
+
+    /// Install managed memory entities with durable TELL staging during
+    /// passivation. ASK requests remain caller-owned and are never reported as
+    /// durable acceptance. Pending TELLs replay in sequence after cold
+    /// activation and are acknowledged only after the entity accepts them.
+    pub fn install_memory_shards_with_input_store(
+        &self,
+        config: crate::sharding::ShardConfig,
+        layout: crate::sharding::PartitionLayout,
+        factory: crate::sharding::MemoryEntityFactory,
+        policy: crate::sharding::ShardHostPolicy,
+        lifecycle: crate::sharding::ShardLifecyclePolicy,
+        input_store: std::sync::Arc<dyn crate::sharding::ShardInputStore>,
+    ) -> parrot_api::types::BoxedFuture<'_, Result<crate::sharding::ShardRouter, NodeError>> {
+        self.install_shard_host(
+            config,
+            crate::sharding::ShardEntityFactory::Memory(factory),
+            crate::sharding::fence::Fencing::Graceful,
+            crate::sharding::ShardMembership::DirectProbes,
+            crate::sharding::capacity::Installation {
+                layout,
+                lifecycle,
+                policy,
+                budget: self.shard_budget.clone(),
+                authorities: None,
+                snapshot_store: None,
+                input_store: Some(input_store),
+                input_store_factory: None,
+            },
+        )
+    }
+
+    /// Install managed memory entities with a per-activation durable input
+    /// store. This is the extension point for stores whose authorization is
+    /// bound to a particular entity generation. The factory is called only
+    /// after ownership and the generation state have been committed.
+    pub fn install_memory_shards_with_input_store_factory(
+        &self,
+        config: crate::sharding::ShardConfig,
+        layout: crate::sharding::PartitionLayout,
+        factory: crate::sharding::MemoryEntityFactory,
+        policy: crate::sharding::ShardHostPolicy,
+        lifecycle: crate::sharding::ShardLifecyclePolicy,
+        input_store_factory: crate::sharding::ShardInputStoreFactory,
+    ) -> parrot_api::types::BoxedFuture<'_, Result<crate::sharding::ShardRouter, NodeError>> {
+        self.install_shard_host(
+            config,
+            crate::sharding::ShardEntityFactory::Memory(factory),
+            crate::sharding::fence::Fencing::Graceful,
+            crate::sharding::ShardMembership::DirectProbes,
+            crate::sharding::capacity::Installation {
+                layout,
+                lifecycle,
+                policy,
+                budget: self.shard_budget.clone(),
+                authorities: None,
+                snapshot_store: None,
+                input_store: None,
+                input_store_factory: Some(input_store_factory),
+            },
+        )
+    }
+
+    /// Install managed memory entities whose durable input store is created
+    /// from each committed PostgreSQL activation. The factory must bind the
+    /// entity's current generation ticket and must not reuse a store for a
+    /// different key or generation.
+    #[cfg(feature = "postgres")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn install_postgres_memory_shards_with_input_store_factory(
+        &self,
+        config: crate::sharding::ShardConfig,
+        pool: sqlx::PgPool,
+        factory: crate::sharding::MemoryEntityFactory,
+        membership: crate::sharding::ShardMembership,
+        policy: crate::sharding::ShardHostPolicy,
+        lifecycle: crate::sharding::ShardLifecyclePolicy,
+        input_store_factory: crate::sharding::ShardInputStoreFactory,
+    ) -> parrot_api::types::BoxedFuture<'_, Result<crate::sharding::ShardRouter, NodeError>> {
+        let fencing = crate::sharding::fence::Fencing::Postgres {
+            pool,
+            group: config.directory_group.clone(),
+            family: config.name.clone(),
+            registered: Arc::default(),
+        };
+        let layout = crate::sharding::PartitionLayout::direct(config.name.clone());
+        self.install_shard_host(
+            config,
+            crate::sharding::ShardEntityFactory::Memory(factory),
+            fencing,
+            membership,
+            crate::sharding::capacity::Installation {
+                layout,
+                lifecycle,
+                policy,
+                budget: self.shard_budget.clone(),
+                authorities: None,
+                snapshot_store: None,
+                input_store: None,
+                input_store_factory: Some(input_store_factory),
+            },
+        )
+    }
+
+    /// Install both application snapshots and durable TELL staging with one
+    /// managed memory family. The two stores have independent contracts and
+    /// may be backed by the same transactional service by the application.
+    #[allow(clippy::too_many_arguments)]
+    pub fn install_memory_shards_with_snapshot_and_input_store(
+        &self,
+        config: crate::sharding::ShardConfig,
+        layout: crate::sharding::PartitionLayout,
+        factory: crate::sharding::MemoryEntityFactory,
+        policy: crate::sharding::ShardHostPolicy,
+        lifecycle: crate::sharding::ShardLifecyclePolicy,
+        snapshot_store: std::sync::Arc<dyn crate::sharding::ShardMigrationSnapshotStore>,
+        input_store: std::sync::Arc<dyn crate::sharding::ShardInputStore>,
+    ) -> parrot_api::types::BoxedFuture<'_, Result<crate::sharding::ShardRouter, NodeError>> {
+        self.install_shard_host(
+            config,
+            crate::sharding::ShardEntityFactory::Memory(factory),
+            crate::sharding::fence::Fencing::Graceful,
+            crate::sharding::ShardMembership::DirectProbes,
+            crate::sharding::capacity::Installation {
+                layout,
+                lifecycle,
+                policy,
+                budget: self.shard_budget.clone(),
+                authorities: None,
+                snapshot_store: Some(snapshot_store),
+                input_store: Some(input_store),
+                input_store_factory: None,
             },
         )
     }
@@ -451,6 +624,9 @@ impl RunningNode {
                 policy,
                 budget: self.shard_budget.clone(),
                 authorities: Some(authorities),
+                snapshot_store: None,
+                input_store: None,
+                input_store_factory: None,
             },
         )
     }
@@ -475,6 +651,9 @@ impl RunningNode {
                 policy,
                 budget: self.shard_budget.clone(),
                 authorities: None,
+                snapshot_store: None,
+                input_store: None,
+                input_store_factory: None,
             },
         )
     }
@@ -544,6 +723,9 @@ impl RunningNode {
                 policy,
                 budget: self.shard_budget.clone(),
                 authorities: None,
+                snapshot_store: None,
+                input_store: None,
+                input_store_factory: None,
             },
         )
     }

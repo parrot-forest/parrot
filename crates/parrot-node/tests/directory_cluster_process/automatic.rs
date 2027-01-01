@@ -52,8 +52,9 @@ async fn packaged_node_persists_the_selected_automatic_snapshot_policy() {
     for automatic in [true, false] {
         let data = root.join(automatic.to_string());
         std::fs::create_dir(&data).unwrap();
-        let reserved = cluster_ports();
-        let addr = reserved[0].as_ref().unwrap().local_addr().unwrap();
+        // A standalone voter has no static peers. Let the node bind directly,
+        // including on restart, without handing off a reserved test port.
+        let addr = "127.0.0.1:0";
         let config = root.join("node.toml");
         let mut text = format!(
             "[remote.node]\nnode_id='{voter}'\nbind='{addr}'\ntopology_role='directory'\n\
@@ -69,10 +70,8 @@ async fn packaged_node_persists_the_selected_automatic_snapshot_policy() {
             text.push_str("automatic_snapshots=false\n");
         }
         std::fs::write(&config, text).unwrap();
-        drop(reserved);
         let mut child = start(&config);
-        ready(&mut child).await;
-        let route = NodeAddr::tcp(voter, addr);
+        let route = NodeAddr::tcp(voter, ready_endpoint(&mut child).await.parse().unwrap());
         let timeout = Duration::from_secs(5);
         wait_for_leader(&client, &route, &query).await;
         let first = client
@@ -115,7 +114,7 @@ async fn packaged_node_persists_the_selected_automatic_snapshot_policy() {
         assert_eq!(checkpoint > 0, automatic);
         drop(disk);
         let mut restarted = start(&config);
-        ready(&mut restarted).await;
+        let route = NodeAddr::tcp(voter, ready_endpoint(&mut restarted).await.parse().unwrap());
         wait_for_leader(&client, &route, &query).await;
         assert_eq!(
             client
@@ -191,7 +190,7 @@ async fn packaged_node_persists_the_selected_automatic_snapshot_policy() {
             Some(libc::SIGKILL)
         );
         let mut recovered = start(&config);
-        ready(&mut recovered).await;
+        let route = NodeAddr::tcp(voter, ready_endpoint(&mut recovered).await.parse().unwrap());
         wait_for_leader(&client, &route, &query).await;
         assert_eq!(
             client

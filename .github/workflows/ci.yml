@@ -1139,6 +1139,30 @@ jobs:
             exit 1
           fi
 
+  shard-postgres-recovery:
+    name: Shard routing and PostgreSQL recovery
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '2'
+      RUSTFLAGS: '-C debuginfo=0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify isolated routing, journal, snapshot and worker recovery
+        run: |
+          pg_bin="$(pg_config --bindir)"
+          test -x "$pg_bin/initdb"
+          export PATH="$pg_bin:$PATH"
+          bash tools/shard_routing_gate.sh --rust
+          bash tools/shard_cluster_gate.sh
+          python3 -B tools/shard_postgres_promotion.py
+      - name: Verify shard policies, placement and layout changes
+        run: |
+          python3 -B scripts/ci_cargo_test.py --locked -p parrot-node --features scheme,postgres --lib --test shard_router
+
   orchestration-postgres-durable:
     name: Orchestration PostgreSQL durable contracts
     runs-on: ubuntu-24.04
@@ -1207,6 +1231,7 @@ jobs:
           export PATH="$pg_bin:$PATH"
           python3 tools/orchestration_postgres_failover.py --cycles 3
           python3 tools/orchestration_postgres_failover.py --lost-ack --cycles 3
+          python3 -B tools/orchestration_postgres_workflow.py
           python3 -B tools/orchestration_postgres_handoff.py --case lease --local-only --cycles 3
           python3 -B tools/orchestration_inspection.py --local-only
           python3 -B tools/orchestration_payment_failover.py

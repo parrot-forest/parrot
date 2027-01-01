@@ -14,7 +14,9 @@ use parrot_node::{
     configuration::NodeSettings,
     runtime::RunningNode,
     sharding::{
-        MemoryEntity, MemoryEntityFactory, ShardConfig, ShardEntity, ShardFactory, ShardRouter,
+        FileShardInputStore, FileShardMigrationSnapshotStore, MemoryEntity, MemoryEntityFactory,
+        PartitionLayout, ShardConfig, ShardEntity, ShardFactory, ShardHostPolicy, ShardInputStore,
+        ShardLifecyclePolicy, ShardMigrationSnapshot, ShardMigrationSnapshotStore, ShardRouter,
     },
     NEcho, NEchoed, NGet, NGetTotal, NGot, NInc, NPut, NSlowEcho, NTotal,
 };
@@ -161,9 +163,76 @@ async fn shard_worker() {
     let config = ShardConfig::new("process", members.clone(), "router-process", authorities);
     #[cfg(feature = "postgres")]
     let router = if std::env::var_os("SHARD_WORKER_MEMORY").is_some() {
-        node.install_memory_shards(config, memory_factory(&events))
+        if std::env::var_os("SHARD_WORKER_PG_INPUT").is_some() {
+            let socket = std::env::var("PARROT_GATE_TEST_SOCKET").expect("isolated gate fixture");
+            let pool = sqlx::PgPool::connect_with(
+                sqlx::postgres::PgConnectOptions::new()
+                    .socket(socket)
+                    .port(5432)
+                    .database("postgres")
+                    .username("postgres")
+                    .application_name(&node.remote.config.node_id),
+            )
+            .await
+            .unwrap();
+            let gate_version: i64 = std::env::var("SHARD_WORKER_INPUT_GATE_VERSION")
+                .expect("managed PostgreSQL input gate version")
+                .parse()
+                .unwrap();
+            let input_pool = pool.clone();
+            let stop_gate =
+                std::path::PathBuf::from(std::env::var_os("SHARD_WORKER_CONFIG").unwrap())
+                    .with_extension("draining");
+            let make_store = move |entity: &ShardEntity| {
+                parrot_node::sharding::postgres::PostgresShardInputStore::from_entity(
+                    input_pool.clone(),
+                    entity,
+                    "managed-process-tenant",
+                    "managed-process-app",
+                    b"counter".to_vec(),
+                    gate_version,
+                    1,
+                    parrot_node::sharding::ShardInputLimits::default(),
+                )
+            };
+            let replay_store = make_store.clone();
+            let input_factory: parrot_node::sharding::ShardInputStoreFactory =
+                Arc::new(move |entity| Ok(Arc::new(make_store(entity)?)));
+            node.install_postgres_memory_shards_with_input_store_factory(
+                config,
+                pool,
+                Arc::new(move |entity| {
+                    let mut counter = SnapshotCounter::from_entity(&entity);
+                    counter.stop_gate = Some(stop_gate.clone());
+                    counter.replay_store = Some(replay_store(&entity)?);
+                    Ok(Box::new(counter))
+                }),
+                parrot_node::sharding::ShardMembership::DirectProbes,
+                ShardHostPolicy::default(),
+                ShardLifecyclePolicy::default(),
+                input_factory,
+            )
             .await
             .unwrap()
+        } else if let Some(root) = std::env::var_os("SHARD_WORKER_INPUT_ROOT") {
+            node.install_memory_shards_with_input_store(
+                config,
+                PartitionLayout::direct("process"),
+                Arc::new(|entity| Ok(Box::new(SnapshotCounter::from_entity(&entity)))),
+                ShardHostPolicy::default(),
+                ShardLifecyclePolicy::default(),
+                Arc::new(
+                    FileShardInputStore::new(root)
+                        .with_lock_policy(Duration::from_secs(5), Duration::from_millis(100)),
+                ),
+            )
+            .await
+            .unwrap()
+        } else {
+            node.install_memory_shards(config, memory_factory(&events))
+                .await
+                .unwrap()
+        }
     } else if std::env::var_os("SHARD_TEST_FENCE").is_some() {
         postgres::install(&node, config, events.clone()).await
     } else {
@@ -171,9 +240,25 @@ async fn shard_worker() {
     };
     #[cfg(not(feature = "postgres"))]
     let router = if std::env::var_os("SHARD_WORKER_MEMORY").is_some() {
-        node.install_memory_shards(config, memory_factory(&events))
+        if let Some(root) = std::env::var_os("SHARD_WORKER_INPUT_ROOT") {
+            node.install_memory_shards_with_input_store(
+                config,
+                PartitionLayout::direct("process"),
+                Arc::new(|entity| Ok(Box::new(SnapshotCounter::from_entity(&entity)))),
+                ShardHostPolicy::default(),
+                ShardLifecyclePolicy::default(),
+                Arc::new(
+                    FileShardInputStore::new(root)
+                        .with_lock_policy(Duration::from_secs(5), Duration::from_millis(100)),
+                ),
+            )
             .await
             .unwrap()
+        } else {
+            node.install_memory_shards(config, memory_factory(&events))
+                .await
+                .unwrap()
+        }
     } else {
         node.install_shards(config, factory(&events)).await.unwrap()
     };
@@ -272,6 +357,42 @@ async fn memory_process_with_authorities(
 ) -> Process {
     worker_with_mode(config, members, authorities, false, None, true).await
 }
+async fn managed_memory_process(
+    config: &std::path::Path,
+    members: &[NodeAddr],
+    authorities: &NodeAddr,
+    input_root: &std::path::Path,
+) -> Process {
+    worker_with_mode_and_input(
+        config,
+        members,
+        std::slice::from_ref(authorities),
+        false,
+        None,
+        true,
+        Some(input_root),
+    )
+    .await
+}
+#[cfg(feature = "postgres")]
+async fn postgres_managed_memory_process(
+    config: &std::path::Path,
+    members: &[NodeAddr],
+    authority: &NodeAddr,
+    gate_version: i64,
+) -> Process {
+    worker_with_mode_and_input_and_pg(
+        config,
+        members,
+        std::slice::from_ref(authority),
+        true,
+        None,
+        true,
+        None,
+        Some(gate_version),
+    )
+    .await
+}
 async fn worker(
     config: &std::path::Path,
     members: &[NodeAddr],
@@ -289,6 +410,50 @@ async fn worker_with_mode(
     swim_seed: Option<&NodeAddr>,
     memory: bool,
 ) -> Process {
+    worker_with_mode_and_input(
+        config,
+        members,
+        authorities,
+        postgres,
+        swim_seed,
+        memory,
+        None,
+    )
+    .await
+}
+async fn worker_with_mode_and_input(
+    config: &std::path::Path,
+    members: &[NodeAddr],
+    authorities: &[NodeAddr],
+    postgres: bool,
+    swim_seed: Option<&NodeAddr>,
+    memory: bool,
+    input_root: Option<&std::path::Path>,
+) -> Process {
+    worker_with_mode_and_input_and_pg(
+        config,
+        members,
+        authorities,
+        postgres,
+        swim_seed,
+        memory,
+        input_root,
+        None,
+    )
+    .await
+}
+#[allow(clippy::too_many_arguments)]
+async fn worker_with_mode_and_input_and_pg(
+    config: &std::path::Path,
+    members: &[NodeAddr],
+    authorities: &[NodeAddr],
+    postgres: bool,
+    swim_seed: Option<&NodeAddr>,
+    memory: bool,
+    input_root: Option<&std::path::Path>,
+    #[cfg(feature = "postgres")] pg_input_gate_version: Option<i64>,
+    #[cfg(not(feature = "postgres"))] _pg_input_gate_version: Option<i64>,
+) -> Process {
     let addresses = |nodes: &[NodeAddr]| {
         nodes
             .iter()
@@ -300,12 +465,23 @@ async fn worker_with_mode(
     cmd.env_remove("SHARD_TEST_SWIM_SEED")
         .env_remove("SHARD_TEST_FENCE")
         .env_remove("SHARD_WORKER_MEMORY")
+        .env_remove("SHARD_WORKER_INPUT_ROOT")
+        .env_remove("SHARD_WORKER_PG_INPUT")
+        .env_remove("SHARD_WORKER_INPUT_GATE_VERSION")
         .env_remove("PARROT_TEST_PG_ADMIN");
     if postgres {
         cmd.env("SHARD_TEST_FENCE", "1");
     }
     if memory {
         cmd.env("SHARD_WORKER_MEMORY", "1");
+    }
+    if let Some(input_root) = input_root {
+        cmd.env("SHARD_WORKER_INPUT_ROOT", input_root);
+    }
+    #[cfg(feature = "postgres")]
+    if let Some(gate_version) = pg_input_gate_version {
+        cmd.env("SHARD_WORKER_PG_INPUT", "1")
+            .env("SHARD_WORKER_INPUT_GATE_VERSION", gate_version.to_string());
     }
     if let Some(seed) = swim_seed {
         cmd.env(
@@ -925,6 +1101,293 @@ struct MemoryCounter {
     entity: ShardEntity,
     events: Arc<Events>,
 }
+
+struct SnapshotCounter {
+    total: u64,
+    stop_gate: Option<std::path::PathBuf>,
+    #[cfg(feature = "postgres")]
+    replay_store: Option<parrot_node::sharding::postgres::PostgresShardInputStore>,
+}
+
+impl SnapshotCounter {
+    fn from_entity(entity: &ShardEntity) -> Self {
+        let total = entity
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| {
+                (snapshot.payload.len() == std::mem::size_of::<u64>()).then(|| {
+                    u64::from_be_bytes(snapshot.payload.as_slice().try_into().expect("u64"))
+                })
+            })
+            .unwrap_or_default();
+        Self {
+            total,
+            stop_gate: None,
+            #[cfg(feature = "postgres")]
+            replay_store: None,
+        }
+    }
+}
+
+impl MemoryEntity for SnapshotCounter {
+    #[cfg(feature = "postgres")]
+    fn receive_staged<'a>(
+        &'a mut self,
+        record: &'a parrot_node::sharding::ShardInputRecord,
+        message: BoxedMessage,
+    ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
+        Box::pin(async move {
+            if let Some(store) = &self.replay_store {
+                let mut wrong = record.clone();
+                wrong.key = "other".into();
+                assert!(store.begin_replay(&wrong).await.is_err());
+                assert!(store.append(wrong).await.is_err());
+                assert!(store.pending(&record.family, "other").await.is_err());
+                assert!(store
+                    .ack(&record.family, "other", &record.operation_id)
+                    .await
+                    .is_err());
+                let Some(mut tx) = store.begin_replay(record).await? else {
+                    return Ok(Box::new(()) as BoxedMessage);
+                };
+                let delta = message.downcast_ref::<NInc>().unwrap().0;
+                sqlx::query("INSERT INTO worker_replay_effects VALUES ($1,$2)")
+                    .bind(&record.operation_id)
+                    .bind(i64::try_from(delta).unwrap())
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                tx.commit().await.unwrap();
+                if delta == 13 {
+                    // Crash after commit, before the handler returns to the worker.
+                    std::fs::write(
+                        self.stop_gate.as_ref().unwrap().with_extension("committed"),
+                        [],
+                    )
+                    .unwrap();
+                    std::future::pending::<()>().await;
+                }
+            }
+            self.receive(message).await
+        })
+    }
+    fn stop(&mut self) -> BoxedFuture<'_, ActorResult<()>> {
+        Box::pin(async move {
+            if let Some(gate) = self.stop_gate.take() {
+                let resume = gate.with_extension("resume");
+                std::fs::write(&gate, []).unwrap();
+                tokio::time::timeout(WAIT, async {
+                    while !resume.exists() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .map_err(|_| ActorError::Timeout)?;
+            }
+            Ok(())
+        })
+    }
+    fn receive<'a>(
+        &'a mut self,
+        message: BoxedMessage,
+    ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
+        Box::pin(async move {
+            if let Some(NInc(value)) = message.downcast_ref::<NInc>() {
+                self.total = self
+                    .total
+                    .checked_add(*value)
+                    .ok_or_else(|| ActorError::MessageHandlingError("counter overflow".into()))?;
+                return Ok(Box::new(NTotal(self.total)) as BoxedMessage);
+            }
+            if message.is::<NGetTotal>() {
+                return Ok(Box::new(NTotal(self.total)) as BoxedMessage);
+            }
+            Err(ActorError::MessageHandlingError(
+                "unsupported snapshot counter message".into(),
+            ))
+        })
+    }
+
+    fn snapshot<'a>(&'a mut self) -> BoxedFuture<'a, ActorResult<Option<Vec<u8>>>> {
+        Box::pin(async move { Ok(Some(self.total.to_be_bytes().to_vec())) })
+    }
+}
+
+fn snapshot_counter_factory(restored: Arc<Mutex<Vec<Option<u64>>>>) -> MemoryEntityFactory {
+    Arc::new(move |entity| {
+        restored
+            .lock()
+            .unwrap()
+            .push(entity.snapshot.as_ref().map(|snapshot| {
+                u64::from_be_bytes(snapshot.payload.as_slice().try_into().expect("u64"))
+            }));
+        Ok(Box::new(SnapshotCounter::from_entity(&entity)))
+    })
+}
+
+#[derive(Clone)]
+struct FailOnceSnapshotStore {
+    inner: FileShardMigrationSnapshotStore,
+    fail_next_transfer: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[derive(Clone)]
+struct CommitThenFailSnapshotStore {
+    inner: FileShardMigrationSnapshotStore,
+}
+
+#[async_trait::async_trait]
+impl ShardMigrationSnapshotStore for FailOnceSnapshotStore {
+    async fn transfer(&self, snapshot: &ShardMigrationSnapshot) -> ActorResult<()> {
+        if self.fail_next_transfer.swap(false, Ordering::AcqRel) {
+            return Err(ActorError::MessageHandlingError(
+                "injected snapshot transfer failure".into(),
+            ));
+        }
+        self.inner.transfer(snapshot).await
+    }
+
+    async fn acquire(
+        &self,
+        family: &str,
+        key: &str,
+        target_layout_revision: u64,
+    ) -> ActorResult<ShardMigrationSnapshot> {
+        self.inner
+            .acquire(family, key, target_layout_revision)
+            .await
+    }
+
+    async fn acquire_optional(
+        &self,
+        family: &str,
+        key: &str,
+        target_layout_revision: u64,
+    ) -> ActorResult<Option<ShardMigrationSnapshot>> {
+        self.inner
+            .acquire_optional(family, key, target_layout_revision)
+            .await
+    }
+}
+
+#[async_trait::async_trait]
+impl ShardMigrationSnapshotStore for CommitThenFailSnapshotStore {
+    async fn transfer(&self, snapshot: &ShardMigrationSnapshot) -> ActorResult<()> {
+        self.inner.transfer(snapshot).await?;
+        Err(ActorError::MessageHandlingError(
+            "injected lost snapshot transfer reply".into(),
+        ))
+    }
+
+    async fn acquire(
+        &self,
+        family: &str,
+        key: &str,
+        target_layout_revision: u64,
+    ) -> ActorResult<ShardMigrationSnapshot> {
+        self.inner
+            .acquire(family, key, target_layout_revision)
+            .await
+    }
+
+    async fn acquire_optional(
+        &self,
+        family: &str,
+        key: &str,
+        target_layout_revision: u64,
+    ) -> ActorResult<Option<ShardMigrationSnapshot>> {
+        self.inner
+            .acquire_optional(family, key, target_layout_revision)
+            .await
+    }
+}
+
+#[derive(Clone)]
+struct CommitThenFailInputStore {
+    inner: FileShardInputStore,
+    lost_replies: Arc<AtomicUsize>,
+    fail_read: Arc<std::sync::atomic::AtomicBool>,
+    fail_ack: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[derive(Clone)]
+struct GenerationBoundInputStore {
+    inner: FileShardInputStore,
+    generation: u64,
+    current_generation: Arc<std::sync::atomic::AtomicU64>,
+    stale_appends: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl ShardInputStore for GenerationBoundInputStore {
+    async fn append(
+        &self,
+        record: parrot_node::sharding::ShardInputRecord,
+    ) -> ActorResult<parrot_node::sharding::ShardInputRecord> {
+        if self.current_generation.load(Ordering::Acquire) != self.generation {
+            self.stale_appends.fetch_add(1, Ordering::AcqRel);
+            return Err(ActorError::MessageHandlingError(
+                "stale generation input store".into(),
+            ));
+        }
+        self.inner.append(record).await
+    }
+
+    async fn pending(
+        &self,
+        family: &str,
+        key: &str,
+    ) -> ActorResult<Vec<parrot_node::sharding::ShardInputRecord>> {
+        self.inner.pending(family, key).await
+    }
+
+    async fn ack(&self, family: &str, key: &str, operation_id: &str) -> ActorResult<()> {
+        self.inner.ack(family, key, operation_id).await
+    }
+}
+
+#[async_trait::async_trait]
+impl ShardInputStore for CommitThenFailInputStore {
+    async fn append(
+        &self,
+        record: parrot_node::sharding::ShardInputRecord,
+    ) -> ActorResult<parrot_node::sharding::ShardInputRecord> {
+        if self
+            .lost_replies
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            let committed = self.inner.append(record).await?;
+            return Err(ActorError::MessageHandlingError(format!(
+                "injected lost input append reply for {}",
+                committed.operation_id
+            )));
+        }
+        self.inner.append(record).await
+    }
+
+    async fn pending(
+        &self,
+        family: &str,
+        key: &str,
+    ) -> ActorResult<Vec<parrot_node::sharding::ShardInputRecord>> {
+        if self.fail_read.swap(false, Ordering::AcqRel) {
+            return Err(ActorError::MessageHandlingError(
+                "injected pending failure".into(),
+            ));
+        }
+        self.inner.pending(family, key).await
+    }
+
+    async fn ack(&self, family: &str, key: &str, operation_id: &str) -> ActorResult<()> {
+        if self.fail_ack.swap(false, Ordering::AcqRel) {
+            return Err(ActorError::MessageHandlingError(
+                "injected ack failure".into(),
+            ));
+        }
+        self.inner.ack(family, key, operation_id).await
+    }
+}
 impl Drop for MemoryCounter {
     fn drop(&mut self) {
         self.events.dropped.fetch_add(1, Ordering::SeqCst);
@@ -1039,6 +1502,36 @@ async fn echo(actor: &dyn ActorRef, value: u64) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn node_shards_own_activation_drain_cancellation_and_actual_retirement() {
+    const CHILD: &str = "PARROT_SHARD_ROUTER_CHILD";
+    if std::env::var(CHILD).as_deref()
+        == Ok("node_shards_own_activation_drain_cancellation_and_actual_retirement")
+    {
+        node_shards_own_activation_drain_cancellation_and_actual_retirement_impl().await;
+        return;
+    }
+    let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "node_shards_own_activation_drain_cancellation_and_actual_retirement",
+            "--show-output",
+        ])
+        .env(
+            CHILD,
+            "node_shards_own_activation_drain_cancellation_and_actual_retirement",
+        )
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "isolated shard router child failed with {}:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+async fn node_shards_own_activation_drain_cancellation_and_actual_retirement_impl() {
     let mut settings = NodeSettings::from_environment(|key| match key {
         "PARROT_NODE_ID" => Some("router-local".into()),
         "PARROT_SCHEME" => Some("mem".into()),
@@ -1442,6 +1935,140 @@ async fn node_shards_own_activation_drain_cancellation_and_actual_retirement() {
     );
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(unpolled))).is_ok());
     assert_eq!(input_drops.load(Ordering::SeqCst), 2);
+
+    let restored = Arc::new(Mutex::new(Vec::new()));
+    let snapshot_root = tempfile::tempdir().unwrap();
+    let snapshot_store = Arc::new(FileShardMigrationSnapshotStore::new(snapshot_root.path()));
+    let snapshot_router = node
+        .install_memory_shards_with_snapshot_store(
+            config("memory-snapshot"),
+            PartitionLayout::direct("memory-snapshot"),
+            snapshot_counter_factory(restored.clone()),
+            ShardHostPolicy::default(),
+            ShardLifecyclePolicy::default(),
+            snapshot_store.clone(),
+        )
+        .await
+        .unwrap();
+    let snapshot_ref = reference(&node, &snapshot_router, "counter").await;
+    assert_eq!(
+        snapshot_ref
+            .send(Box::new(NInc(7)))
+            .await
+            .unwrap()
+            .downcast::<NTotal>()
+            .unwrap()
+            .0,
+        7
+    );
+    snapshot_router.passivate("counter").await.unwrap();
+    let saved = snapshot_store
+        .acquire("memory-snapshot", "counter", 1)
+        .await
+        .unwrap();
+    assert_eq!(saved.state_revision, 1);
+    assert_eq!(saved.payload, 7_u64.to_be_bytes());
+    assert_eq!(
+        snapshot_ref
+            .send(Box::new(NGetTotal))
+            .await
+            .unwrap()
+            .downcast::<NTotal>()
+            .unwrap()
+            .0,
+        7,
+        "cold activation must restore the business snapshot"
+    );
+    snapshot_router.passivate("counter").await.unwrap();
+    assert_eq!(
+        snapshot_store
+            .acquire("memory-snapshot", "counter", 1)
+            .await
+            .unwrap()
+            .state_revision,
+        2
+    );
+    assert_eq!(*restored.lock().unwrap(), vec![None, Some(7)]);
+    assert_eq!(
+        snapshot_ref
+            .send(Box::new(NInc(4)))
+            .await
+            .unwrap()
+            .downcast::<NTotal>()
+            .unwrap()
+            .0,
+        11
+    );
+
+    let flaky_root = tempfile::tempdir().unwrap();
+    let flaky = Arc::new(FailOnceSnapshotStore {
+        inner: FileShardMigrationSnapshotStore::new(flaky_root.path()),
+        fail_next_transfer: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    });
+    let flaky_router = node
+        .install_memory_shards_with_snapshot_store(
+            config("memory-snapshot-retry"),
+            PartitionLayout::direct("memory-snapshot-retry"),
+            snapshot_counter_factory(Arc::new(Mutex::new(Vec::new()))),
+            ShardHostPolicy::default(),
+            ShardLifecyclePolicy::default(),
+            flaky.clone(),
+        )
+        .await
+        .unwrap();
+    let flaky_ref = reference(&node, &flaky_router, "counter").await;
+    flaky_ref.send(Box::new(NInc(3))).await.unwrap();
+    assert!(
+        flaky_router.passivate("counter").await.is_err(),
+        "injected snapshot failure must be observable"
+    );
+    flaky_router
+        .passivate("counter")
+        .await
+        .expect("retirement must be retryable after snapshot failure");
+    assert_eq!(
+        flaky
+            .inner
+            .acquire("memory-snapshot-retry", "counter", 1)
+            .await
+            .unwrap()
+            .payload,
+        3_u64.to_be_bytes()
+    );
+
+    let ambiguous_root = tempfile::tempdir().unwrap();
+    let ambiguous = Arc::new(CommitThenFailSnapshotStore {
+        inner: FileShardMigrationSnapshotStore::new(ambiguous_root.path()),
+    });
+    let ambiguous_router = node
+        .install_memory_shards_with_snapshot_store(
+            config("memory-snapshot-ambiguous"),
+            PartitionLayout::direct("memory-snapshot-ambiguous"),
+            snapshot_counter_factory(Arc::new(Mutex::new(Vec::new()))),
+            ShardHostPolicy::default(),
+            ShardLifecyclePolicy::default(),
+            ambiguous.clone(),
+        )
+        .await
+        .unwrap();
+    let ambiguous_ref = reference(&node, &ambiguous_router, "counter").await;
+    ambiguous_ref.send(Box::new(NInc(8))).await.unwrap();
+    ambiguous_router
+        .passivate("counter")
+        .await
+        .expect("a committed snapshot with a lost reply must reconcile");
+    assert_eq!(
+        ambiguous
+            .inner
+            .acquire("memory-snapshot-ambiguous", "counter", 1)
+            .await
+            .unwrap()
+            .payload,
+        8_u64.to_be_bytes()
+    );
+    ambiguous_router.close().await.unwrap();
+
+    flaky_router.close().await.unwrap();
     router.close().await.unwrap();
     router.close().await.unwrap();
     assert!(a.send(Box::new(NEcho(1))).await.is_err());
@@ -1527,6 +2154,12 @@ async fn node_shards_own_activation_drain_cancellation_and_actual_retirement() {
     })
     .await
     .expect("timed-out node did not finish actor retirement");
+    let shutdown_snapshot = snapshot_store
+        .acquire("memory-snapshot", "counter", 1)
+        .await
+        .unwrap();
+    assert_eq!(shutdown_snapshot.state_revision, 3);
+    assert_eq!(shutdown_snapshot.payload, 11_u64.to_be_bytes());
     assert_eq!(ActorSystem::status(node.thread.as_ref()).active_actors, 0);
     assert_eq!(
         stalled_events.created.lock().unwrap().len(),
@@ -1545,4 +2178,661 @@ async fn node_shards_own_activation_drain_cancellation_and_actual_retirement() {
         bounded_events.created.lock().unwrap().len(),
         bounded_events.dropped.load(Ordering::SeqCst)
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn managed_memory_input_store_replays_tell_after_passivation() {
+    let settings = NodeSettings::from_environment(|key| match key {
+        "PARROT_NODE_ID" => Some("input-router-local".into()),
+        "PARROT_SCHEME" => Some("mem".into()),
+        "PARROT_ACTORS" => Some("".into()),
+        _ => None,
+    })
+    .unwrap();
+    let node = RunningNode::start(&settings).await.unwrap();
+    let routes = vec![NodeAddr::mem("input-router-authority")];
+    let members = vec![NodeAddr::mem("input-router-local")];
+    let directory_data = tempfile::tempdir().unwrap();
+    let mut directory = NetworkDirectory::start_with_timing(
+        directory_data.path(),
+        "input-router-test",
+        RemoteConfig::mem("input-router-authority"),
+        vec![],
+        Arc::new(Empty),
+        DirectoryTiming {
+            election_ms: 100,
+            heartbeat_ms: 20,
+            rpc_timeout_ms: 500,
+        },
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(WAIT, async {
+        while directory.handle().observation().role != Role::Leader {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let config = ShardConfig::new("memory-input-staging", members, "input-router-test", routes);
+    let input_root = tempfile::tempdir().unwrap();
+    let input_store = FileShardInputStore::new(input_root.path());
+    let staged_store = Arc::new(CommitThenFailInputStore {
+        inner: input_store.clone(),
+        lost_replies: Arc::new(AtomicUsize::new(1)),
+        fail_read: Default::default(),
+        fail_ack: Default::default(),
+    });
+    let router = node
+        .install_memory_shards_with_input_store(
+            config,
+            PartitionLayout::direct("memory-input-staging"),
+            Arc::new(|entity| Ok(Box::new(SnapshotCounter::from_entity(&entity)))),
+            ShardHostPolicy::default(),
+            ShardLifecyclePolicy::default(),
+            staged_store.clone(),
+        )
+        .await
+        .unwrap();
+    let actor = reference(&node, &router, "counter").await;
+    assert_eq!(
+        actor
+            .send_with_timeout(Box::new(NGetTotal), Some(WAIT))
+            .await
+            .expect("initial managed input activation")
+            .downcast::<NTotal>()
+            .unwrap()
+            .0,
+        0
+    );
+    actor.send(Box::new(NInc(1))).await.unwrap();
+    router.passivate("counter").await.unwrap();
+    actor.deliver(Box::new(NInc(5))).await.unwrap();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if input_store
+                .pending("memory-input-staging", "counter")
+                .await
+                .unwrap()
+                .len()
+                == 1
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("passivated host must persist the new TELL");
+    // This installation supplies durable input staging only. Business state
+    // starts from a fresh generation, so the replayed NInc(5) yields 5.
+    assert_eq!(generation(actor.as_ref()).await, 5);
+    assert!(input_store
+        .pending("memory-input-staging", "counter")
+        .await
+        .unwrap()
+        .is_empty());
+
+    // Both append replies can be lost after committing the same operation.
+    // The next read must recover it once and block live work until confirmed.
+    router.passivate("counter").await.unwrap();
+    staged_store.lost_replies.store(2, Ordering::Release);
+    staged_store.fail_read.store(true, Ordering::Release);
+    staged_store.fail_ack.store(true, Ordering::Release);
+    actor.deliver(Box::new(NInc(11))).await.unwrap();
+    for reason in ["injected pending failure", "injected ack failure"] {
+        let err = actor
+            .send_with_timeout(Box::new(NInc(100)), Some(WAIT))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+        assert_eq!(
+            input_store
+                .pending("memory-input-staging", "counter")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+    assert_eq!(staged_store.lost_replies.load(Ordering::Acquire), 0);
+    assert_eq!(generation(actor.as_ref()).await, 11);
+    assert!(input_store
+        .pending("memory-input-staging", "counter")
+        .await
+        .unwrap()
+        .is_empty());
+
+    let factory_root = tempfile::tempdir().unwrap();
+    let factory_calls = Arc::new(AtomicUsize::new(0));
+    let factory_calls_for_store = factory_calls.clone();
+    let current_generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let current_generation_for_store = current_generation.clone();
+    let stale_appends = Arc::new(AtomicUsize::new(0));
+    let stale_appends_for_store = stale_appends.clone();
+    let factory_root_path = factory_root.path().to_owned();
+    let factory_router = node
+        .install_memory_shards_with_input_store_factory(
+            ShardConfig::new(
+                "memory-input-factory",
+                vec![NodeAddr::mem("input-router-local")],
+                "input-router-test",
+                vec![NodeAddr::mem("input-router-authority")],
+            ),
+            PartitionLayout::direct("memory-input-factory"),
+            Arc::new(|entity| Ok(Box::new(SnapshotCounter::from_entity(&entity)))),
+            ShardHostPolicy::default(),
+            ShardLifecyclePolicy::default(),
+            Arc::new(move |entity| {
+                factory_calls_for_store.fetch_add(1, Ordering::SeqCst);
+                current_generation_for_store.store(entity.generation, Ordering::Release);
+                Ok(Arc::new(GenerationBoundInputStore {
+                    inner: FileShardInputStore::new(&factory_root_path),
+                    generation: entity.generation,
+                    current_generation: current_generation_for_store.clone(),
+                    stale_appends: stale_appends_for_store.clone(),
+                }) as Arc<dyn ShardInputStore>)
+            }),
+        )
+        .await
+        .unwrap();
+    let factory_ref = reference(&node, &factory_router, "counter").await;
+    factory_ref.send(Box::new(NInc(2))).await.unwrap();
+    factory_router.passivate("counter").await.unwrap();
+    current_generation.store(0, Ordering::Release);
+    factory_ref.deliver(Box::new(NInc(3))).await.unwrap();
+    // The fresh generation stages the TELL with its own store and immediately
+    // replays it. The old store is fenced by the generation guard and is never
+    // asked to append after retirement.
+    assert_eq!(generation(factory_ref.as_ref()).await, 3);
+    assert_eq!(factory_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(stale_appends.load(Ordering::SeqCst), 0);
+    assert!(FileShardInputStore::new(factory_root.path())
+        .pending("memory-input-factory", "counter")
+        .await
+        .unwrap()
+        .is_empty());
+    factory_router.close().await.unwrap();
+    router.close().await.unwrap();
+    node.shutdown().await.unwrap();
+    directory.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn managed_memory_input_store_replays_after_worker_process_restart() {
+    use std::net::TcpListener;
+
+    let root = tempfile::tempdir().unwrap();
+    let worker_name = "input-restart-worker.test";
+    let authority_name = "input-restart-directory.test";
+    let client_name = "input-restart-client.test";
+    certificates(root.path(), &[worker_name, authority_name, client_name]);
+    let worker_socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let authority_socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let worker_addr = worker_socket.local_addr().unwrap();
+    let authority_addr = authority_socket.local_addr().unwrap();
+    let worker = NodeAddr::tcp(worker_name, worker_addr);
+    let authority = NodeAddr::tcp(authority_name, authority_addr);
+    let config = root.path().join("worker.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[remote.node]\nnode_id={worker_name:?}\nbind={:?}\n[remote.security]\nmode='mtls'\ncert_path={:?}\nkey_path={:?}\nca_path={:?}\n",
+            worker_addr.to_string(),
+            root.path().join(format!("{worker_name}.pem")),
+            root.path().join(format!("{worker_name}.key")),
+            root.path().join("ca.pem")
+        ),
+    )
+    .unwrap();
+    drop(authority_socket);
+    std::fs::create_dir(root.path().join("directory")).unwrap();
+    let mut directory = NetworkDirectory::start_with_timing(
+        root.path().join("directory"),
+        "router-process",
+        RemoteConfig::tcp(authority_name, Some(authority_addr)).with_mtls(
+            tls(root.path(), authority_name),
+            vec![worker_name.into(), client_name.into()],
+        ),
+        vec![],
+        Arc::new(Empty),
+        DirectoryTiming {
+            election_ms: 100,
+            heartbeat_ms: 20,
+            rpc_timeout_ms: 500,
+        },
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(WAIT, async {
+        while directory.handle().observation().role != Role::Leader {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(worker_socket);
+
+    let input_root = root.path().join("input");
+    std::fs::create_dir(&input_root).unwrap();
+    let input_store = FileShardInputStore::new(&input_root);
+    let members = vec![worker.clone()];
+    let mut process = managed_memory_process(&config, &members, &authority, &input_root).await;
+    let remote = RemoteActorSystem::new(
+        RemoteConfig::tcp(client_name, None).with_mtls(tls(root.path(), client_name), vec![]),
+        Arc::new(Empty),
+    )
+    .unwrap();
+    remote.start().await.unwrap();
+    remote.connect(&worker).await.unwrap();
+    let actor = remote
+        .remote_ref("parrot://input-restart-worker.test/shards/process/counter")
+        .unwrap();
+    let _initial_generation = generation(&actor).await;
+    control(&remote, worker_name, "passivate", "counter").await;
+    actor.deliver(Box::new(NInc(5))).await.unwrap();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if input_store
+                .pending("process", "counter")
+                .await
+                .unwrap()
+                .len()
+                == 1
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("worker must persist TELL before process termination");
+    assert_eq!(
+        input_store
+            .pending("process", "counter")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Explicit passivation has already released the generation. Killing the
+    // worker now exercises a real process boundary while the durable TELL is
+    // still pending, and the replacement can claim the cold key normally.
+    finish(process, true).await;
+
+    process = managed_memory_process(&config, &members, &authority, &input_root).await;
+    remote.connect(&worker).await.unwrap();
+    let restarted = remote
+        .remote_ref("parrot://input-restart-worker.test/shards/process/counter")
+        .unwrap();
+    assert_eq!(generation(&restarted).await, 5);
+    assert!(input_store
+        .pending("process", "counter")
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(generation(&restarted).await, 5);
+    finish(process, false).await;
+    remote.shutdown().await.unwrap();
+    directory.close().await.unwrap();
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "use bash tools/shard_routing_gate.sh --rust to prepare an isolated PostgreSQL database"]
+async fn postgres_managed_memory_input_survives_fenced_worker_takeover() {
+    use parrot_node::sharding::postgres::{InputRoute, PostgresShardInputStore};
+    use std::net::TcpListener;
+
+    let socket = std::env::var("PARROT_GATE_TEST_SOCKET").expect("isolated gate fixture");
+    let pool = sqlx::PgPool::connect_with(
+        sqlx::postgres::PgConnectOptions::new()
+            .socket(&socket)
+            .port(5432)
+            .database("postgres")
+            .username("postgres"),
+    )
+    .await
+    .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let worker_name = "pg-input-worker.test";
+    let authority_name = "pg-input-directory.test";
+    let client_name = "pg-input-client.test";
+    // The original client's ordered TELL grant must be retired after restart.
+    let receiver_state = root.path().join("receiver-state");
+    std::fs::create_dir(&receiver_state).unwrap();
+    certificates(root.path(), &[worker_name, authority_name, client_name]);
+    let worker_socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let authority_socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let worker_addr = worker_socket.local_addr().unwrap();
+    let authority_addr = authority_socket.local_addr().unwrap();
+    let worker = NodeAddr::tcp(worker_name, worker_addr);
+    let authority = NodeAddr::tcp(authority_name, authority_addr);
+    let config = root.path().join("worker.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[remote.node]\nnode_id={worker_name:?}\nbind={:?}\n[remote.security]\nmode='mtls'\ncert_path={:?}\nkey_path={:?}\nca_path={:?}\n[remote.reorder.receiver_state]\ndirectory={receiver_state:?}\nrealm='managed-process'\n",
+            worker_addr.to_string(),
+            root.path().join(format!("{worker_name}.pem")),
+            root.path().join(format!("{worker_name}.key")),
+            root.path().join("ca.pem")
+        ),
+    )
+    .unwrap();
+    drop(authority_socket);
+    std::fs::create_dir(root.path().join("directory")).unwrap();
+    let mut directory = NetworkDirectory::start_with_timing(
+        root.path().join("directory"),
+        "router-process",
+        RemoteConfig::tcp(authority_name, Some(authority_addr)).with_mtls(
+            tls(root.path(), authority_name),
+            vec![worker_name.into(), client_name.into()],
+        ),
+        vec![],
+        Arc::new(Empty),
+        DirectoryTiming {
+            election_ms: 100,
+            heartbeat_ms: 20,
+            rpc_timeout_ms: 500,
+        },
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(WAIT, async {
+        while directory.handle().observation().role != Role::Leader {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(worker_socket);
+
+    let members = vec![worker.clone()];
+    let remote = RemoteActorSystem::new(
+        RemoteConfig::tcp(client_name, None).with_mtls(tls(root.path(), client_name), vec![]),
+        Arc::new(Empty),
+    )
+    .unwrap();
+    remote.start().await.unwrap();
+    let tenant = "managed-process-tenant";
+    sqlx::query("CREATE TABLE worker_replay_effects (operation_id text, delta bigint)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let application = "managed-process-app";
+    let family = "process";
+    let unit = b"counter";
+    let group = "router-process";
+    let resource = "/shards/process/counter";
+    let old_ticket = uuid::Uuid::from_u128(0x1111);
+    let new_ticket = uuid::Uuid::from_u128(0x2222);
+    let installed: String =
+        sqlx::query_scalar("SELECT parrot_shard.install($1,$2,2,$3,$4::uuid)::text")
+            .bind(group)
+            .bind(resource)
+            .bind(worker_name)
+            .bind(old_ticket.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(installed, old_ticket.to_string());
+    let created: i64 = sqlx::query_scalar("SELECT parrot_shard.create_route($1,$2,$3,$4,$5,$6,$7)")
+        .bind(tenant)
+        .bind(application)
+        .bind(family)
+        .bind(unit)
+        .bind(1_i64)
+        .bind(group)
+        .bind(resource)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(created, 1);
+    let active: i64 = sqlx::query_scalar(
+        "SELECT parrot_shard.activate_route($1,$2,$3,$4,$5,$6,$7,$8,$9::uuid,$10)",
+    )
+    .bind(tenant)
+    .bind(application)
+    .bind(family)
+    .bind(unit)
+    .bind(created)
+    .bind(1_i64)
+    .bind(group)
+    .bind(resource)
+    .bind(old_ticket.to_string())
+    .bind(0_i64)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(active, 2);
+    let mut process = postgres_managed_memory_process(&config, &members, &authority, active).await;
+    remote.connect(&worker).await.unwrap();
+    let actor = remote
+        .remote_ref("parrot://pg-input-worker.test/shards/process/counter")
+        .unwrap();
+    assert_eq!(generation(&actor).await, 0);
+    let old_store = PostgresShardInputStore::new(
+        pool.clone(),
+        InputRoute::new(
+            tenant,
+            application,
+            family,
+            unit.to_vec(),
+            active,
+            1,
+            group,
+            resource,
+            old_ticket,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Admit the TELL during drain, before revocation. No grace period may
+    // extend the old generation's business write access beyond release.
+    tokio::join!(
+        control(&remote, worker_name, "passivate", "counter"),
+        async {
+            tokio::time::timeout(WAIT, async {
+                while !config.with_extension("draining").exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                actor.deliver(Box::new(NInc(5))).await.unwrap();
+                while old_store.pending(family, "counter").await.unwrap().len() != 1 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                std::fs::write(config.with_extension("resume"), []).unwrap();
+            })
+            .await
+            .expect("PostgreSQL worker must persist TELL while draining");
+        }
+    );
+    let after_passivate: Option<String> = sqlx::query_scalar(
+        "SELECT ticket::text FROM parrot_shard.authority WHERE directory_group=$1 AND resource=$2",
+    )
+    .bind(group)
+    .bind(resource)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(after_passivate, None);
+    assert!(old_store.pending(family, "counter").await.is_err());
+    assert!(
+        sqlx::query("SELECT parrot_shard.require_current($1,$2,$3::uuid)")
+            .bind(group)
+            .bind(resource)
+            .bind(old_ticket.to_string())
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+    finish(process, true).await;
+    let installed: String =
+        sqlx::query_scalar("SELECT parrot_shard.install($1,$2,3,$3,$4::uuid)::text")
+            .bind(group)
+            .bind(resource)
+            .bind(worker_name)
+            .bind(new_ticket.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(installed, new_ticket.to_string());
+    let frozen: i64 = sqlx::query_scalar("SELECT parrot_shard.freeze_route($1,$2,$3,$4,$5)")
+        .bind(tenant)
+        .bind(application)
+        .bind(family)
+        .bind(unit)
+        .bind(active)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let sealed: i64 = sqlx::query_scalar("SELECT parrot_shard.seal_route($1,$2,$3,$4,$5,$6)")
+        .bind(tenant)
+        .bind(application)
+        .bind(family)
+        .bind(unit)
+        .bind(frozen)
+        .bind(0_i64)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let successor: i64 = sqlx::query_scalar(
+        "SELECT parrot_shard.activate_route($1,$2,$3,$4,$5,$6,$7,$8,$9::uuid,$10)",
+    )
+    .bind(tenant)
+    .bind(application)
+    .bind(family)
+    .bind(unit)
+    .bind(sealed)
+    .bind(1_i64)
+    .bind(group)
+    .bind(resource)
+    .bind(new_ticket.to_string())
+    .bind(0_i64)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(successor, 5);
+    process = postgres_managed_memory_process(&config, &members, &authority, successor).await;
+    remote.connect(&worker).await.unwrap();
+    let restarted = remote
+        .remote_ref("parrot://pg-input-worker.test/shards/process/counter")
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(WAIT, generation(&restarted))
+            .await
+            .unwrap(),
+        5
+    );
+    let active_ticket: String = sqlx::query_scalar(
+        "SELECT ticket::text FROM parrot_shard.authority WHERE directory_group=$1 AND resource=$2",
+    )
+    .bind(group)
+    .bind(resource)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_ne!(active_ticket, new_ticket.to_string());
+    assert!(sqlx::query_scalar::<_, ()>(
+        "SELECT parrot_shard.require_route($1,$2,$3,$4,$5,$6,$7,$8,$9::uuid)",
+    )
+    .bind(tenant)
+    .bind(application)
+    .bind(family)
+    .bind(unit)
+    .bind(successor)
+    .bind(1_i64)
+    .bind(group)
+    .bind(resource)
+    .bind(&active_ticket)
+    .fetch_one(&pool)
+    .await
+    .is_ok());
+    let new_store = PostgresShardInputStore::new(
+        pool.clone(),
+        InputRoute::new(
+            tenant,
+            application,
+            family,
+            unit.to_vec(),
+            successor,
+            1,
+            group,
+            resource,
+            uuid::Uuid::parse_str(&active_ticket).unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(new_store
+        .pending(family, "counter")
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(generation(&restarted).await, 5);
+    control(&remote, worker_name, "passivate", "counter").await;
+    assert!(new_store.pending(family, "counter").await.is_err());
+    restarted.deliver(Box::new(NInc(7))).await.unwrap();
+    // A remote TELL receipt only proves transport admission. Wait for the
+    // second distinct durable operation before observing business state.
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let receipts: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM parrot_shard.managed_input WHERE tenant=$1 AND application=$2 AND family=$3 AND unit_key=$4 AND entity_key='counter' AND acknowledged",
+            )
+            .bind(tenant).bind(application).bind(family).bind(unit)
+            .fetch_one(&pool).await.unwrap();
+            if receipts >= 2 {
+                assert_eq!(receipts, 2);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.expect("freshly activated generation must acknowledge the second TELL");
+    assert_eq!(generation(&restarted).await, 7);
+    assert_eq!(generation(&restarted).await, 7);
+    control(&remote, worker_name, "passivate", "counter").await;
+    restarted.deliver(Box::new(NInc(13))).await.unwrap();
+    tokio::time::timeout(WAIT, async {
+        while !config.with_extension("committed").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("worker must commit effect before crash");
+    finish(process, true).await;
+    process = postgres_managed_memory_process(&config, &members, &authority, successor).await;
+    remote.connect(&worker).await.unwrap();
+    let recovered = remote
+        .remote_ref("parrot://pg-input-worker.test/shards/process/counter")
+        .unwrap();
+    // This test has no memory snapshot. No already committed TELL should run again.
+    assert_eq!(
+        tokio::time::timeout(WAIT, generation(&recovered))
+            .await
+            .unwrap(),
+        0
+    );
+    let effects: Vec<i64> = sqlx::query_scalar(
+        "SELECT e.delta FROM worker_replay_effects e JOIN parrot_shard.managed_input i USING (operation_id) WHERE i.tenant=$1 AND i.acknowledged ORDER BY i.sequence"
+    ).bind(tenant).fetch_all(&pool).await.unwrap();
+    assert_eq!(effects, [5, 7, 13]);
+    let remaining: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM parrot_shard.managed_input WHERE tenant=$1 AND NOT acknowledged",
+    )
+    .bind(tenant)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(remaining, 0);
+    finish(process, false).await;
+    sqlx::query("DROP TABLE worker_replay_effects")
+        .execute(&pool)
+        .await
+        .unwrap();
+    remote.shutdown().await.unwrap();
+    directory.close().await.unwrap();
+    pool.close().await;
 }

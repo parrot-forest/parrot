@@ -97,7 +97,10 @@ impl Host {
         if let Some(entry) = self.entities.remove(key) {
             self.bucket_loads[entry.bucket] -= 1;
         }
-        for (context, work) in queue {
+        self.remove_input_store(key);
+        for (context, mut work) in queue {
+            work.stage_after_activation = work.reply.is_none()
+                && (self.input_store_factory.is_some() || self.input_store.is_some());
             trace::scope(context, self.dispatch(work, ctx)).await;
         }
     }

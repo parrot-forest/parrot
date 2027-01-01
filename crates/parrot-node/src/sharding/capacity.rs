@@ -196,6 +196,9 @@ pub(crate) struct Installation {
     pub(crate) policy: ShardHostPolicy,
     pub(crate) budget: Option<Arc<Budget>>,
     pub(crate) authorities: Option<super::ShardAuthorityGroups>,
+    pub(crate) snapshot_store: Option<Arc<dyn super::ShardMigrationSnapshotStore>>,
+    pub(crate) input_store: Option<Arc<dyn super::ShardInputStore>>,
+    pub(crate) input_store_factory: Option<super::ShardInputStoreFactory>,
 }
 
 pub(crate) struct Budget {

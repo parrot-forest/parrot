@@ -27,6 +27,7 @@ use parrot_api::{
     types::{ActorResult, BoxedActorRef, BoxedFuture, BoxedMessage},
 };
 use parrot_remote::{
+    codec_registry::CodecRegistry,
     roles::directory::ownership::{
         OwnershipClusterClient, OwnershipCommand, OwnershipOutcome, OwnershipRecord,
         OwnershipStatus, OwnershipValue,
@@ -66,14 +67,19 @@ pub(crate) mod capacity;
 pub use capacity::{
     ShardCapacityPlan, ShardLoad, ShardMessageCost, ShardNodeCapacity, ShardNodePolicy,
 };
+mod migration_limit;
+mod placement_policy;
+pub use placement_policy::{ShardNodeDescriptor, ShardNodeObservation, ShardPlacementPolicy};
 mod policy;
 pub use layout::{PartitionHashAlgorithm, PartitionKeyCodec, PartitionLayout, PartitionMode};
 pub use lifecycle::ShardLifecyclePolicy;
 pub use migration::{
-    FileShardMigrationSnapshotStore, FileShardMigrationStore, ShardMigrationController,
-    ShardMigrationPhase, ShardMigrationPlan, ShardMigrationSnapshot, ShardMigrationSnapshotStore,
-    ShardMigrationStore, MAX_SHARD_MIGRATION_SNAPSHOT_BYTES,
+    FileShardInputStore, FileShardMigrationSnapshotStore, FileShardMigrationStore,
+    ShardInputLimits, ShardInputRecord, ShardInputStore, ShardInputStoreFactory,
+    ShardMigrationController, ShardMigrationPhase, ShardMigrationPlan, ShardMigrationSnapshot,
+    ShardMigrationSnapshotStore, ShardMigrationStore, MAX_SHARD_MIGRATION_SNAPSHOT_BYTES,
 };
+pub use migration_limit::{ShardMigrationLimiter, ShardMigrationLimits};
 pub use policy::ShardHostPolicy;
 
 /// Operator-owned routing and resource limits. Members are exact authenticated
@@ -159,6 +165,9 @@ pub struct ShardEntity {
     pub resource: String,
     pub generation: u64,
     pub value: Option<OwnershipValue>,
+    /// Latest application snapshot restored from the optional snapshot store.
+    /// The factory owns the decoding policy and may ignore this field.
+    pub snapshot: Option<ShardMigrationSnapshot>,
     authority: OwnershipClusterClient,
     #[cfg(feature = "postgres")]
     effect_ticket: Option<postgres::Activation>,
@@ -264,8 +273,25 @@ pub trait MemoryEntity: Send {
         message: BoxedMessage,
     ) -> BoxedFuture<'a, ActorResult<BoxedMessage>>;
 
+    /// Replay a durable TELL. Business handlers can use the stable operation
+    /// identity to reconcile a crash between applying and acknowledging it.
+    /// The default preserves the at-least-once behavior of ordinary handlers.
+    fn receive_staged<'a>(
+        &'a mut self,
+        _record: &'a ShardInputRecord,
+        message: BoxedMessage,
+    ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
+        self.receive(message)
+    }
+
     fn stop<'a>(&'a mut self) -> BoxedFuture<'a, ActorResult<()>> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// Return a business snapshot before explicit or idle retirement.
+    /// `None` preserves the historical no-snapshot behavior.
+    fn snapshot<'a>(&'a mut self) -> BoxedFuture<'a, ActorResult<Option<Vec<u8>>>> {
+        Box::pin(async { Ok(None) })
     }
 }
 
@@ -304,6 +330,7 @@ pub enum ShardMembership {
 }
 
 struct Placement {
+    trusted: Option<(u64, u64)>,
     configured: Arc<HashRing>,
     ring: Arc<HashRing>,
     routes: Arc<BTreeMap<String, NodeAddr>>,
@@ -356,6 +383,7 @@ impl Placement {
         };
         Ok(Self {
             ring: active,
+            trusted: None,
             configured,
             routes: Arc::new(routes),
             layout,
@@ -368,6 +396,12 @@ impl Placement {
         }
     }
     fn destination(&self, key: &str) -> Option<&str> {
+        if self
+            .trusted
+            .is_some_and(|(_, expires)| placement_policy::expired(expires))
+        {
+            return None;
+        }
         self.node_in(&self.ring, key)
     }
     fn route(&self, key: &str) -> Option<NodeAddr> {
@@ -397,6 +431,10 @@ struct Work {
     _activity: Option<host::Activity>,
     _permit: OwnedSemaphorePermit,
     charge: Option<capacity::Charge>,
+    /// Ask the newly activated generation to durably accept this TELL before
+    /// replaying it. This is used when the previous generation has already
+    /// exited and its per-generation store is no longer valid.
+    stage_after_activation: bool,
 }
 impl Work {
     fn complete(self, result: ActorResult<BoxedMessage>) {
@@ -414,11 +452,11 @@ impl Work {
     }
 }
 enum Command {
-    Work(Work),
+    Work(Box<Work>),
     Passivate(String, Reply),
     SweepIdle(oneshot::Sender<Vec<(String, host::Cell)>>),
     FinishIdle(String, ActorResult<()>),
-    Rebalance(Placement, Reply),
+    Rebalance(Arc<BTreeMap<String, NodeAddr>>, Placement, Reply),
     Refresh(Placement, Reply),
     Close(Reply),
 }
@@ -510,13 +548,15 @@ impl ShardRouter {
     /// Empty membership drains all local entities. Fenced routers monitor only
     /// the endpoints in the latest operator-supplied membership.
     pub async fn update_members(&self, members: Vec<NodeAddr>) -> ActorResult<()> {
-        let layout = self
-            .0
-            .placement
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .layout
-            .clone();
+        let (routes, layout) = {
+            let current = self.0.placement.read().unwrap_or_else(|e| e.into_inner());
+            if current.trusted.is_some() {
+                return Err(error(
+                    "trusted shard placement requires a newer descriptor revision",
+                ));
+            }
+            (current.routes.clone(), current.layout.clone())
+        };
         let replacement = Placement::new(
             members,
             &self.0.remote,
@@ -526,7 +566,7 @@ impl ShardRouter {
         )
         .await?;
         self.0
-            .control(|tx| Command::Rebalance(replacement, tx), false)
+            .control(|tx| Command::Rebalance(routes, replacement, tx), false)
             .await
     }
 
@@ -545,6 +585,16 @@ impl ShardRouter {
     /// entities before this call returns, and the returned plan is `Complete`
     /// only after that receipt is received.
     pub async fn apply_layout_migration(
+        &self,
+        plan: ShardMigrationPlan,
+    ) -> ActorResult<ShardMigrationPlan> {
+        if plan.snapshot_manifest.is_some() {
+            return Err(error("bound snapshots require a migration controller"));
+        }
+        self.advance_layout_migration(plan).await
+    }
+
+    async fn advance_layout_migration(
         &self,
         mut plan: ShardMigrationPlan,
     ) -> ActorResult<ShardMigrationPlan> {
@@ -574,13 +624,18 @@ impl ShardRouter {
             }
             ShardMigrationPhase::Acquire => {
                 if current == plan.source {
-                    let members = self
-                        .0
-                        .placement
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .members();
-                    let replacement = Placement::new(
+                    let (routes, members, trusted) = {
+                        let placement = self.0.placement.read().unwrap_or_else(|e| e.into_inner());
+                        if *placement.layout != plan.source {
+                            return Err(error("shard migration source layout is stale"));
+                        }
+                        (
+                            placement.routes.clone(),
+                            placement.members(),
+                            placement.trusted,
+                        )
+                    };
+                    let mut replacement = Placement::new(
                         members,
                         &self.0.remote,
                         self.0.membership,
@@ -588,8 +643,9 @@ impl ShardRouter {
                         Arc::new(plan.target.clone()),
                     )
                     .await?;
+                    replacement.trusted = trusted;
                     self.0
-                        .control(|tx| Command::Rebalance(replacement, tx), false)
+                        .control(|tx| Command::Rebalance(routes, replacement, tx), false)
                         .await?;
                 } else if current != plan.target {
                     return Err(error("shard migration has an unknown current layout"));
@@ -695,7 +751,15 @@ impl ShardRouter {
             layout,
             lifecycle,
             authorities,
+            snapshot_store,
+            input_store,
+            input_store_factory,
         } = installation;
+        if input_store.is_some() && input_store_factory.is_some() {
+            return Err(error(
+                "shard input store and per-activation factory are mutually exclusive",
+            ));
+        }
         policy.validate(&config)?;
         lifecycle.validate()?;
         layout.validate()?;
@@ -784,6 +848,11 @@ impl ShardRouter {
                     factory,
                     fencing: fencing.clone(),
                     placement: shared_placement.clone(),
+                    family: config.name.clone(),
+                    snapshot_store,
+                    input_store,
+                    input_store_factory,
+                    input_stores: Arc::new(std::sync::Mutex::new(HashMap::new())),
                     entities: HashMap::new(),
                     limit: config.max_entities,
                     timeout: config.authority_timeout,
@@ -960,7 +1029,7 @@ impl RoutedRef {
                 let (tx, rx) = oneshot::channel();
                 self.shared
                     .enqueue(
-                        Command::Work(Work {
+                        Command::Work(Box::new(Work {
                             charge,
                             family: self.shared.prefix(false),
                             key: self.key.clone(),
@@ -971,7 +1040,8 @@ impl RoutedRef {
                             }),
                             _activity: None,
                             _permit: permit,
-                        }),
+                            stage_after_activation: false,
+                        })),
                         false,
                     )
                     .await?;
@@ -1057,7 +1127,109 @@ async fn stop_target(target: &mut ActiveTarget) -> ActorResult<()> {
         ActiveTarget::Memory(entity) => resolve(entity.get_mut().stop()).await,
     }
 }
+
+fn validate_staged_records(
+    records: &mut [ShardInputRecord],
+    family: &str,
+    key: &str,
+    layout_revision: u64,
+) -> ActorResult<()> {
+    records.sort_by_key(|record| record.sequence);
+    let mut previous_sequence = None;
+    let mut operations = std::collections::HashSet::with_capacity(records.len());
+    for record in records.iter() {
+        record.validate()?;
+        if record.family != family || record.key != key {
+            return Err(error("staged shard input belongs to another entity"));
+        }
+        if record.sequence == 0 {
+            return Err(error("staged shard input sequence was not assigned"));
+        }
+        if record.layout_revision > layout_revision {
+            return Err(error("staged shard input belongs to a future layout"));
+        }
+        if previous_sequence.is_some_and(|previous| previous >= record.sequence) {
+            return Err(error(
+                "staged shard input sequence is not strictly increasing",
+            ));
+        }
+        if !operations.insert(&record.operation_id) {
+            return Err(error("duplicate staged shard input operation"));
+        }
+        previous_sequence = Some(record.sequence);
+    }
+    Ok(())
+}
+
+async fn read_memory_snapshot(
+    store: &dyn ShardMigrationSnapshotStore,
+    family: &str,
+    key: &str,
+    layout_revision: u64,
+) -> ActorResult<Option<ShardMigrationSnapshot>> {
+    let snapshot = store.acquire_optional(family, key, layout_revision).await?;
+    if let Some(value) = &snapshot {
+        value.validate()?;
+        if value.family != family || value.key != key || value.layout_revision != layout_revision {
+            return Err(error(
+                "managed snapshot does not match the requested entity or layout",
+            ));
+        }
+    }
+    Ok(snapshot)
+}
+
+async fn persist_memory_snapshot(
+    store: Option<&Arc<dyn ShardMigrationSnapshotStore>>,
+    family: &str,
+    key: &str,
+    layout_revision: u64,
+    generation: u64,
+    target: &mut ActiveTarget,
+) -> ActorResult<()> {
+    let Some(store) = store else {
+        return Ok(());
+    };
+    let ActiveTarget::Memory(entity) = target else {
+        return Ok(());
+    };
+    let Some(payload) = resolve(entity.get_mut().snapshot()).await? else {
+        return Ok(());
+    };
+    let previous = read_memory_snapshot(store.as_ref(), family, key, layout_revision).await?;
+    let state_revision = previous
+        .map(|snapshot| {
+            snapshot
+                .state_revision
+                .checked_add(1)
+                .ok_or_else(|| error("shard entity snapshot revision overflow"))
+        })
+        .transpose()?
+        .unwrap_or(1);
+    let snapshot = ShardMigrationSnapshot::new(
+        family.to_owned(),
+        key.to_owned(),
+        generation,
+        state_revision,
+        layout_revision,
+        payload,
+    )?;
+    let Err(transfer_error) = store.transfer(&snapshot).await else {
+        return Ok(());
+    };
+
+    // A durable backend may commit before the response is lost. Reconcile the
+    // exact snapshot before retaining the entity for a retry. A different
+    // revision, payload, or unreadable record keeps the original failure.
+    match store.acquire_optional(family, key, layout_revision).await {
+        Ok(Some(observed)) if observed == snapshot => Ok(()),
+        Ok(_) | Err(_) => Err(transfer_error),
+    }
+}
 struct EntityHost {
+    // Each worker serves one key. Live traffic must not overtake failed replay.
+    replay_required: bool,
+    pending_ack: Option<String>,
     lifecycle: Option<Arc<capacity::Lifecycle>>,
     recycle: Arc<OnceLock<OwnershipRecord>>,
     observed_pulse: Option<(u64, String, tokio::time::Instant)>,
@@ -1065,6 +1237,7 @@ struct EntityHost {
     fencing: fence::Fencing,
     node: String,
     prefix: String,
+    family: String,
     authorities: Arc<BTreeMap<String, OwnershipClusterClient>>,
     default_authority_group: Arc<str>,
     factory: Owned<ShardEntityFactory>,
@@ -1073,8 +1246,79 @@ struct EntityHost {
     timeout: Duration,
     authority_slots: Arc<Semaphore>,
     release_turn: Arc<Mutex<()>>,
+    snapshot_store: Option<Arc<dyn ShardMigrationSnapshotStore>>,
+    input_store: Option<Arc<dyn ShardInputStore>>,
+    input_store_factory: Option<ShardInputStoreFactory>,
+    input_stores: Arc<std::sync::Mutex<HashMap<String, Arc<dyn ShardInputStore>>>>,
 }
 impl EntityHost {
+    fn input_store_for(&self, key: &str) -> Option<Arc<dyn ShardInputStore>> {
+        self.input_stores
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(key)
+            .cloned()
+            .or_else(|| self.input_store.clone())
+    }
+
+    async fn confirm_replay(&mut self, store: &dyn ShardInputStore, key: &str) -> ActorResult<()> {
+        if let Some(operation) = &self.pending_ack {
+            store
+                .ack(&self.family, key, operation)
+                .await
+                .map_err(|failure| {
+                    error(format!(
+                        "staged shard input acknowledgement failed: {failure}"
+                    ))
+                })?;
+            self.pending_ack = None;
+        }
+        Ok(())
+    }
+
+    async fn replay_staged(&mut self, key: &str) -> ActorResult<()> {
+        let store = self
+            .input_store_for(key)
+            .ok_or_else(|| error("staged shard input store disappeared"))?;
+        self.confirm_replay(store.as_ref(), key).await?;
+        let layout_revision = self
+            .placement
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .layout
+            .revision;
+        let mut records = store.pending(&self.family, key).await?;
+        validate_staged_records(&mut records, &self.family, key, layout_revision)?;
+        for record in records {
+            let message = CodecRegistry::global()
+                .decode_incoming(&record.type_key, &record.payload)
+                .map_err(|failure| {
+                    error(format!("staged shard input decoding failed: {failure:?}"))
+                })?;
+            let mut message = Owned::new(message);
+            let result = match self.entities.get_mut(key) {
+                Some(Entity::Active {
+                    target: ActiveTarget::Actor(actor),
+                    ..
+                }) => resolve(call(|| actor.get().send(message.take()))?)
+                    .await
+                    .map(|_| ()),
+                Some(Entity::Active {
+                    target: ActiveTarget::Memory(entity),
+                    ..
+                }) => resolve(entity.get_mut().receive_staged(&record, message.take()))
+                    .await
+                    .map(|_| ()),
+                _ => Err(error("staged shard input replay found no active entity")),
+            };
+            message.finish(result.map(|()| Box::new(()) as BoxedMessage))?;
+            self.pending_ack = Some(record.operation_id);
+            self.confirm_replay(store.as_ref(), key).await?;
+        }
+        self.replay_required = false;
+        Ok(())
+    }
+
     fn authority_for(&self, key: &str) -> ActorResult<&OwnershipClusterClient> {
         let placement = self.placement.read().unwrap_or_else(|e| e.into_inner());
         let group = placement
@@ -1217,7 +1461,7 @@ impl EntityHost {
     async fn work(
         &mut self,
         key: &str,
-        message: &mut Owned<BoxedMessage>,
+        work: &mut Work,
         ctx: Option<&dyn ActorContext>,
     ) -> ActorResult<BoxedMessage> {
         if self.recycle.get().is_some() {
@@ -1270,17 +1514,42 @@ impl EntityHost {
                 _ => return Err(error("shard generation changed before activation")),
             };
             let _effect_ticket = self.fencing.install(&record, true, self.timeout).await?;
+            let snapshot = if matches!(self.factory.get(), ShardEntityFactory::Memory(_)) {
+                let layout_revision = self
+                    .placement
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .layout
+                    .revision;
+                match &self.snapshot_store {
+                    Some(store) => {
+                        read_memory_snapshot(store.as_ref(), &self.family, key, layout_revision)
+                            .await?
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
             let entity = ShardEntity {
                 key: key.into(),
                 resource,
                 generation: record.generation,
                 value,
+                snapshot,
                 authority: self.authority_for(key)?.clone(),
                 #[cfg(feature = "postgres")]
                 effect_ticket: _effect_ticket.and_then(|ticket| {
                     postgres::Activation::new(&self.fencing, &record.resource, key, ticket)
                 }),
             };
+            if let Some(factory) = &self.input_store_factory {
+                let store = call(|| factory(&entity))??;
+                self.input_stores
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(key.to_owned(), store.clone());
+            }
             let factory = self.factory.get().clone();
             let target = match factory {
                 ShardEntityFactory::Actor(factory) => {
@@ -1302,16 +1571,31 @@ impl EntityHost {
             };
             self.entities
                 .insert(key.into(), Entity::Active { record, target });
+            self.replay_required = self.input_store.is_some() || self.input_store_factory.is_some();
+        }
+        if work.stage_after_activation {
+            // An ambiguous append requires another pending scan on the next turn.
+            self.replay_required = true;
+            let store = self
+                .input_store_for(key)
+                .ok_or_else(|| error("missing activated shard input store"))?;
+            Host::stage_work(store, &self.family, &self.placement, work).await?;
+        }
+        if self.replay_required {
+            self.replay_staged(key).await?;
+        }
+        if work.stage_after_activation {
+            return Ok(Box::new(()) as BoxedMessage);
         }
         match self.entities.get_mut(key) {
             Some(Entity::Active {
                 target: ActiveTarget::Actor(actor),
                 ..
-            }) => resolve(call(|| actor.get().send(message.take()))?).await,
+            }) => resolve(call(|| actor.get().send(work.message.take()))?).await,
             Some(Entity::Active {
                 target: ActiveTarget::Memory(entity),
                 ..
-            }) => resolve(entity.get_mut().receive(message.take())).await,
+            }) => resolve(entity.get_mut().receive(work.message.take())).await,
             _ => Err(error("shard generation is retiring")),
         }
     }
@@ -1350,11 +1634,16 @@ impl EntityHost {
         if successor.resource != record.resource || successor.generation <= record.generation {
             return Err(error("superseding shard generation not confirmed"));
         }
+        // A successor already owns the resource. This is not a cooperative
+        // drain: the old worker must never publish a final snapshot.
+        self.fencing.install(record, false, self.timeout).await?;
+        self.input_stores
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
         if let Some(Entity::Active { target, .. }) = self.entities.get_mut(key) {
             stop_target(target).await?;
         }
-        // Only a worker which held this generation may retire its ticket.
-        self.fencing.install(record, false, self.timeout).await?;
         self.entities
             .insert(key.into(), Entity::WaitingForSuccessor(record.generation));
         self.wait_for_successor(key, record.generation, successor)
@@ -1404,6 +1693,13 @@ impl EntityHost {
         Ok(false)
     }
     async fn retire(&mut self, key: &str) -> ActorResult<()> {
+        // A snapshot must never include an applied but still pending input.
+        if self.pending_ack.is_some() {
+            let store = self
+                .input_store_for(key)
+                .ok_or_else(|| error("staged shard input store disappeared"))?;
+            self.confirm_replay(store.as_ref(), key).await?;
+        }
         if matches!(self.entities.get(key), Some(Entity::WaitingForSuccessor(_))) {
             self.entities.remove(key);
             return Ok(());
@@ -1431,21 +1727,43 @@ impl EntityHost {
             slot => slot,
         };
         self.entities.insert(key.into(), retiring);
+        let snapshot_store = self.snapshot_store.clone();
+        let family = self.family.clone();
+        let layout_revision = self
+            .placement
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .layout
+            .revision;
         if let Some(Entity::Retiring {
+            record,
             target: Some(target),
             ..
         }) = self.entities.get_mut(key)
         {
+            persist_memory_snapshot(
+                snapshot_store.as_ref(),
+                &family,
+                key,
+                layout_revision,
+                record.generation,
+                target,
+            )
+            .await?;
             stop_target(target).await?;
         }
         if let Some(Entity::Retiring {
             record, request, ..
         }) = self.entities.get(key)
         {
-            self.fencing.install(record, false, self.timeout).await?;
             // All releases reach the same durable Directory writer. Waiting here
             // keeps a bulk drain from filling its queue with timed-out retries.
-            // Child shutdown and receiver fencing finish before taking the turn.
+            // Revoke business write access before making the Directory claimable.
+            self.input_stores
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(key);
+            self.fencing.install(record, false, self.timeout).await?;
             let _turn = self.release_turn.lock().await;
             let _authority = self
                 .authority_slots
@@ -1495,5 +1813,118 @@ impl EntityHost {
             return Err(error("unresolved shard retirement"));
         }
         Owned::new(self.entities.remove(key)).finish(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod staged_input_tests {
+    use super::*;
+
+    struct UncheckedSnapshot(ShardMigrationSnapshot);
+
+    #[async_trait::async_trait]
+    impl ShardMigrationSnapshotStore for UncheckedSnapshot {
+        async fn transfer(&self, _: &ShardMigrationSnapshot) -> ActorResult<()> {
+            panic!("invalid input must not cause a snapshot write")
+        }
+
+        async fn acquire(&self, _: &str, _: &str, _: u64) -> ActorResult<ShardMigrationSnapshot> {
+            Ok(self.0.clone())
+        }
+
+        async fn acquire_optional(
+            &self,
+            _: &str,
+            _: &str,
+            _: u64,
+        ) -> ActorResult<Option<ShardMigrationSnapshot>> {
+            Ok(Some(self.0.clone()))
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_snapshot_checks_store_identity_layout_and_integrity() {
+        let valid = ShardMigrationSnapshot::new("family", "key", 1, 2, 3, vec![7]).unwrap();
+        let store = UncheckedSnapshot(valid.clone());
+        assert_eq!(
+            read_memory_snapshot(&store, "family", "key", 3)
+                .await
+                .unwrap(),
+            Some(valid.clone())
+        );
+        for (family, key, revision) in [
+            ("other", "key", 3),
+            ("family", "other", 3),
+            ("family", "key", 4),
+        ] {
+            assert!(read_memory_snapshot(&store, family, key, revision)
+                .await
+                .is_err());
+        }
+        let mut corrupt = valid;
+        corrupt.payload.push(8);
+        assert!(
+            read_memory_snapshot(&UncheckedSnapshot(corrupt), "family", "key", 3)
+                .await
+                .is_err()
+        );
+    }
+
+    fn record(sequence: u64, layout_revision: u64) -> ShardInputRecord {
+        let mut record = ShardInputRecord::new(
+            "family",
+            "key",
+            format!("operation-{sequence}"),
+            layout_revision,
+            "test.message",
+            vec![sequence as u8],
+        )
+        .unwrap();
+        record.sequence = sequence;
+        record
+    }
+
+    #[test]
+    fn staged_input_is_sorted_and_future_layout_is_rejected() {
+        let mut records = vec![record(2, 1), record(1, 1)];
+        validate_staged_records(&mut records, "family", "key", 1).unwrap();
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| record.sequence)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+
+        let mut future = vec![record(1, 2)];
+        let error = validate_staged_records(&mut future, "family", "key", 1).unwrap_err();
+        assert!(error.to_string().contains("future layout"));
+    }
+
+    #[test]
+    fn replay_validates_the_entire_entity_and_operation_batch() {
+        let first = record(1, 1);
+        for field in ["family", "key", "operation"] {
+            let mut second = record(2, 1);
+            match field {
+                "family" => second.family = "other".into(),
+                "key" => second.key = "other".into(),
+                _ => second.operation_id.clone_from(&first.operation_id),
+            }
+            assert!(
+                validate_staged_records(&mut [first.clone(), second], "family", "key", 1).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn staged_input_rejects_duplicate_sequence_numbers() {
+        let mut records = vec![record(4, 1), record(4, 1)];
+        let error = validate_staged_records(&mut records, "family", "key", 1).unwrap_err();
+        assert!(error.to_string().contains("strictly increasing"));
+
+        let mut unassigned = vec![record(0, 1)];
+        let error = validate_staged_records(&mut unassigned, "family", "key", 1).unwrap_err();
+        assert!(error.to_string().contains("not assigned"));
     }
 }

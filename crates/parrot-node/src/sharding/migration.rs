@@ -57,6 +57,10 @@ pub struct ShardMigrationPlan {
     /// writes may occur while a layout remains unchanged.
     #[serde(default)]
     pub plan_revision: u64,
+    /// Ordered snapshot manifest bound before leaving Prepare. Old journals
+    /// without a manifest are ordinary layout-only migrations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_manifest: Option<[u8; 32]>,
     /// Last key successfully transferred.  The value is an opaque key cursor
     /// and is optional for in-memory or empty families.
     pub key_cursor: Option<String>,
@@ -92,6 +96,7 @@ impl ShardMigrationPlan {
             target,
             phase: ShardMigrationPhase::Prepare,
             plan_revision: 0,
+            snapshot_manifest: None,
             key_cursor: None,
         })
     }
@@ -122,26 +127,40 @@ impl ShardMigrationPlan {
                 return Err(error("aborted shard migration cannot advance"))
             }
         };
-        self.phase = next;
         self.bump_revision()?;
+        self.phase = next;
         Ok(next)
     }
 
     pub fn abort(&mut self) -> ActorResult<()> {
-        if self.phase == ShardMigrationPhase::Complete {
-            return Err(error("completed shard migration cannot be aborted"));
+        if !matches!(
+            self.phase,
+            ShardMigrationPhase::Prepare
+                | ShardMigrationPhase::Drain
+                | ShardMigrationPhase::Transfer
+        ) {
+            return Err(error(
+                "cannot abort a terminal migration or an uncertain cutover",
+            ));
         }
-        self.phase = ShardMigrationPhase::Aborted;
         self.bump_revision()?;
+        self.phase = ShardMigrationPhase::Aborted;
         Ok(())
     }
 
     pub fn reset_for_retry(&mut self) -> ActorResult<()> {
-        if self.phase.is_terminal() {
-            return Err(error("terminal shard migration cannot be retried"));
+        if self.phase.is_terminal()
+            || matches!(
+                self.phase,
+                ShardMigrationPhase::Acquire | ShardMigrationPhase::Commit
+            )
+        {
+            return Err(error(
+                "cannot reset a terminal migration or an uncertain cutover",
+            ));
         }
-        self.phase = ShardMigrationPhase::Prepare;
         self.bump_revision()?;
+        self.phase = ShardMigrationPhase::Prepare;
         Ok(())
     }
 
@@ -160,8 +179,67 @@ impl ShardMigrationPlan {
         {
             return Err(error("shard migration key cursor moved backwards"));
         }
-        self.key_cursor = Some(cursor);
         self.bump_revision()?;
+        self.key_cursor = Some(cursor);
+        Ok(())
+    }
+
+    fn bind_snapshots(&mut self, manifest: [u8; 32]) -> ActorResult<()> {
+        if self.phase != ShardMigrationPhase::Prepare || self.snapshot_manifest.is_some() {
+            return Err(error("snapshot manifest must be bound during preparation"));
+        }
+        self.bump_revision()?;
+        self.snapshot_manifest = Some(manifest);
+        Ok(())
+    }
+
+    pub(super) fn check_successor(&self, next: &Self) -> ActorResult<()> {
+        self.validate()?;
+        let mut candidate = self.clone();
+        if next.snapshot_manifest != self.snapshot_manifest {
+            candidate.bind_snapshots(
+                next.snapshot_manifest
+                    .ok_or_else(|| error("cannot remove snapshot manifest"))?,
+            )?;
+        } else if next.phase == ShardMigrationPhase::Aborted {
+            candidate.abort()?;
+        } else if next.phase == ShardMigrationPhase::Prepare {
+            candidate.reset_for_retry()?;
+        } else if next.key_cursor != self.key_cursor {
+            candidate.set_key_cursor(
+                next.key_cursor
+                    .as_deref()
+                    .ok_or_else(|| error("cannot remove key cursor"))?,
+            )?;
+        } else {
+            candidate.advance()?;
+        }
+        if candidate != *next {
+            return Err(error("invalid shard migration journal transition"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_initial(&self, previous: Option<&Self>) -> ActorResult<()> {
+        self.validate()?;
+        if self.phase != ShardMigrationPhase::Prepare
+            || self.plan_revision != 0
+            || self.key_cursor.is_some()
+        {
+            return Err(error("new shard migration must start at Prepare"));
+        }
+        if let Some(old) = previous {
+            let layout = match old.phase {
+                ShardMigrationPhase::Complete => &old.target,
+                ShardMigrationPhase::Aborted => &old.source,
+                _ => return Err(error("another shard migration is still active")),
+            };
+            if self.source != *layout || self.family != old.family || self.plan_id == old.plan_id {
+                return Err(error(
+                    "new shard migration does not follow previous journal",
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -254,6 +332,19 @@ pub trait ShardMigrationSnapshotStore: Send + Sync {
         target_layout_revision: u64,
     ) -> ActorResult<ShardMigrationSnapshot>;
 
+    /// Read a snapshot when one exists. Implementations that do not expose an
+    /// optional read keep the compatibility default and simply report no
+    /// restored state. This is used by managed memory entities during cold
+    /// activation and never turns a missing snapshot into an activation error.
+    async fn acquire_optional(
+        &self,
+        _family: &str,
+        _key: &str,
+        _target_layout_revision: u64,
+    ) -> ActorResult<Option<ShardMigrationSnapshot>> {
+        Ok(None)
+    }
+
     /// Transfer a batch in caller order. Each item remains independently
     /// idempotent, so a retry may safely repeat items completed before a
     /// process interruption. Backends that can commit a batch atomically may
@@ -279,6 +370,346 @@ pub trait ShardMigrationSnapshotStore: Send + Sync {
             snapshots.push(self.acquire(family, key, target_layout_revision).await?);
         }
         Ok(snapshots)
+    }
+}
+
+/// A versioned, durable TELL accepted while a managed entity is quiescing.
+/// ASK requests are intentionally excluded because their caller-side reply
+/// cannot survive a process interruption. The operation identity is stable
+/// across retries and the sequence is assigned by the store.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShardInputRecord {
+    pub family: String,
+    pub key: String,
+    pub operation_id: String,
+    pub sequence: u64,
+    pub layout_revision: u64,
+    pub type_key: String,
+    pub payload: Vec<u8>,
+    pub payload_sha256: String,
+}
+
+impl ShardInputRecord {
+    pub fn new(
+        family: impl Into<String>,
+        key: impl Into<String>,
+        operation_id: impl Into<String>,
+        layout_revision: u64,
+        type_key: impl Into<String>,
+        payload: Vec<u8>,
+    ) -> ActorResult<Self> {
+        let mut record = Self {
+            family: family.into(),
+            key: key.into(),
+            operation_id: operation_id.into(),
+            sequence: 0,
+            layout_revision,
+            type_key: type_key.into(),
+            payload,
+            payload_sha256: String::new(),
+        };
+        record.payload_sha256 = digest_snapshot_payload(&record.payload);
+        record.validate()?;
+        Ok(record)
+    }
+
+    pub fn validate(&self) -> ActorResult<()> {
+        if !segment(&self.family, 64)
+            || !valid_snapshot_key(&self.key)
+            || self.operation_id.is_empty()
+            || self.operation_id.len() > 128
+            || self.operation_id.chars().any(char::is_control)
+            || self.sequence == u64::MAX
+            || self.layout_revision == 0
+            || self.type_key.is_empty()
+            || self.type_key.len() > 256
+            || self.type_key.chars().any(char::is_control)
+            || self.payload_sha256.len() != 64
+            || !self
+                .payload_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+            || self.payload_sha256 != digest_snapshot_payload(&self.payload)
+        {
+            return Err(error("invalid shard input record"));
+        }
+        Ok(())
+    }
+}
+
+/// Admission limits for durable inputs staged during entity retirement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShardInputLimits {
+    pub max_pending_items: usize,
+    pub max_pending_bytes: usize,
+    pub max_record_bytes: usize,
+    pub max_completed_receipts: usize,
+}
+
+impl Default for ShardInputLimits {
+    fn default() -> Self {
+        Self {
+            max_pending_items: 32,
+            max_pending_bytes: 256 * 1024,
+            max_record_bytes: 16 * 1024 * 1024,
+            max_completed_receipts: 1024,
+        }
+    }
+}
+
+impl ShardInputLimits {
+    /// Decode TOML and apply the same admission checks used by installation.
+    pub fn from_toml(source: &str) -> ActorResult<Self> {
+        let limits: Self = toml::from_str(source)
+            .map_err(|e| error(format!("invalid shard input limits TOML: {e}")))?;
+        limits.validate()?;
+        Ok(limits)
+    }
+
+    /// Decode JSON and apply the same admission checks used by installation.
+    pub fn from_json(source: &str) -> ActorResult<Self> {
+        let limits: Self = serde_json::from_str(source)
+            .map_err(|e| error(format!("invalid shard input limits JSON: {e}")))?;
+        limits.validate()?;
+        Ok(limits)
+    }
+
+    pub fn validate(self) -> ActorResult<()> {
+        if self.max_pending_items == 0
+            || self.max_pending_bytes == 0
+            || self.max_record_bytes == 0
+            || self.max_completed_receipts == 0
+            || self.max_record_bytes > MAX_SHARD_MIGRATION_SNAPSHOT_BYTES
+        {
+            return Err(error("invalid shard input limits"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "scheme")]
+impl ShardInputLimits {
+    /// Decode a declarative Scheme association list without evaluating code.
+    pub fn from_sexp(source: &str) -> ActorResult<Self> {
+        let datum = parrot_scheme::parse_portable_sexpr(source)
+            .map_err(|e| error(format!("invalid shard input limits datum: {e}")))?;
+        Self::from_scheme_datum(&datum)
+    }
+
+    /// Evaluate a pure Scheme expression with the shared L1 configuration
+    /// template and decode its resulting association list.
+    pub fn from_scheme(source: &str) -> ActorResult<Self> {
+        let datum = parrot_scheme::ConfigLoader::load_l1_datum(source)
+            .map_err(|e| error(format!("invalid shard input limits expression: {e}")))?;
+        Self::from_scheme_datum(&datum)
+    }
+
+    pub fn from_scheme_datum(datum: &parrot_scheme::Datum) -> ActorResult<Self> {
+        use crate::sharding::policy::scheme::{fields, unsigned};
+
+        let mut limits = Self::default();
+        for (name, value) in fields(datum)? {
+            let target = match name.as_str() {
+                "max_pending_items" => &mut limits.max_pending_items,
+                "max_pending_bytes" => &mut limits.max_pending_bytes,
+                "max_record_bytes" => &mut limits.max_record_bytes,
+                "max_completed_receipts" => &mut limits.max_completed_receipts,
+                _ => return Err(error(format!("unknown shard input limits field {name}"))),
+            };
+            *target = usize::try_from(unsigned(value, &name)?)
+                .map_err(|_| error(format!("shard input limits field {name} overflows usize")))?;
+        }
+        limits.validate()?;
+        Ok(limits)
+    }
+}
+
+/// Durable staging boundary for TELLs accepted while an entity is draining.
+#[async_trait::async_trait]
+pub trait ShardInputStore: Send + Sync {
+    async fn append(&self, record: ShardInputRecord) -> ActorResult<ShardInputRecord>;
+    async fn pending(&self, family: &str, key: &str) -> ActorResult<Vec<ShardInputRecord>>;
+    async fn ack(&self, family: &str, key: &str, operation_id: &str) -> ActorResult<()>;
+}
+
+/// Build a fenced input store for the exact generation that is being
+/// activated. A single store instance must not be shared across entity keys
+/// when its backend carries an ownership ticket.
+pub type ShardInputStoreFactory =
+    Arc<dyn Fn(&super::ShardEntity) -> ActorResult<Arc<dyn ShardInputStore>> + Send + Sync>;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileShardInputState {
+    version: u32,
+    family: String,
+    key: String,
+    next_sequence: u64,
+    pending: Vec<ShardInputRecord>,
+    completed: Vec<ShardInputRecord>,
+}
+
+/// Single-host reference implementation for durable entity input staging.
+/// The same fsync+rename and family lock used by migration snapshots are used
+/// here. Production deployments can replace this with a transactional service
+/// without changing the router's replay contract.
+#[derive(Clone, Debug)]
+pub struct FileShardInputStore {
+    journal: FileShardMigrationStore,
+    limits: ShardInputLimits,
+}
+
+impl FileShardInputStore {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            journal: FileShardMigrationStore::new(root),
+            limits: ShardInputLimits::default(),
+        }
+    }
+
+    /// Configure the same-host lease used by input append and acknowledgement.
+    /// A stale lease is reclaimed only after its owner process is gone and this
+    /// duration has elapsed.
+    pub fn with_lock_policy(mut self, lock_wait: Duration, stale_lock_after: Duration) -> Self {
+        self.journal = self.journal.with_lock_policy(lock_wait, stale_lock_after);
+        self
+    }
+
+    pub fn with_limits(mut self, limits: ShardInputLimits) -> ActorResult<Self> {
+        limits.validate()?;
+        self.limits = limits;
+        Ok(self)
+    }
+
+    fn path(&self, family: &str, key: &str) -> ActorResult<PathBuf> {
+        if !segment(family, 64) || !valid_snapshot_key(key) {
+            return Err(error("invalid shard input identity"));
+        }
+        Ok(self
+            .journal
+            .root
+            .join(format!("{family}.input.{}.json", digest_snapshot_key(key))))
+    }
+
+    async fn load_unlocked(
+        &self,
+        family: &str,
+        key: &str,
+    ) -> ActorResult<Option<FileShardInputState>> {
+        let path = self.path(family, key)?;
+        let bytes = match tokio::fs::read(path).await {
+            Ok(bytes) => bytes,
+            Err(io_error) if io_error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(io_error) => return Err(error(format!("read shard input state: {io_error}"))),
+        };
+        let state: FileShardInputState = serde_json::from_slice(&bytes)
+            .map_err(|e| error(format!("decode shard input state: {e}")))?;
+        if state.version != 1 || state.family != family || state.key != key {
+            return Err(error("shard input state identity mismatch"));
+        }
+        for record in state.pending.iter().chain(&state.completed) {
+            record.validate()?;
+            if record.family != family || record.key != key {
+                return Err(error("shard input record identity mismatch"));
+            }
+        }
+        Ok(Some(state))
+    }
+
+    async fn save_unlocked(&self, state: &FileShardInputState) -> ActorResult<()> {
+        let path = self.path(&state.family, &state.key)?;
+        let bytes = serde_json::to_vec_pretty(state)
+            .map_err(|e| error(format!("encode shard input state: {e}")))?;
+        FileShardMigrationStore::atomic_write(&path, &bytes).await
+    }
+}
+
+#[async_trait::async_trait]
+impl ShardInputStore for FileShardInputStore {
+    async fn append(&self, mut record: ShardInputRecord) -> ActorResult<ShardInputRecord> {
+        record.validate()?;
+        self.limits.validate()?;
+        if record.payload.len() > self.limits.max_record_bytes {
+            return Err(error("shard input payload exceeds record budget"));
+        }
+        let _gate = self.journal.gate.lock().await;
+        let _lock = self.journal.acquire_lock(&record.family).await?;
+        let mut state = self
+            .load_unlocked(&record.family, &record.key)
+            .await?
+            .unwrap_or(FileShardInputState {
+                version: 1,
+                family: record.family.clone(),
+                key: record.key.clone(),
+                next_sequence: 1,
+                pending: Vec::new(),
+                completed: Vec::new(),
+            });
+        if let Some(existing) = state
+            .pending
+            .iter()
+            .chain(&state.completed)
+            .find(|existing| existing.operation_id == record.operation_id)
+        {
+            if existing.layout_revision != record.layout_revision
+                || existing.type_key != record.type_key
+                || existing.payload_sha256 != record.payload_sha256
+                || existing.payload != record.payload
+            {
+                return Err(error("conflicting shard input operation"));
+            }
+            return Ok(existing.clone());
+        }
+        if state.pending.len() >= self.limits.max_pending_items {
+            return Err(error("shard input pending item budget exceeded"));
+        }
+        let used = state
+            .pending
+            .iter()
+            .map(|item| item.payload.len())
+            .try_fold(record.payload.len(), usize::checked_add)
+            .ok_or_else(|| error("shard input pending byte budget overflow"))?;
+        if used > self.limits.max_pending_bytes {
+            return Err(error("shard input pending byte budget exceeded"));
+        }
+        record.sequence = state.next_sequence;
+        state.next_sequence = state
+            .next_sequence
+            .checked_add(1)
+            .ok_or_else(|| error("shard input sequence overflow"))?;
+        state.pending.push(record.clone());
+        self.save_unlocked(&state).await?;
+        Ok(record)
+    }
+
+    async fn pending(&self, family: &str, key: &str) -> ActorResult<Vec<ShardInputRecord>> {
+        let Some(state) = self.load_unlocked(family, key).await? else {
+            return Ok(Vec::new());
+        };
+        Ok(state.pending)
+    }
+
+    async fn ack(&self, family: &str, key: &str, operation_id: &str) -> ActorResult<()> {
+        let _gate = self.journal.gate.lock().await;
+        let _lock = self.journal.acquire_lock(family).await?;
+        let Some(mut state) = self.load_unlocked(family, key).await? else {
+            return Ok(());
+        };
+        let Some(position) = state
+            .pending
+            .iter()
+            .position(|record| record.operation_id == operation_id)
+        else {
+            return Ok(());
+        };
+        let record = state.pending.remove(position);
+        if state.completed.len() == self.limits.max_completed_receipts {
+            state.completed.remove(0);
+        }
+        state.completed.push(record);
+        self.save_unlocked(&state).await
     }
 }
 
@@ -369,7 +800,29 @@ fn validate_snapshot_batch(
             return Err(error("duplicate shard migration snapshot key"));
         }
     }
+    if let Some(expected) = plan.snapshot_manifest {
+        if snapshot_manifest(snapshots) != expected {
+            return Err(error("shard migration snapshot manifest mismatch"));
+        }
+    }
     Ok(())
+}
+
+pub(super) fn snapshot_manifest(snapshots: &[ShardMigrationSnapshot]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"parrot-shard-snapshots-v1");
+    hash.update((snapshots.len() as u64).to_be_bytes());
+    for snapshot in snapshots {
+        for key in [&snapshot.family, &snapshot.key] {
+            hash.update((key.len() as u64).to_be_bytes());
+            hash.update(key.as_bytes());
+        }
+        hash.update(snapshot.source_generation.to_be_bytes());
+        hash.update(snapshot.state_revision.to_be_bytes());
+        hash.update(snapshot.layout_revision.to_be_bytes());
+        hash.update(snapshot.payload_sha256.as_bytes());
+    }
+    hash.finalize().into()
 }
 
 #[async_trait::async_trait]
@@ -421,6 +874,24 @@ impl ShardMigrationSnapshotStore for FileShardMigrationSnapshotStore {
         }
         Ok(snapshot)
     }
+
+    async fn acquire_optional(
+        &self,
+        family: &str,
+        key: &str,
+        target_layout_revision: u64,
+    ) -> ActorResult<Option<ShardMigrationSnapshot>> {
+        if target_layout_revision == 0 {
+            return Err(error("invalid target shard migration layout revision"));
+        }
+        let Some(snapshot) = self.load_unlocked(family, key).await? else {
+            return Ok(None);
+        };
+        if snapshot.layout_revision != target_layout_revision {
+            return Err(error("shard migration snapshot layout revision mismatch"));
+        }
+        Ok(Some(snapshot))
+    }
 }
 
 /// Persistence boundary for migration plans.  Production deployments can
@@ -431,6 +902,14 @@ impl ShardMigrationSnapshotStore for FileShardMigrationSnapshotStore {
 pub trait ShardMigrationStore: Send + Sync {
     async fn load(&self, family: &str) -> ActorResult<Option<ShardMigrationPlan>>;
     async fn save(&self, plan: &ShardMigrationPlan) -> ActorResult<()>;
+
+    /// Install a new plan without replacing an active one. Multi-writer
+    /// backends must perform the check and insertion in one transaction.
+    async fn create(&self, plan: &ShardMigrationPlan) -> ActorResult<()> {
+        let previous = self.load(&plan.family).await?;
+        plan.check_initial(previous.as_ref())?;
+        self.save(plan).await
+    }
 
     /// Persist `next` only if the journal still contains `expected`.
     /// Backends with a transactional compare-and-swap should override this
@@ -448,6 +927,7 @@ pub trait ShardMigrationStore: Send + Sync {
         if current != *expected {
             return Err(error("stale shard migration journal compare-and-save"));
         }
+        expected.check_successor(next)?;
         self.save(next).await
     }
 }
@@ -514,6 +994,19 @@ impl FileShardMigrationStore {
             tokio::fs::rename(&temp, path)
                 .await
                 .map_err(|e| error(format!("replace migration journal: {e}")))?;
+            // The file contents are durable before the rename. On POSIX the
+            // parent directory also needs syncing so a crash cannot lose the
+            // new directory entry while retaining the old pathname.
+            #[cfg(unix)]
+            {
+                let directory = tokio::fs::File::open(parent)
+                    .await
+                    .map_err(|e| error(format!("open migration journal directory: {e}")))?;
+                directory
+                    .sync_all()
+                    .await
+                    .map_err(|e| error(format!("sync migration journal directory: {e}")))?;
+            }
             Ok(())
         }
         .await;
@@ -607,7 +1100,16 @@ impl ShardMigrationStore for FileShardMigrationStore {
 
     async fn save(&self, plan: &ShardMigrationPlan) -> ActorResult<()> {
         let _lock = self.acquire_lock(&plan.family).await?;
+        let previous = self.load(&plan.family).await?;
+        if previous.as_ref() == Some(plan) {
+            return Ok(());
+        }
+        plan.check_initial(previous.as_ref())?;
         self.save_unlocked(plan).await
+    }
+
+    async fn create(&self, plan: &ShardMigrationPlan) -> ActorResult<()> {
+        self.save(plan).await
     }
 
     async fn compare_and_save(
@@ -624,6 +1126,7 @@ impl ShardMigrationStore for FileShardMigrationStore {
         if current != *expected {
             return Err(error("stale shard migration journal compare-and-save"));
         }
+        expected.check_successor(next)?;
         self.save_unlocked(next).await
     }
 }
@@ -736,6 +1239,7 @@ fn reclaim_migration_lock(path: &Path) -> bool {
 pub struct ShardMigrationController<S> {
     router: super::ShardRouter,
     store: S,
+    limiter: Option<super::ShardMigrationLimiter>,
 }
 
 impl<S> ShardMigrationController<S>
@@ -743,12 +1247,46 @@ where
     S: ShardMigrationStore + Clone,
 {
     pub fn new(router: super::ShardRouter, store: S) -> Self {
-        Self { router, store }
+        Self {
+            router,
+            store,
+            limiter: None,
+        }
+    }
+
+    pub fn with_limiter(mut self, limiter: super::ShardMigrationLimiter) -> Self {
+        self.limiter = Some(limiter);
+        self
+    }
+
+    fn enter(&self) -> ActorResult<Option<tokio::sync::OwnedSemaphorePermit>> {
+        self.limiter
+            .as_ref()
+            .map(super::ShardMigrationLimiter::enter)
+            .transpose()
     }
 
     pub async fn prepare(&self, target: PartitionLayout) -> ActorResult<ShardMigrationPlan> {
         let plan = self.router.prepare_layout_migration(target)?;
-        self.store.save(&plan).await?;
+        self.store.create(&plan).await?;
+        Ok(plan)
+    }
+
+    /// Atomically record that this migration requires the supplied snapshots.
+    /// Use this entry point if a different controller can resume immediately
+    /// after creation, before the first call to apply_with_snapshots.
+    pub async fn prepare_with_snapshots(
+        &self,
+        target: PartitionLayout,
+        snapshots: &[ShardMigrationSnapshot],
+    ) -> ActorResult<ShardMigrationPlan> {
+        let mut plan = self.router.prepare_layout_migration(target)?;
+        if let Some(limiter) = &self.limiter {
+            limiter.bytes(snapshots)?;
+        }
+        validate_snapshot_batch(&plan, snapshots)?;
+        plan.snapshot_manifest = Some(snapshot_manifest(snapshots));
+        self.store.create(&plan).await?;
         Ok(plan)
     }
 
@@ -764,6 +1302,16 @@ where
     where
         SS: ShardMigrationSnapshotStore + ?Sized,
     {
+        let _permit = self.enter()?;
+        self.transfer_inner(plan, snapshots, snapshot_store).await
+    }
+
+    async fn transfer_inner<SS: ShardMigrationSnapshotStore + ?Sized>(
+        &self,
+        plan: &ShardMigrationPlan,
+        snapshots: &[ShardMigrationSnapshot],
+        snapshot_store: &SS,
+    ) -> ActorResult<()> {
         if !matches!(
             plan.phase,
             ShardMigrationPhase::Transfer
@@ -774,6 +1322,9 @@ where
             return Err(error("shard migration snapshots require transfer phase"));
         }
         validate_snapshot_batch(plan, snapshots)?;
+        if let Some(limiter) = &self.limiter {
+            limiter.charge(snapshots).await?;
+        }
         snapshot_store.transfer_batch(snapshots).await
     }
 
@@ -789,6 +1340,16 @@ where
     where
         SS: ShardMigrationSnapshotStore + ?Sized,
     {
+        let _permit = self.enter()?;
+        self.acquire_inner(plan, snapshots, snapshot_store).await
+    }
+
+    async fn acquire_inner<SS: ShardMigrationSnapshotStore + ?Sized>(
+        &self,
+        plan: &ShardMigrationPlan,
+        snapshots: &[ShardMigrationSnapshot],
+        snapshot_store: &SS,
+    ) -> ActorResult<Vec<ShardMigrationSnapshot>> {
         if !matches!(
             plan.phase,
             ShardMigrationPhase::Acquire
@@ -798,6 +1359,9 @@ where
             return Err(error("shard migration snapshots require acquire phase"));
         }
         validate_snapshot_batch(plan, snapshots)?;
+        if let Some(limiter) = &self.limiter {
+            limiter.charge(snapshots).await?;
+        }
         let keys = snapshots
             .iter()
             .map(|snapshot| snapshot.key.clone())
@@ -805,28 +1369,45 @@ where
         let acquired = snapshot_store
             .acquire_batch(&plan.family, &keys, plan.target.revision)
             .await?;
-        if acquired.len() != snapshots.len()
-            || acquired.iter().zip(&keys).any(|(snapshot, key)| {
-                snapshot.family != plan.family
-                    || snapshot.key != *key
-                    || snapshot.layout_revision != plan.target.revision
-            })
-        {
+        if acquired != snapshots {
             return Err(error("snapshot backend returned mismatched acquisition"));
         }
         Ok(acquired)
     }
 
-    pub async fn apply(&self, plan: ShardMigrationPlan) -> ActorResult<ShardMigrationPlan> {
-        let mut current = plan;
+    async fn check_journal(&self, current: &ShardMigrationPlan) -> ActorResult<()> {
         current.validate()?;
+        if current.family != self.router.name() || current.phase == ShardMigrationPhase::Aborted {
+            return Err(error("invalid migration plan for this router"));
+        }
+        let layout = self.router.partition_layout();
+        let matches_layout = match current.phase {
+            ShardMigrationPhase::Acquire => layout == current.source || layout == current.target,
+            ShardMigrationPhase::Commit | ShardMigrationPhase::Complete => layout == current.target,
+            _ => layout == current.source,
+        };
+        if !matches_layout {
+            return Err(error(
+                "shard migration journal does not match installed layout",
+            ));
+        }
         if let Some(persisted) = self.store.load(&current.family).await? {
-            if persisted != current {
+            if persisted != *current {
                 return Err(error("stale shard migration plan supplied to controller"));
             }
         } else {
-            self.store.save(&current).await?;
+            self.store.create(current).await?;
         }
+        Ok(())
+    }
+
+    pub async fn apply(&self, plan: ShardMigrationPlan) -> ActorResult<ShardMigrationPlan> {
+        let _permit = self.enter()?;
+        let mut current = plan;
+        if current.snapshot_manifest.is_some() && current.phase != ShardMigrationPhase::Complete {
+            return Err(error("snapshot migration requires resume_with_snapshots"));
+        }
+        self.check_journal(&current).await?;
         while !current.phase.is_terminal() {
             let next = self.router.apply_layout_migration(current.clone()).await?;
             self.store.compare_and_save(&current, &next).await?;
@@ -848,60 +1429,67 @@ where
     where
         SS: ShardMigrationSnapshotStore + ?Sized,
     {
+        let _permit = self.enter()?;
+        if let Some(limiter) = &self.limiter {
+            limiter.bytes(snapshots)?;
+        }
         let mut current = plan;
-        current.validate()?;
-        if let Some(persisted) = self.store.load(&current.family).await? {
-            if persisted != current {
-                return Err(error("stale shard migration plan supplied to controller"));
-            }
-        } else {
-            self.store.save(&current).await?;
+        validate_snapshot_batch(&current, snapshots)?;
+        self.check_journal(&current).await?;
+        if current.snapshot_manifest.is_none() {
+            let mut bound = current.clone();
+            bound.bind_snapshots(snapshot_manifest(snapshots))?;
+            self.store.compare_and_save(&current, &bound).await?;
+            current = bound;
         }
 
-        let mut acquired = Vec::new();
+        let mut acquired = if matches!(
+            current.phase,
+            ShardMigrationPhase::Commit | ShardMigrationPhase::Complete
+        ) {
+            self.acquire_inner(&current, snapshots, snapshot_store)
+                .await?
+        } else {
+            Vec::new()
+        };
         while !current.phase.is_terminal() {
             if current.phase == ShardMigrationPhase::Transfer {
-                self.transfer_snapshots(&current, snapshots, snapshot_store)
+                self.transfer_inner(&current, snapshots, snapshot_store)
                     .await?;
             } else if current.phase == ShardMigrationPhase::Acquire {
                 acquired = self
-                    .acquire_snapshots(&current, snapshots, snapshot_store)
+                    .acquire_inner(&current, snapshots, snapshot_store)
                     .await?;
             }
-            let next = self.router.apply_layout_migration(current.clone()).await?;
+            let next = self
+                .router
+                .advance_layout_migration(current.clone())
+                .await?;
             self.store.compare_and_save(&current, &next).await?;
             current = next;
         }
         Ok((current, acquired))
     }
 
-    pub async fn resume(&self) -> ActorResult<ShardMigrationPlan> {
-        let family = self.router.name().to_owned();
-        let plan = self
-            .store
-            .load(&family)
+    async fn persisted_plan(&self) -> ActorResult<ShardMigrationPlan> {
+        self.store
+            .load(self.router.name())
             .await?
-            .ok_or_else(|| error("no persisted shard migration plan"))?;
-        let current = self.router.partition_layout();
-        if current == plan.target {
-            if matches!(
-                plan.phase,
-                ShardMigrationPhase::Prepare
-                    | ShardMigrationPhase::Drain
-                    | ShardMigrationPhase::Transfer
-            ) {
-                return Err(error(
-                    "persisted shard migration reached target before acquire",
-                ));
-            }
-            return self.apply(plan).await;
-        }
-        if current != plan.source {
-            return Err(error(
-                "persisted shard migration has an unknown current layout",
-            ));
-        }
-        self.apply(plan).await
+            .ok_or_else(|| error("no persisted shard migration plan"))
+    }
+
+    pub async fn resume(&self) -> ActorResult<ShardMigrationPlan> {
+        self.apply(self.persisted_plan().await?).await
+    }
+
+    /// Resume using the same ordered snapshot batch supplied before interruption.
+    pub async fn resume_with_snapshots<SS: ShardMigrationSnapshotStore + ?Sized>(
+        &self,
+        snapshots: &[ShardMigrationSnapshot],
+        snapshot_store: &SS,
+    ) -> ActorResult<(ShardMigrationPlan, Vec<ShardMigrationSnapshot>)> {
+        self.apply_with_snapshots(self.persisted_plan().await?, snapshots, snapshot_store)
+            .await
     }
 }
 
@@ -938,6 +1526,69 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "scheme")]
+    #[test]
+    fn shard_input_limits_accept_scheme_and_reject_invalid_fields() {
+        let source = "((max-pending-items . 64) (max-pending-bytes . 4096) (max-record-bytes . 8192) (max-completed-receipts . 128))";
+        let expected = ShardInputLimits {
+            max_pending_items: 64,
+            max_pending_bytes: 4096,
+            max_record_bytes: 8192,
+            max_completed_receipts: 128,
+        };
+        assert_eq!(ShardInputLimits::from_sexp(source).unwrap(), expected);
+        assert_eq!(
+            ShardInputLimits::from_scheme("(list (cons 'max-pending-items (* 2 32)))")
+                .unwrap()
+                .max_pending_items,
+            64
+        );
+        let toml = toml::to_string(&expected).unwrap();
+        assert_eq!(ShardInputLimits::from_toml(&toml).unwrap(), expected);
+        let json = serde_json::to_string(&expected).unwrap();
+        assert_eq!(ShardInputLimits::from_json(&json).unwrap(), expected);
+        assert!(ShardInputLimits::from_toml("max_pending_items = 0").is_err());
+        assert!(ShardInputLimits::from_json(r#"{"max_pending_items":0}"#).is_err());
+        for invalid in [
+            "((max-pending-items . 0))",
+            "((max-pending-items . -1))",
+            "((max-pending-items . 1.5))",
+            "((unknown . 1))",
+            "((max-pending-items . 1) (max_pending-items . 2))",
+        ] {
+            assert!(ShardInputLimits::from_sexp(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn migration_manifest_and_cutover_phase_cannot_be_rewritten() {
+        let (source, target) = layouts();
+        let mut plan = ShardMigrationPlan::new("orders", source, target).unwrap();
+        let old = serde_json::to_value(&plan).unwrap();
+        assert!(old.get("snapshot_manifest").is_none());
+        assert_eq!(
+            serde_json::from_value::<ShardMigrationPlan>(old).unwrap(),
+            plan
+        );
+        let a = ShardMigrationSnapshot::new("orders", "a", 1, 1, 2, vec![1]).unwrap();
+        let b = ShardMigrationSnapshot::new("orders", "b", 1, 1, 2, vec![2]).unwrap();
+        plan.bind_snapshots(snapshot_manifest(&[a.clone(), b.clone()]))
+            .unwrap();
+        assert!(validate_snapshot_batch(&plan, &[b.clone(), a.clone()]).is_err());
+        let mut changed = a;
+        changed.state_revision += 1;
+        assert!(validate_snapshot_batch(&plan, &[changed, b]).is_err());
+        while plan.phase != ShardMigrationPhase::Acquire {
+            plan.advance().unwrap();
+        }
+        plan.plan_revision = u64::MAX;
+        let before = plan.clone();
+        assert!(plan.reset_for_retry().is_err());
+        assert!(plan.abort().is_err());
+        assert!(plan.advance().is_err());
+        assert_eq!(before, plan);
+    }
+
     #[test]
     fn migration_rejects_authority_changes_and_backward_cursors() {
         let (source, mut target) = layouts();
@@ -968,6 +1619,28 @@ mod tests {
             .await
             .unwrap();
         assert!(store.load("orders").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn competing_journals_cannot_replace_an_active_plan_or_change_family() {
+        let root = tempfile::tempdir().unwrap();
+        let first = FileShardMigrationStore::new(root.path());
+        let second = FileShardMigrationStore::new(root.path());
+        let (source, target) = layouts();
+        let a = ShardMigrationPlan::new("orders", source.clone(), target.clone()).unwrap();
+        let b = ShardMigrationPlan::new("orders", source, target).unwrap();
+        let (one, two) = tokio::join!(first.save(&a), second.save(&b));
+        assert_ne!(one.is_ok(), two.is_ok());
+        let winner = if one.is_ok() { a } else { b };
+        let mut invalid = winner.clone();
+        invalid.advance().unwrap();
+        invalid.family = "other".into();
+        assert!(first.compare_and_save(&winner, &invalid).await.is_err());
+        assert!(first.load("other").await.unwrap().is_none());
+        invalid.family = winner.family.clone();
+        invalid.advance().unwrap();
+        assert!(first.compare_and_save(&winner, &invalid).await.is_err());
+        assert_eq!(first.load("orders").await.unwrap(), Some(winner));
     }
 
     #[tokio::test]
@@ -1049,6 +1722,116 @@ mod tests {
             ShardMigrationSnapshot::new("orders", "order/42", 8, 4, 2, b"newer".to_vec()).unwrap();
         store.transfer(&newer).await.unwrap();
         assert_eq!(store.acquire("orders", "order/42", 2).await.unwrap(), newer);
+    }
+
+    #[tokio::test]
+    async fn file_input_store_is_bounded_idempotent_and_recoverable() {
+        let root = tempfile::tempdir().unwrap();
+        let store = FileShardInputStore::new(root.path())
+            .with_limits(ShardInputLimits {
+                max_pending_items: 2,
+                max_pending_bytes: 64,
+                max_record_bytes: 32,
+                max_completed_receipts: 2,
+            })
+            .unwrap();
+        let first = ShardInputRecord::new(
+            "orders",
+            "order-1",
+            "op-1",
+            1,
+            "bin:orders::Increment#v1",
+            b"one".to_vec(),
+        )
+        .unwrap();
+        let first = store.append(first.clone()).await.unwrap();
+        assert_eq!(first.sequence, 1);
+        assert_eq!(store.append(first.clone()).await.unwrap(), first);
+        let second = store
+            .append(
+                ShardInputRecord::new(
+                    "orders",
+                    "order-1",
+                    "op-2",
+                    1,
+                    "bin:orders::Increment#v1",
+                    b"two".to_vec(),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.sequence, 2);
+        assert_eq!(store.pending("orders", "order-1").await.unwrap().len(), 2);
+        assert!(store
+            .append(
+                ShardInputRecord::new(
+                    "orders",
+                    "order-1",
+                    "op-3",
+                    1,
+                    "bin:orders::Increment#v1",
+                    b"three".to_vec(),
+                )
+                .unwrap(),
+            )
+            .await
+            .is_err());
+        store.ack("orders", "order-1", "op-1").await.unwrap();
+        let reopened = FileShardInputStore::new(root.path());
+        assert_eq!(
+            reopened
+                .pending("orders", "order-1")
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|record| record.operation_id)
+                .collect::<Vec<_>>(),
+            vec!["op-2"]
+        );
+        assert_eq!(reopened.append(first).await.unwrap().operation_id, "op-1");
+    }
+
+    #[tokio::test]
+    async fn file_input_store_rejects_conflicting_replay_and_corrupt_state() {
+        let root = tempfile::tempdir().unwrap();
+        let store = FileShardInputStore::new(root.path());
+        let first = ShardInputRecord::new(
+            "orders",
+            "order-1",
+            "same-op",
+            1,
+            "bin:orders::Increment#v1",
+            b"one".to_vec(),
+        )
+        .unwrap();
+        store.append(first).await.unwrap();
+        let conflicting = ShardInputRecord::new(
+            "orders",
+            "order-1",
+            "same-op",
+            1,
+            "bin:orders::Increment#v1",
+            b"different".to_vec(),
+        )
+        .unwrap();
+        assert!(store.append(conflicting).await.is_err());
+        let layout_conflict = ShardInputRecord::new(
+            "orders",
+            "order-1",
+            "same-op",
+            2,
+            "bin:orders::Increment#v1",
+            b"one".to_vec(),
+        )
+        .unwrap();
+        assert!(store.append(layout_conflict).await.is_err());
+        let path = root.path().join(format!(
+            "orders.input.{}.json",
+            digest_snapshot_key("order-1")
+        ));
+        tokio::fs::write(path, b"broken").await.unwrap();
+        assert!(store.pending("orders", "order-1").await.is_err());
     }
 
     #[tokio::test]

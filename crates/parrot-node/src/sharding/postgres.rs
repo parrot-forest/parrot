@@ -7,12 +7,17 @@ use sqlx::{postgres::PgArguments, query::Query, Error, PgTransaction, Postgres, 
 use uuid::Uuid;
 mod admission;
 mod effects;
+mod input;
+mod journal;
 mod migration;
 mod routing_gate;
 pub use admission::{AdmissionFailure, DurableAdmission, Rejection};
 #[cfg(test)]
 mod tests;
 pub use effects::{Dispatch, Effect, EffectBatch};
+pub use input::{InputRoute, PostgresShardInputStore};
+pub use journal::PostgresShardMigrationStore;
+pub use migration::{PostgresHandoffBatch, PostgresHandoffState, PostgresHandoffStep};
 pub use migration::{PostgresShardMigrationSnapshotStore, SnapshotRoute};
 pub use routing_gate::{
     PostgresRoutingGate, RoutingGateKey, RoutingGateObservation, RoutingGatePhase,

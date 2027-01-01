@@ -40,6 +40,9 @@ pub struct DirectoryCapacity {
 }
 
 impl DirectoryCapacity {
+    /// Upper bound on distinct resources, including released records.
+    pub const RECORD_LIMIT: usize = ownership::MAX_RESOURCES;
+
     /// None means an overrun. Exactly zero remaining still fits.
     pub fn remaining_records(&self) -> Option<usize> {
         self.record_limit

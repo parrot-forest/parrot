@@ -23,14 +23,14 @@ struct Queued {
     command: EntityCommand,
 }
 enum EntityCommand {
-    Work(Work),
+    Work(Box<Work>),
     Retire(Reply),
     Exit(Reply),
 }
 impl EntityCommand {
     fn reject(self, error: ActorError) {
         match self {
-            Self::Work(work) => work.complete(Err(error)),
+            Self::Work(work) => (*work).complete(Err(error)),
             Self::Retire(reply) | Self::Exit(reply) => reply.complete(Err(error)),
         }
     }
@@ -112,6 +112,7 @@ pub(super) struct Host {
     pub(super) fencing: fence::Fencing,
     pub(super) node: String,
     pub(super) prefix: String,
+    pub(super) family: String,
     pub(super) authorities: Arc<BTreeMap<String, OwnershipClusterClient>>,
     pub(super) default_authority_group: Arc<str>,
     pub(super) factory: Owned<ShardEntityFactory>,
@@ -127,8 +128,71 @@ pub(super) struct Host {
     pub(super) workers_per_supervisor: usize,
     pub(super) authority_slots: Arc<Semaphore>,
     pub(super) release_turn: Arc<Mutex<()>>,
+    pub(super) snapshot_store: Option<Arc<dyn ShardMigrationSnapshotStore>>,
+    pub(super) input_store: Option<Arc<dyn ShardInputStore>>,
+    pub(super) input_store_factory: Option<ShardInputStoreFactory>,
+    pub(super) input_stores: Arc<std::sync::Mutex<HashMap<String, Arc<dyn ShardInputStore>>>>,
 }
 impl Host {
+    fn input_store_for(&self, key: &str) -> Option<Arc<dyn ShardInputStore>> {
+        self.input_stores
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(key)
+            .cloned()
+            .or_else(|| self.input_store.clone())
+    }
+
+    pub(super) fn remove_input_store(&self, key: &str) {
+        self.input_stores
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(key);
+    }
+
+    pub(super) async fn stage_work(
+        store: Arc<dyn ShardInputStore>,
+        family: &str,
+        placement: &RwLock<Placement>,
+        work: &mut Work,
+    ) -> ActorResult<()> {
+        debug_assert!(work.reply.is_none());
+        let (type_key, payload) = CodecRegistry::global()
+            .encode_outgoing(work.message.get())
+            .map_err(|failure| {
+                error(format!("durable shard input encoding failed: {failure:?}"))
+            })?;
+        let layout_revision = placement
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .layout
+            .revision;
+        let record = ShardInputRecord::new(
+            family,
+            work.key.clone(),
+            uuid::Uuid::new_v4().to_string(),
+            layout_revision,
+            type_key,
+            payload,
+        )?;
+        // Retry the exact envelope. Never dispatch the original after an
+        // ambiguous append: the durable record may already be visible.
+        let staged = match store.append(record.clone()).await {
+            Ok(staged) => staged,
+            Err(first) => store.append(record.clone()).await.map_err(|second| {
+                error(format!(
+                    "durable shard input append unresolved after retry: initial={first}; retry={second}"
+                ))
+            })?,
+        };
+        let mut expected = record;
+        expected.sequence = staged.sequence;
+        if staged.sequence == 0 || staged.sequence == u64::MAX || staged != expected {
+            return Err(error("mismatched durable shard input receipt"));
+        }
+        Ok(())
+    }
+
     async fn cell(&mut self, key: &str, ctx: &dyn ActorContext) -> ActorResult<&mut Entry> {
         let recovery = self
             .entities
@@ -156,6 +220,7 @@ impl Host {
                 if self.bucket_loads[removed.bucket] > 0 {
                     self.bucket_loads[removed.bucket] -= 1;
                 }
+                self.remove_input_store(&idle);
             }
             let (sender, receiver) = mpsc::channel(self.queue_capacity);
             let idle = Arc::new(AtomicBool::new(false));
@@ -178,6 +243,8 @@ impl Host {
                     idle_index: self.idle_index.clone(),
                     key: key.into(),
                     core: EntityHost {
+                        replay_required: false,
+                        pending_ack: None,
                         lifecycle: self.accounting.as_ref().map(|(b, name)| {
                             Arc::new(capacity::Lifecycle::new(b.clone(), name.clone()))
                         }),
@@ -187,6 +254,7 @@ impl Host {
                         fencing: self.fencing.clone(),
                         node: self.node.clone(),
                         prefix: self.prefix.clone(),
+                        family: self.family.clone(),
                         authorities: self.authorities.clone(),
                         default_authority_group: self.default_authority_group.clone(),
                         factory: Owned::new(self.factory.get().clone()),
@@ -195,6 +263,10 @@ impl Host {
                         timeout: self.timeout,
                         authority_slots: self.authority_slots.clone(),
                         release_turn: self.release_turn.clone(),
+                        snapshot_store: self.snapshot_store.clone(),
+                        input_store: self.input_store.clone(),
+                        input_store_factory: self.input_store_factory.clone(),
+                        input_stores: self.input_stores.clone(),
                     },
                     receiver,
                     idle: idle.clone(),
@@ -220,12 +292,17 @@ impl Host {
                         bucket: 0,
                     },
                 );
+                if !replacing {
+                    self.bucket_loads[0] += 1;
+                }
                 return Ok(self.entities.get_mut(key).expect("admitted memory cell"));
             }
             let actor = EntityWorker {
                 idle_index: self.idle_index.clone(),
                 key: key.into(),
                 core: EntityHost {
+                    replay_required: false,
+                    pending_ack: None,
                     lifecycle: self.accounting.as_ref().map(|(b, name)| {
                         Arc::new(capacity::Lifecycle::new(b.clone(), name.clone()))
                     }),
@@ -235,6 +312,7 @@ impl Host {
                     fencing: self.fencing.clone(),
                     node: self.node.clone(),
                     prefix: self.prefix.clone(),
+                    family: self.family.clone(),
                     authorities: self.authorities.clone(),
                     default_authority_group: self.default_authority_group.clone(),
                     factory: Owned::new(self.factory.get().clone()),
@@ -243,6 +321,10 @@ impl Host {
                     timeout: self.timeout,
                     authority_slots: self.authority_slots.clone(),
                     release_turn: self.release_turn.clone(),
+                    snapshot_store: self.snapshot_store.clone(),
+                    input_store: self.input_store.clone(),
+                    input_store_factory: self.input_store_factory.clone(),
+                    input_stores: self.input_stores.clone(),
                 },
                 receiver: Some(receiver),
                 idle: idle.clone(),
@@ -317,25 +399,74 @@ impl Host {
         Ok(self.entities.get_mut(key).expect("admitted shard cell"))
     }
     async fn dispatch(&mut self, mut work: Work, ctx: &dyn ActorContext) {
-        if let Some(queue) = self
-            .entities
-            .get_mut(&work.key)
-            .and_then(|e| e.deferred.as_mut())
+        let work_key = work.key.clone();
+        if self
+            .placement
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .destination(&work_key)
+            != Some(&self.node)
         {
-            queue.push((trace::TraceContext::current(), work));
+            work.complete(Err(error("stale shard destination")));
             return;
         }
-        let result = async {
-            if self
-                .placement
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .destination(&work.key)
-                != Some(&self.node)
-            {
-                return Err(error("stale shard destination"));
+        if let Some(entry) = self.entities.get(&work_key).filter(|entry| entry.retiring) {
+            let exited = entry.cell.exited.load(Ordering::Acquire);
+            // The idle sweep owns the shell until the matching stop receipt.
+            // Keep in-memory arrivals in FIFO order across this boundary.
+            let sweeping = entry.deferred.is_some();
+            let durable = self.input_store.is_some() || self.input_store_factory.is_some();
+            if !exited || sweeping {
+                if work.reply.is_some() || !durable {
+                    if let Some(queue) = self
+                        .entities
+                        .get_mut(&work_key)
+                        .and_then(|entry| entry.deferred.as_mut())
+                    {
+                        queue.push((trace::TraceContext::current(), work));
+                    } else {
+                        work.complete(Err(error("shard generation is retiring")));
+                    }
+                    return;
+                }
+                // A store bound to an activation must never escape that activation.
+                // Queue behind earlier arrivals when the idle sweep is finishing.
+                if sweeping
+                    && (exited
+                        || entry.deferred.as_ref().is_some_and(|q| !q.is_empty())
+                        || self.input_store_for(&work_key).is_none())
+                {
+                    self.entities
+                        .get_mut(&work_key)
+                        .unwrap()
+                        .deferred
+                        .as_mut()
+                        .unwrap()
+                        .push((trace::TraceContext::current(), work));
+                    return;
+                }
+                let result = match self.input_store_for(&work_key) {
+                    Some(store) => {
+                        Self::stage_work(store, &self.family, &self.placement, &mut work).await
+                    }
+                    None => Err(error("shard input store no longer active")),
+                };
+                work.complete(result.map(|()| Box::new(()) as BoxedMessage));
+                return;
             }
-            let entry = self.cell(&work.key, ctx).await?;
+            if work.reply.is_none() {
+                if let Some(store) = self.input_store.clone() {
+                    // A shared store remains valid while there is no active generation.
+                    let result =
+                        Self::stage_work(store, &self.family, &self.placement, &mut work).await;
+                    work.complete(result.map(|()| Box::new(()) as BoxedMessage));
+                    return;
+                }
+                work.stage_after_activation = self.input_store_factory.is_some();
+            }
+        }
+        let result = async {
+            let entry = self.cell(&work_key, ctx).await?;
             if entry.retiring {
                 return Err(error("shard generation is retiring"));
             }
@@ -350,7 +481,7 @@ impl Host {
         match result {
             Ok(cell) => {
                 work._activity = Some(Activity::new(cell.active.clone()));
-                cell.enqueue(EntityCommand::Work(work));
+                cell.enqueue(EntityCommand::Work(Box::new(work)));
             }
             Err(error) => work.complete(Err(error)),
         }
@@ -469,7 +600,8 @@ impl MemoryRunner {
             }
             let exit = trace::scope(queued.context, async {
                 match queued.command {
-                    EntityCommand::Work(mut work) => {
+                    EntityCommand::Work(work) => {
+                        let mut work = *work;
                         if let Some(charge) = &work.charge {
                             charge.dispatch();
                         }
@@ -479,7 +611,7 @@ impl MemoryRunner {
                         ) {
                             self.core.phase(Some(capacity::Phase::Activating));
                         }
-                        let result = self.core.work(&self.key, &mut work.message, None).await;
+                        let result = self.core.work(&self.key, &mut work, None).await;
                         match self.core.entities.get(&self.key) {
                             Some(Entity::Active { .. }) => {}
                             Some(Entity::Retiring { .. }) => {
@@ -559,7 +691,7 @@ impl Actor for Host {
                 }
             };
             match command {
-                Command::Work(work) => self.dispatch(work, ctx).await,
+                Command::Work(work) => self.dispatch(*work, ctx).await,
                 Command::SweepIdle(reply) => self.sweep_idle(reply),
                 Command::FinishIdle(key, result) => self.finish_idle(&key, result, ctx).await,
                 Command::Passivate(key, reply) => {
@@ -574,8 +706,16 @@ impl Actor for Host {
                         reply.complete(Ok(Box::new(())));
                     }
                 }
-                Command::Rebalance(placement, reply) => {
-                    *self.placement.write().unwrap_or_else(|e| e.into_inner()) = placement;
+                Command::Rebalance(expected, placement, reply) => {
+                    {
+                        let mut current = self.placement.write().unwrap_or_else(|e| e.into_inner());
+                        if !Arc::ptr_eq(&current.routes, &expected) {
+                            drop(current);
+                            reply.complete(Err(error("stale shard placement update")));
+                            return Ok(Box::new(()) as BoxedMessage);
+                        }
+                        *current = placement;
+                    }
                     self.drain(false, reply, ctx).await;
                 }
                 Command::Refresh(placement, reply) => {
@@ -634,7 +774,8 @@ impl Actor for EntityWorker {
                 }
                 let exit = trace::scope(queued.context, async {
                     match queued.command {
-                        EntityCommand::Work(mut work) => {
+                        EntityCommand::Work(work) => {
+                            let mut work = *work;
                             if let Some(charge) = &work.charge {
                                 charge.dispatch();
                             }
@@ -644,10 +785,7 @@ impl Actor for EntityWorker {
                             ) {
                                 self.core.phase(Some(capacity::Phase::Activating));
                             }
-                            let result = self
-                                .core
-                                .work(&self.key, &mut work.message, Some(ctx))
-                                .await;
+                            let result = self.core.work(&self.key, &mut work, Some(ctx)).await;
                             match self.core.entities.get(&self.key) {
                                 Some(Entity::Active { .. }) => {}
                                 Some(Entity::Retiring { .. }) => {
