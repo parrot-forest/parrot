@@ -198,6 +198,15 @@ async fn colocated_mirror_owns_admitted_work_and_only_the_original_instance() {
     let (mut node, address) = start_ledger_node(dir).await;
     client.start().await.unwrap();
     client.connect(&address).await.unwrap();
+    // The close request can hold the operator connection until the handler
+    // returns. Observe the target on a separate authenticated connection.
+    let observer = RemoteActorSystem::new(
+        RemoteConfig::tcp("observer.test", None).with_mtls(issue("observer.test"), []),
+        Arc::new(Empty),
+    )
+    .unwrap();
+    observer.start().await.unwrap();
+    observer.connect(&address).await.unwrap();
     let manifest = ledger_manifest();
     let mut state = deploy_and_observe(&client, &manifest, &[TARGET; 3]).await;
     let journal = dir.join("journal");
@@ -213,7 +222,25 @@ async fn colocated_mirror_owns_admitted_work_and_only_the_original_instance() {
     };
     let mut controller = open();
     reconcile(&mut controller, &state, &client).await;
-    let session = controller.responsibilities()[TARGET].session;
+    let intent = &controller.responsibilities()[TARGET];
+    let (path, &slot) = intent
+        .target_slots
+        .as_ref()
+        .unwrap()
+        .first_key_value()
+        .unwrap();
+    let inspect = MirrorControl::InspectTarget {
+        session: slot,
+        target: parrot_remote::mirror_control::MirrorTarget {
+            source: TARGET.into(),
+            source_session: intent.session,
+            address: parrot_remote::mirror::parse_instance_shadow(path).unwrap(),
+        },
+    };
+    assert!(
+        matches!(observer.control_mirror(TARGET, inspect.clone()).await.unwrap(),
+        MirrorControlReply::BoundTarget { session, .. } if session == slot)
+    );
     assert_eq!(increment(&client, TARGET, "reader", 37).await, 37);
     assert_eq!(increment(&client, TARGET, "reader", 41).await, 78);
     wait_file(&dir.join("handling")).await;
@@ -223,23 +250,23 @@ async fn colocated_mirror_owns_admitted_work_and_only_the_original_instance() {
     {
         let close = controller.reconcile_once(&state, &client);
         tokio::pin!(close);
-        let retired = async {
+        let closing = async {
             loop {
-                if client
-                    .control_mirror(TARGET, MirrorControl::Status { session })
-                    .await
-                    .unwrap()
-                    == (MirrorControlReply::Retired { session })
-                {
-                    break;
+                match observer.control_mirror(TARGET, inspect.clone()).await {
+                    Err(error) if error.to_string().contains("target slot is closing") => break,
+                    Ok(MirrorControlReply::BoundTarget { session, .. }) if session == slot => {
+                        tokio::task::yield_now().await;
+                    }
+                    other => panic!("unexpected blocked target state: {other:?}"),
                 }
-                tokio::task::yield_now().await;
             }
         };
         tokio::time::timeout(Duration::from_secs(30), async {
             tokio::select! {
-                result = &mut close => { result.unwrap(); },
-                () = retired => { let _ = tokio::time::timeout(Duration::from_millis(100), &mut close).await; }
+                result = &mut close => panic!("close returned before handler release: {result:?}"),
+                () = closing => {
+                    assert!(tokio::time::timeout(Duration::from_millis(100), &mut close).await.is_err());
+                }
             }
         }).await.unwrap();
     }
@@ -256,6 +283,11 @@ async fn colocated_mirror_owns_admitted_work_and_only_the_original_instance() {
     reconcile(&mut controller, &state, &client).await;
     assert!(controller.responsibilities().is_empty());
     assert_eq!(fs::read_to_string(&ledger).unwrap(), "37\n41\n");
+    assert_eq!(
+        observer.control_mirror(TARGET, inspect).await.unwrap(),
+        MirrorControlReply::Retired { session: slot }
+    );
+    observer.shutdown().await.unwrap();
 
     controller.submit(manifest.clone()).unwrap();
     reconcile(&mut controller, &state, &client).await;
