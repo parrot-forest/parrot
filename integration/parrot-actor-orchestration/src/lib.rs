@@ -213,6 +213,10 @@ mod tests {
     impl ActorRef for DurableService {
         fn send<'a>(&'a self, message: BoxedMessage) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
             Box::pin(async move {
+                if message.is::<ActorCancelRequest>() {
+                    self.deliver(message).await?;
+                    return Ok(Box::new(()) as BoxedMessage);
+                }
                 if message.is::<ActorStreamCommand>() {
                     return Ok(
                         Box::new(self.stream(*message.downcast().unwrap()).await) as BoxedMessage

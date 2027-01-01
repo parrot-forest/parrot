@@ -548,6 +548,9 @@ pub struct ActorNodeAdapter {
     attempt_policy: Option<ActorAttemptPolicy>,
     actor: BoxedActorRef,
     timeout: Option<Duration>,
+    cleanup_timeout: Duration,
+    #[cfg(feature = "remote")]
+    confirm_cancel: bool,
     mode: ActorCallMode,
     receipt_provider: Option<ReceiptSource>,
     stream_sink: Option<Arc<dyn StreamSink>>,
@@ -567,6 +570,9 @@ impl Clone for ActorNodeAdapter {
             attempt_policy: self.attempt_policy.clone(),
             actor: self.actor.clone_boxed(),
             timeout: self.timeout,
+            cleanup_timeout: self.cleanup_timeout,
+            #[cfg(feature = "remote")]
+            confirm_cancel: self.confirm_cancel,
             mode: self.mode,
             receipt_provider: self.receipt_provider.clone(),
             stream_sink: self.stream_sink.clone(),
@@ -588,6 +594,9 @@ impl ActorNodeAdapter {
             attempt_policy: None,
             actor,
             timeout: None,
+            cleanup_timeout: Duration::from_millis(50),
+            #[cfg(feature = "remote")]
+            confirm_cancel: false,
             mode: ActorCallMode::Ask,
             receipt_provider: None,
             stream_sink: None,
@@ -622,6 +631,23 @@ impl ActorNodeAdapter {
     /// ```
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
+        self
+    }
+
+    /// Bound cooperative cancellation and journal withdrawal after the
+    /// original deadline. Defaults to 50 ms. This never permits more business
+    /// work or establishes the outcome of the original operation.
+    pub fn with_cleanup_timeout(mut self, timeout: Duration) -> Self {
+        self.cleanup_timeout = timeout;
+        self
+    }
+
+    /// Remote Tell only. The target must accept ActorCancelRequest via send.
+    /// Allow a bounded completion exchange before shutting down the caller.
+    /// A missing cancellation reply leaves the original outcome unknown.
+    #[cfg(feature = "remote")]
+    pub fn with_cancel_delivery_receipt(mut self) -> Self {
+        self.confirm_cancel = true;
         self
     }
 
@@ -771,7 +797,7 @@ impl PendingExchange<'_> {
             let withdraw = async {
                 if let (Some(journal), Some(binding)) = (&adapter.tell_journal, offered) {
                     let _ =
-                        tokio::time::timeout(Duration::from_millis(50), journal.withdraw(binding))
+                        tokio::time::timeout(adapter.cleanup_timeout, journal.withdraw(binding))
                             .await;
                 }
             };
@@ -886,13 +912,23 @@ impl ActorNodeAdapter {
     async fn cancel_operation(&self, operation_id: Option<String>, reason: &str) {
         let notify = async {
             if let Some(operation_id) = operation_id {
-                let _ = self
-                    .actor
-                    .deliver(Box::new(ActorCancelRequest {
-                        operation_id,
-                        reason: reason.into(),
-                    }))
-                    .await;
+                let cancel = Box::new(ActorCancelRequest {
+                    operation_id,
+                    reason: reason.into(),
+                });
+                // A one-way send can still be queued when the source shuts
+                // down. A remote Tell already requires TELL_COMPLETION.
+                #[cfg(feature = "remote")]
+                if let (true, ActorCallMode::Tell, Some(ReceiptSource::Remote(provider))) =
+                    (self.confirm_cancel, self.mode, &self.receipt_provider)
+                {
+                    let _ = provider
+                        .remote()
+                        .deliver_with_ack(cancel, self.cleanup_timeout)
+                        .await;
+                    return;
+                }
+                let _ = self.actor.deliver(cancel).await;
             }
         };
         let cancel_sink = async {
@@ -903,7 +939,7 @@ impl ActorNodeAdapter {
             }
         };
         let _ = tokio::time::timeout(
-            Duration::from_millis(50),
+            self.cleanup_timeout,
             futures::future::join(notify, cancel_sink),
         )
         .await;
@@ -1074,8 +1110,7 @@ impl ActorNodeAdapter {
             if limit.expired() || cancellation.is_cancelled() {
                 if let Some(binding) = offered.take() {
                     let _ =
-                        tokio::time::timeout(Duration::from_millis(50), journal.withdraw(binding))
-                            .await;
+                        tokio::time::timeout(self.cleanup_timeout, journal.withdraw(binding)).await;
                 }
                 return Ok(tell::unknown(&operation_id));
             }

@@ -54,7 +54,10 @@ async fn dispatch(store: Arc<Client>, run: &str) {
             .with_durable_tell(tell(store.clone()))
             .unwrap();
         if run == "tell-timeout" {
-            adapter.with_timeout(Duration::from_millis(1000))
+            adapter
+                .with_timeout(Duration::from_millis(1000))
+                .with_cancel_delivery_receipt()
+                .with_cleanup_timeout(Duration::from_millis(500))
         } else {
             adapter
         }
