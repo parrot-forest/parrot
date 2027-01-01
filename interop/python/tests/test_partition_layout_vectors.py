@@ -37,3 +37,15 @@ def test_partition_rejects_ambiguous_or_oversized_inputs():
         partition_for("partitioned", 4, 1, "utf8", "设备-42")
     with pytest.raises(ValueError):
         partition_for("partitioned", 4, 1, "utf8", "x" * 257)
+
+
+@pytest.mark.parametrize("codec, key, expected", [
+    ("utf8", "customer-1", 27),
+    ("utf8", "sensor-42", 4),
+    ("length-prefixed", "customer-1", 16),
+    ("length-prefixed", "sensor-42", 1),
+])
+def test_partition_supports_configured_fnv_algorithm(codec, key, expected):
+    assert partition_for("partitioned", 32, 42, codec, key, "fnv1a-split-mix64") == expected
+    assert routing_key("orders", 7, "partitioned", 32, 42, codec, key,
+                       "fnv1a-split-mix64").endswith(f":{expected:08d}")

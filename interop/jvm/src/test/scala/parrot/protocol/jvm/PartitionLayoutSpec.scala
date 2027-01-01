@@ -23,4 +23,14 @@ class PartitionLayoutSpec extends AnyFunSuite {
     intercept[IllegalArgumentException] { PartitionLayout.partitionFor("direct", 2, 1, "utf8", "key") }
     intercept[IllegalArgumentException] { PartitionLayout.partitionFor("partitioned", 4, 1, "utf8", "") }
   }
+
+  test("supports configured FNV partition hashing") {
+    assert(PartitionLayout.partitionFor("partitioned", 32, 42, "utf8", "customer-1", "fnv1a-split-mix64") == 27)
+    assert(PartitionLayout.partitionFor("partitioned", 32, 42, "utf8", "sensor-42", "fnv1a-split-mix64") == 4)
+    assert(PartitionLayout.partitionFor("partitioned", 32, 42, "length-prefixed", "customer-1", "fnv1a-split-mix64") == 16)
+    assert(PartitionLayout.routingKey("orders", 7, "partitioned", 32, 42, "utf8", "customer-1", "fnv1a-split-mix64") == "orders@7:00000027")
+    intercept[IllegalArgumentException] {
+      PartitionLayout.partitionFor("partitioned", 4, 1, "utf8", "key", "unknown")
+    }
+  }
 }

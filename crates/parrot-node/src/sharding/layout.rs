@@ -33,6 +33,7 @@ pub enum PartitionKeyCodec {
 pub enum PartitionHashAlgorithm {
     #[default]
     Sha256,
+    Fnv1aSplitMix64,
 }
 
 /// Stable logical partition layout shared by all language consumers.
@@ -123,24 +124,32 @@ impl PartitionLayout {
         if self.mode == PartitionMode::Direct {
             return 0;
         }
-        let mut digest = Sha256::new();
-        digest.update(b"parrot-partition-v1");
-        digest.update(self.hash_seed.to_be_bytes());
+        let domain = match self.hash_algorithm {
+            PartitionHashAlgorithm::Sha256 => b"parrot-partition-v1".as_slice(),
+            PartitionHashAlgorithm::Fnv1aSplitMix64 => b"parrot-partition-fnv1a-split-mix64-v1",
+        };
+        let mut input = Vec::with_capacity(domain.len() + 8 + key.len() + 8);
+        input.extend_from_slice(domain);
+        input.extend_from_slice(&self.hash_seed.to_be_bytes());
         match self.key_codec {
             PartitionKeyCodec::Utf8 => {
-                digest.update((key.len() as u64).to_be_bytes());
-                digest.update(key.as_bytes());
+                input.extend_from_slice(&(key.len() as u64).to_be_bytes());
+                input.extend_from_slice(key.as_bytes());
             }
             PartitionKeyCodec::LengthPrefixed => {
                 let bytes = key.as_bytes();
-                digest.update((bytes.len() as u32).to_be_bytes());
-                digest.update(bytes);
+                input.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                input.extend_from_slice(bytes);
             }
         }
-        let bytes = digest.finalize();
-        let mut value = [0_u8; 8];
-        value.copy_from_slice(&bytes[..8]);
-        (u64::from_be_bytes(value) % self.partition_count as u64) as usize
+        let value = match self.hash_algorithm {
+            PartitionHashAlgorithm::Sha256 => {
+                let digest = Sha256::digest(&input);
+                u64::from_be_bytes(digest[..8].try_into().expect("SHA-256 has 8-byte prefix"))
+            }
+            PartitionHashAlgorithm::Fnv1aSplitMix64 => fnv1a_split_mix64(&input),
+        };
+        (value % self.partition_count as u64) as usize
     }
 
     pub(super) fn partition_token(&self, key: &str) -> String {
@@ -286,6 +295,18 @@ impl PartitionLayout {
     }
 }
 
+fn fnv1a_split_mix64(data: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in data {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    let mut value = hash.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
+}
+
 #[cfg(feature = "scheme")]
 mod scheme {
     use super::*;
@@ -330,8 +351,14 @@ mod scheme {
                             _ => return Err(error("invalid partition layout mode")),
                         }
                     }
-                    "hash_algorithm" if text(value)? == "sha256" => {
-                        layout.hash_algorithm = PartitionHashAlgorithm::Sha256
+                    "hash_algorithm" => {
+                        layout.hash_algorithm = match text(value)? {
+                            "sha256" => PartitionHashAlgorithm::Sha256,
+                            "fnv1a-split-mix64" | "fnv1a" => {
+                                PartitionHashAlgorithm::Fnv1aSplitMix64
+                            }
+                            _ => return Err(error("invalid partition hash algorithm")),
+                        }
                     }
                     "key_codec" => {
                         layout.key_codec = match text(value)? {
@@ -384,6 +411,25 @@ mod tests {
             .routing_key("customer-1")
             .unwrap()
             .starts_with("orders@7:"));
+    }
+
+    #[test]
+    fn alternate_partition_hash_algorithm_is_deterministic_and_distinct() {
+        let mut sha = PartitionLayout::partitioned("orders", 32);
+        sha.hash_seed = 42;
+        let mut fnv = sha.clone();
+        fnv.hash_algorithm = PartitionHashAlgorithm::Fnv1aSplitMix64;
+        for (key, expected) in [("customer-1", 27), ("sensor-42", 4), ("cafe", 25)] {
+            assert_eq!(fnv.partition_for(key).unwrap(), expected);
+            assert_eq!(
+                fnv.partition_for(key).unwrap(),
+                fnv.partition_for(key).unwrap()
+            );
+        }
+        assert_ne!(
+            sha.partition_for("customer-1").unwrap(),
+            fnv.partition_for("customer-1").unwrap()
+        );
     }
 
     #[test]
@@ -483,6 +529,16 @@ mod tests {
         );
         let toml = toml::to_string(&layout).unwrap();
         assert_eq!(toml::from_str::<PartitionLayout>(&toml).unwrap(), layout);
+
+        let mut alternate = layout.clone();
+        alternate.hash_algorithm = PartitionHashAlgorithm::Fnv1aSplitMix64;
+        let json = serde_json::to_string(&alternate).unwrap();
+        let toml = toml::to_string(&alternate).unwrap();
+        assert_eq!(
+            serde_json::from_str::<PartitionLayout>(&json).unwrap(),
+            alternate
+        );
+        assert_eq!(toml::from_str::<PartitionLayout>(&toml).unwrap(), alternate);
     }
 
     #[cfg(feature = "scheme")]
@@ -496,6 +552,14 @@ mod tests {
         assert_eq!(layout.mode, PartitionMode::Partitioned);
         assert_eq!(layout.partition_count, 4);
         assert_eq!(layout.authority_group_for(2).unwrap(), Some("b"));
+        let alternate = PartitionLayout::from_sexp(
+            "((mode . partitioned) (partition-count . 4) (hash-algorithm . fnv1a-split-mix64))",
+        )
+        .unwrap();
+        assert_eq!(
+            alternate.hash_algorithm,
+            PartitionHashAlgorithm::Fnv1aSplitMix64
+        );
         let computed = PartitionLayout::from_scheme(
             "(list (cons 'mode 'partitioned) (cons 'partition-count (* 2 2)))",
         )

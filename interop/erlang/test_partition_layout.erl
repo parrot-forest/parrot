@@ -6,6 +6,9 @@ run() ->
     Rows = [parse(Line) || Line <- binary:split(Raw, <<"\n">>, [global]),
                        Line =/= <<>>, binary:at(Line, 0) =/= $#],
     [ok = check(Row) || Row <- Rows],
+    27 = parrot_partition:partition_for(partitioned, 32, 42, utf8, <<"customer-1">>, 'fnv1a-split-mix64'),
+    4 = parrot_partition:partition_for(partitioned, 32, 42, utf8, <<"sensor-42">>, 'fnv1a-split-mix64'),
+    <<"orders@7:00000027">> = parrot_partition:routing_key(<<"orders">>, 7, partitioned, 32, 42, utf8, <<"customer-1">>, 'fnv1a-split-mix64'),
     io:format("partition layout vectors: ~p~n", [length(Rows)]),
     ok.
 
