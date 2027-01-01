@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -939,4 +940,15 @@ if __name__ == '__main__':
         TERMINAL_ERROR_BINARY = pathlib.Path(temp)/'terminal-error'
         subprocess.run([os.environ.get('CXX','clang++'),'-std=c++17','-O1','-Wall','-Wextra','-Werror','-pthread',
                         *flags,str(HERE/'test_terminal_error.cpp'),'-o',str(TERMINAL_ERROR_BINARY)],check=True)
+        if sys.platform == 'darwin':
+            # Measure first launch of freshly linked binaries before the peer
+            # starts its accept deadline. No arguments must take the usage path.
+            for program in (BINARY, POLL_BINARY, FORCED_POLL_BINARY, HEARTBEAT_BINARY,
+                            TERMINAL_ERROR_BINARY, ADDRESS_BINARY):
+                start = time.monotonic()
+                probe = subprocess.run([str(program)], capture_output=True, timeout=15)
+                if probe.returncode != 2:
+                    raise RuntimeError(f'{program.name} launch failed: {probe.returncode} {probe.stderr!r}')
+                print(f'launch {program.name} elapsed_ms={(time.monotonic()-start)*1000:.1f}',
+                      file=sys.stderr, flush=True)
         unittest.main(argv=[__file__,*remaining], testRunner=ReceiptRunner)
