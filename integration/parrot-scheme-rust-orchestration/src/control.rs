@@ -461,6 +461,8 @@ async fn durable_catalog_process_exits_before_start_receipt() {
     use parrot_orchestration_runtime::{
         DurableError, IdempotencyLease, IdempotencyStore, RunResult,
     };
+    const START_TTL_MS: u64 = 5_000;
+    const CRASH_TTL_MS: u64 = 1_500;
     struct ExitOnCommit(FileIdempotencyStore, Arc<AtomicUsize>);
     #[async_trait]
     impl IdempotencyStore for ExitOnCommit {
@@ -485,11 +487,14 @@ async fn durable_catalog_process_exits_before_start_receipt() {
         }
         async fn put_lease(
             &self,
-            _: &IdempotencyLease,
+            lease: &IdempotencyLease,
             result: RunResult,
         ) -> Result<(), DurableError> {
             assert_eq!(result.output, OrchestrationValue::text("approved"));
             assert_eq!(self.1.load(Ordering::SeqCst), 1);
+            // Only shorten the real file lease once startup and checkpoint I/O
+            // have finished. The next process must still wait for its expiry.
+            self.0.renew_lease(lease, CRASH_TTL_MS).await.unwrap();
             std::process::exit(75);
         }
     }
@@ -501,13 +506,12 @@ async fn durable_catalog_process_exits_before_start_receipt() {
         .map(std::path::Path::new)
         .unwrap_or(temp.path());
     let store = catalog_store(dir);
-    const TTL_MS: u64 = 500;
-    let ledger = FileIdempotencyStore::new(dir.join("receipts")).with_lease_ttl_ms(TTL_MS);
+    let ledger = FileIdempotencyStore::new(dir.join("receipts")).with_lease_ttl_ms(START_TTL_MS);
     let calls = Arc::new(AtomicUsize::new(0));
     let start = args(r#"("checkout" 1 "42" "new" "paid")"#);
     if writer.is_some() {
         let graph = catalog_template(calls.clone(), "operator", 1)
-            .with_idempotency_lease_ttl_ms(TTL_MS)
+            .with_idempotency_lease_ttl_ms(START_TTL_MS)
             .unwrap()
             .with_durable_catalog(
                 "orders-1",
@@ -540,9 +544,9 @@ async fn durable_catalog_process_exits_before_start_receipt() {
     );
     let ledger = Arc::new(ledger);
     let mut attempt = 0;
-    for _ in 0..2 {
+    for replay in [false, true] {
         let graph = catalog_template(calls.clone(), "operator", 1)
-            .with_idempotency_lease_ttl_ms(TTL_MS)
+            .with_idempotency_lease_ttl_ms(START_TTL_MS)
             .unwrap()
             .with_durable_catalog("orders-1", store.clone(), store.clone(), ledger.clone())
             .await
@@ -565,7 +569,12 @@ async fn durable_catalog_process_exits_before_start_receipt() {
                         assert_eq!(status, Datum::String("completed".into()));
                         break;
                     }
-                    Err(_) => tokio::time::sleep(Duration::from_millis(25)).await,
+                    Err(Error::Component(reason)) if !replay && reason == "command rejected" => {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    Err(error) => {
+                        panic!("unexpected receipt error on attempt {attempt}: {error:?}")
+                    }
                 }
             }
         })
