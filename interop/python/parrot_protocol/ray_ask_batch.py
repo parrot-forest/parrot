@@ -4,7 +4,11 @@ from collections import deque
 import threading
 
 from .trace import transferred_scope
-from .wire import ERR_OVERLOADED
+from .wire import ERR_OVERLOADED, split_reply_to, with_reply_to_prefix
+
+# Ray transports a top-level bytes argument directly. Bound the additional
+# copies for large payloads and retain one independent ObjectRef per ASK.
+PACK_LIMIT = 4096
 
 
 class RayAskBatch:
@@ -12,6 +16,7 @@ class RayAskBatch:
         self.size = size
         self.pool = pool
         self.worker = worker
+        self.packed = getattr(getattr(worker, 'ask_packed', None), 'remote', None)
         self.ray = ray
         self.route_error = route_error
         self.reply = reply
@@ -58,6 +63,11 @@ class RayAskBatch:
     def _complete(self, owner, result):
         cid, address, permit = owner
         try:
+            if isinstance(result, bytes):
+                pair = split_reply_to(result)
+                if pair is None:
+                    raise ValueError('invalid packed ASK reply')
+                result = dict(ok=True, key=pair[0], payload=pair[1])
             self.reply(cid, address, result)
         except BaseException as error:
             self.fail(cid, address, error)
@@ -74,7 +84,10 @@ class RayAskBatch:
             if error is not None:
                 self._complete((cid, address, permit), error)
                 return
-            ref = self.worker.ask.remote(path, key, payload)
+            if self.packed is not None and len(payload) + len(path) + len(key) <= PACK_LIMIT:
+                ref = self.packed(with_reply_to_prefix(path, with_reply_to_prefix(key, payload)))
+            else:
+                ref = self.worker.ask.remote(path, key, payload)
             pending[ref] = (cid, address, permit)
         except BaseException as error:
             try:

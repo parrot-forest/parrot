@@ -7,6 +7,8 @@ from .ray_environments import host_environment, validate_environment
 from .ray_artifacts import MAX_OWNED_BYTES, Snapshot, source_directory
 from .ray_job import DeploymentJob
 from .trace import capture_parent
+from .wire import split_reply_to, with_reply_to_prefix
+from .ray_ask_batch import PACK_LIMIT
 from .ray_gw import _ComponentRuntime, ParrotDispatcher, _actor_death_type, _detail, _logical_path, _kill_and_confirm, _require_trace_finish
 
 MAX_HOSTS = 64
@@ -28,6 +30,17 @@ class _DeploymentHost(_ComponentRuntime):
 
 
 class IsolatedRuntime(_ComponentRuntime):
+    def ask_packed(self, request):
+        """Small untraced ASK. Use the same dispatcher and error path as ask."""
+        outer = split_reply_to(request)
+        inner = split_reply_to(outer[1]) if outer is not None else None
+        if inner is None:
+            raise ValueError('invalid packed ASK request')
+        result = self.ask(outer[0], inner[0], inner[1])
+        if result['ok'] and len(result['payload']) + len(result['key']) <= PACK_LIMIT:
+            return with_reply_to_prefix(result['key'], result['payload'])
+        return result
+
     def __init__(self, dispatcher, ray_module=None, trace_config=None):
         super().__init__(dispatcher, ray_module, trace_config=trace_config)
         self._deployments = {}

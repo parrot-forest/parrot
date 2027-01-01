@@ -65,12 +65,26 @@ class Peer:
 
 
 @contextmanager
-def connect(monkeypatch):
+def connect(monkeypatch, packed=False):
     monkeypatch.setenv('PARROT_RAY_GW_ASK_BATCH_SIZE', '8')
     monkeypatch.setattr(gateway, 'RAY_GW_ASK_WORKERS', 1)
     state = gateway.RayAdminState()
     calls = Calls()
     worker = SimpleNamespace(ask=SimpleNamespace(remote=calls.submit))
+    if packed:
+        calls.packed = []
+
+        def submit(request):
+            path, inner = wire.split_reply_to(request)
+            key, payload = wire.split_reply_to(inner)
+            calls.packed.append(payload)
+            ref = calls.submit(path, key, payload)
+            if ref.done() and ref.exception() is None:
+                reply = Future()
+                reply.set_result(wire.with_reply_to_prefix(key, payload))
+                return reply
+            return ref
+        worker.ask_packed = SimpleNamespace(remote=submit)
     local, sock = socket.socketpair()
     sock.settimeout(3)
     peer = Peer(sock)
@@ -109,8 +123,9 @@ def test_ready_group_requires_one_read_without_a_wait(monkeypatch):
         assert not calls.waiting.is_set()
 
 
-def test_slow_and_failed_refs_do_not_hide_ready_replies_or_resubmit(monkeypatch):
-    with connect(monkeypatch) as (peer, calls, state, _):
+@pytest.mark.parametrize("packed", [False, True])
+def test_slow_and_failed_refs_do_not_hide_ready_replies_or_resubmit(monkeypatch, packed):
+    with connect(monkeypatch, packed) as (peer, calls, state, _):
         values = [b'hold', b'good', b'bad', b'rejected', b'last']
         peer.sock.sendall(b''.join(ask(cid, value) for cid, value in enumerate(values, 10)))
         assert calls.waiting.wait(2)
@@ -133,8 +148,9 @@ def test_slow_and_failed_refs_do_not_hide_ready_replies_or_resubmit(monkeypatch)
         assert peer.read().cid == 20
 
 
-def test_disconnect_discards_unstarted_group_and_retains_running_permit(monkeypatch):
-    with connect(monkeypatch) as (peer, calls, state, thread):
+@pytest.mark.parametrize("packed", [False, True])
+def test_disconnect_discards_unstarted_group_and_retains_running_permit(monkeypatch, packed):
+    with connect(monkeypatch, packed) as (peer, calls, state, thread):
         peer.sock.sendall(ask(1, b'hold') + ask(2, b'fast'))
         assert calls.waiting.wait(2)
         assert peer.read().cid == 2
@@ -146,6 +162,38 @@ def test_disconnect_discards_unstarted_group_and_retains_running_permit(monkeypa
         assert not thread.is_alive()
         assert calls.called == [b'hold', b'fast']
         assert (state.ask_admission.pending, state.ask_admission.bytes) == (1, len(ask(1, b'hold')))
+
+
+def test_small_and_large_asks_keep_independent_references(monkeypatch):
+    from parrot_protocol.ray_ask_batch import PACK_LIMIT
+    exact = b'a' * (PACK_LIMIT - len('/user/batch') - len('bin:key'))
+    values = [exact, exact + b'b', b'']
+    with connect(monkeypatch, True) as (peer, calls, _, _):
+        peer.sock.sendall(b''.join(ask(cid, v) for cid, v in enumerate(values, 1)))
+        frames = [peer.read() for _ in values]
+        assert sorted((f.cid, f.payload) for f in frames) == list(enumerate(values, 1))
+        assert calls.packed == [exact, b'']
+        assert calls.called == values
+
+
+def test_packed_runtime_uses_normal_routing_and_error_handling():
+    from parrot_protocol.ray_hosts import IsolatedRuntime
+    from parrot_protocol.ray_ask_batch import PACK_LIMIT
+    dispatcher = gateway.ParrotDispatcher()
+    key = 'pb:\u03bb'
+    path = '/user/\u03bb'
+    dispatcher.handler(key)(lambda k, payload: (k, payload))
+    runtime = IsolatedRuntime(dispatcher)
+    def pack(k, value):
+        return wire.with_reply_to_prefix(path, wire.with_reply_to_prefix(k, value))
+    result = runtime.ask_packed(pack(key, b'\0abc'))
+    assert wire.split_reply_to(result) == (key, b'\0abc')
+    assert runtime.ask_packed(pack('absent', b'')) == runtime.ask(path, 'absent', b'')
+    large = b'a' * PACK_LIMIT
+    assert runtime.ask_packed(pack(key, large)) == runtime.ask(path, key, large)
+    for malformed in [b'', b'\x01\0\0\0', wire.with_reply_to_prefix(path, b'')]:
+        with pytest.raises(ValueError):
+            runtime.ask_packed(malformed)
 
 
 @pytest.mark.parametrize('value', ['0', '65', 'x'])
