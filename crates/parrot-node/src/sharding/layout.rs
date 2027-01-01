@@ -177,6 +177,34 @@ impl PartitionLayout {
         planned: &[&str],
         migrating: &[&str],
     ) -> ActorResult<BTreeMap<String, DirectoryCapacity>> {
+        self.preflight_resources(config, groups, planned, migrating, false)
+            .await
+    }
+
+    /// Count distinct partition resources for install_managed_partitions.
+    /// This does not reduce per-key resident or admission budgets.
+    pub async fn preflight_managed_partitions(
+        &self,
+        config: &ShardConfig,
+        groups: &BTreeMap<String, (DirectoryHandle, DirectoryReserve)>,
+        planned: &[&str],
+        migrating: &[&str],
+    ) -> ActorResult<BTreeMap<String, DirectoryCapacity>> {
+        if self.mode != PartitionMode::Partitioned {
+            return Err(error("managed ownership requires a partitioned layout"));
+        }
+        self.preflight_resources(config, groups, planned, migrating, true)
+            .await
+    }
+
+    async fn preflight_resources(
+        &self,
+        config: &ShardConfig,
+        groups: &BTreeMap<String, (DirectoryHandle, DirectoryReserve)>,
+        planned: &[&str],
+        migrating: &[&str],
+        managed: bool,
+    ) -> ActorResult<BTreeMap<String, DirectoryCapacity>> {
         self.validate()?;
         if !segment(&config.name, 64)
             || config.authority_timeout.is_zero()
@@ -192,20 +220,27 @@ impl PartitionLayout {
                 inputs.entry(group.as_str()).or_default();
             }
         }
+        let prefix = format!("/shards/{}/", config.name);
         for (index, keys) in [planned, migrating].into_iter().enumerate() {
             for key in keys {
                 if !segment(key, 256) {
                     return Err(error("invalid shard entity key"));
                 }
+                let partition = self.partition_index(key);
                 let group = self
                     .authority_group_map
-                    .get(self.partition_index(key))
+                    .get(partition)
                     .unwrap_or(&config.directory_group);
                 // Planned keys take precedence when a key is also migrating.
                 let unique = inputs
                     .get_mut(group.as_str())
                     .expect("validated authority map");
-                unique.entry(*key).or_insert(index);
+                let resource = if managed {
+                    super::managed::resource(&prefix, partition)
+                } else {
+                    format!("{prefix}{key}")
+                };
+                unique.entry(resource).or_insert(index);
                 if unique.len() > DirectoryCapacity::RECORD_LIMIT {
                     return Err(error(format!(
                         "Directory record budget exceeded for {group}"
@@ -219,8 +254,8 @@ impl PartitionLayout {
                 .get(group)
                 .ok_or_else(|| error(format!("missing capacity replica for {group}")))?;
             let mut resources = [Vec::new(), Vec::new()];
-            for (key, index) in unique {
-                resources[index].push(format!("/shards/{}/{key}", config.name));
+            for (resource, index) in unique {
+                resources[index].push(resource);
             }
             let [planned, migrating] = resources;
             let planned = planned.iter().map(String::as_str).collect::<Vec<_>>();

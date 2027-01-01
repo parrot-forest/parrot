@@ -7,6 +7,8 @@ pub(crate) mod fence;
 mod host;
 mod layout;
 mod lifecycle;
+mod managed;
+pub use managed::{PartitionMember, PartitionMemberFactory};
 mod migration;
 pub(crate) mod owned;
 #[cfg(feature = "postgres")]
@@ -462,6 +464,7 @@ enum Command {
 }
 
 struct Shared {
+    managed: bool,
     budget: Option<Arc<capacity::Budget>>,
     max_entities: usize,
     max_inflight: usize,
@@ -576,6 +579,11 @@ impl ShardRouter {
         &self,
         target: PartitionLayout,
     ) -> ActorResult<ShardMigrationPlan> {
+        if self.0.managed {
+            return Err(error(
+                "managed partitions require a drained layout transition",
+            ));
+        }
         ShardMigrationPlan::new(self.0.name.clone(), self.partition_layout(), target)
     }
 
@@ -598,6 +606,11 @@ impl ShardRouter {
         &self,
         mut plan: ShardMigrationPlan,
     ) -> ActorResult<ShardMigrationPlan> {
+        if self.0.managed {
+            return Err(error(
+                "managed partitions require a drained layout transition",
+            ));
+        }
         plan.validate()?;
         if plan.family != self.0.name {
             return Err(error("shard migration family does not match router"));
@@ -763,6 +776,10 @@ impl ShardRouter {
         policy.validate(&config)?;
         lifecycle.validate()?;
         layout.validate()?;
+        let managed = matches!(fencing, fence::Fencing::Managed(_));
+        if managed && layout.mode != PartitionMode::Partitioned {
+            return Err(error("managed ownership requires a partitioned layout"));
+        }
         let mut authority_routes = BTreeMap::new();
         authority_routes.insert(
             config.directory_group.clone(),
@@ -872,6 +889,7 @@ impl ShardRouter {
             .map_err(|e| error(e.to_string()))?;
         // The parent and proxy must see the same placement, including updates.
         let shared = Arc::new(Shared {
+            managed,
             budget,
             max_entities: config.max_entities,
             max_inflight: config.max_inflight,
@@ -1345,7 +1363,7 @@ impl EntityHost {
             self.entities.remove(key);
         }
     }
-    async fn claim(&mut self, key: &str) -> ActorResult<()> {
+    async fn claim_resource(&mut self, key: &str, resource: String) -> ActorResult<()> {
         let _authority = if matches!(self.entities.get(key), None | Some(Entity::Claim { .. })) {
             Some(
                 self.authority_slots
@@ -1357,7 +1375,6 @@ impl EntityHost {
         } else {
             None
         };
-        let resource = format!("{}{key}", self.prefix);
         if !self.entities.contains_key(key) {
             if self.entities.len() >= self.limit {
                 return Err(error("shard entity capacity exhausted"));
@@ -1752,6 +1769,11 @@ impl EntityHost {
             .await?;
             stop_target(target).await?;
         }
+        self.release(key).await?;
+        Owned::new(self.entities.remove(key)).finish(Ok(()))
+    }
+
+    async fn release_resource(&mut self, key: &str) -> ActorResult<()> {
         if let Some(Entity::Retiring {
             record, request, ..
         }) = self.entities.get(key)
@@ -1812,7 +1834,7 @@ impl EntityHost {
         } else {
             return Err(error("unresolved shard retirement"));
         }
-        Owned::new(self.entities.remove(key)).finish(Ok(()))
+        Ok(())
     }
 }
 

@@ -6,6 +6,153 @@ use parrot_node::sharding::{
 };
 use parrot_remote::roles::directory::ownership::OwnershipCommand;
 
+struct MemberCounter(u64);
+
+impl MemoryEntity for MemberCounter {
+    fn receive<'a>(
+        &'a mut self,
+        message: BoxedMessage,
+    ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
+        Box::pin(async move {
+            if let Some(NInc(delta)) = message.downcast_ref::<NInc>() {
+                self.0 += delta;
+            }
+            Ok(Box::new(NTotal(self.0)) as BoxedMessage)
+        })
+    }
+}
+
+impl Actor for MemberCounter {
+    type Config = Box<dyn Any + Send>;
+    type Context = dyn ActorContext;
+    fn state(&self) -> ActorState {
+        ActorState::Running
+    }
+    fn receive_message<'a>(
+        &'a mut self,
+        message: BoxedMessage,
+        _: &'a mut Self::Context,
+    ) -> BoxedFuture<'a, ActorResult<BoxedMessage>> {
+        MemoryEntity::receive(self, message)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn managed_partition_shares_ownership_but_not_key_state() {
+    use parrot_node::sharding::{PartitionMember, PartitionMemberFactory};
+    use parrot_remote::roles::directory::DirectoryReserve;
+    run_node_scenario(
+        "concurrency::managed_partition_shares_ownership_but_not_key_state",
+        async {
+            let (_data, mut directory, node, routes) = isolated(30000).await;
+            let groups = std::collections::BTreeMap::from([(
+                "full-capacity".to_owned(),
+                (directory.handle(), DirectoryReserve::default()),
+            )]);
+            for family in ["managed-memory", "managed-actor"] {
+                let mut cfg = ShardConfig::new(
+                    family,
+                    vec![NodeAddr::mem("capacity-host")],
+                    "full-capacity",
+                    routes.clone(),
+                );
+                cfg.max_entities = 3;
+                let layout = PartitionLayout::partitioned(family, 1);
+                let activations = Arc::new(Mutex::new(Vec::new()));
+                let log = activations.clone();
+                let fail = std::sync::atomic::AtomicBool::new(true);
+                let create = move |member: PartitionMember| {
+                    assert_eq!(member.partition, 0);
+                    assert_eq!(member.resource, format!("/shards/{family}/partitions/0"));
+                    if member.key == "retry" && fail.swap(false, Ordering::SeqCst) {
+                        return Err(ActorError::MessageHandlingError(
+                            "injected activation failure".into(),
+                        ));
+                    }
+                    log.lock().unwrap().push(member);
+                    Ok(Box::new(MemberCounter(0)))
+                };
+                let factory = if family == "managed-memory" {
+                    PartitionMemberFactory::Memory(Arc::new(move |m| Ok(create(m)?)))
+                } else {
+                    PartitionMemberFactory::Actor(Arc::new(move |m| Ok(create(m)?)))
+                };
+                let preview = layout
+                    .preflight_managed_partitions(&cfg, &groups, &["a", "b"], &["retry"])
+                    .await
+                    .unwrap();
+                assert_eq!(preview["full-capacity"].new_planned, 1);
+                assert_eq!(preview["full-capacity"].new_migration, 0);
+                let router = node
+                    .install_managed_partitions(
+                        cfg.clone(),
+                        layout.clone(),
+                        factory,
+                        Default::default(),
+                        Default::default(),
+                        Default::default(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(router
+                    .prepare_layout_migration(PartitionLayout::partitioned(family, 2))
+                    .is_err());
+                let a = reference(&node, &router, "a").await;
+                let b = reference(&node, &router, "b").await;
+                let retry = reference(&node, &router, "retry").await;
+                let (left, right) =
+                    tokio::join!(a.send(Box::new(NInc(2))), b.send(Box::new(NInc(3))));
+                assert_eq!(left.unwrap().downcast::<NTotal>().unwrap().0, 2);
+                assert_eq!(right.unwrap().downcast::<NTotal>().unwrap().0, 3);
+                assert!(retry.send(Box::new(NInc(9))).await.is_err());
+                assert_eq!(generation(retry.as_ref()).await, 0);
+                let extra = reference(&node, &router, "extra").await;
+                assert!(extra.send(Box::new(NGetTotal)).await.is_err());
+                let original = activations.lock().unwrap()[0].generation;
+                router.passivate("a").await.unwrap();
+                assert_eq!(generation(b.as_ref()).await, 3);
+                assert_eq!(generation(a.as_ref()).await, 0);
+                {
+                    let seen = activations.lock().unwrap();
+                    assert_eq!(seen.len(), 4);
+                    assert!(seen.iter().all(|m| m.generation == original));
+                }
+                let report = layout
+                    .preflight_managed_partitions(&cfg, &groups, &["a", "b"], &[])
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    (
+                        report["full-capacity"].held,
+                        report["full-capacity"].new_planned
+                    ),
+                    (1, 0)
+                );
+                for key in ["a", "b", "retry"] {
+                    router.passivate(key).await.unwrap();
+                }
+                let released = layout
+                    .preflight_managed_partitions(&cfg, &groups, &["a"], &[])
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    (
+                        released["full-capacity"].held,
+                        released["full-capacity"].new_planned
+                    ),
+                    (0, 0)
+                );
+                assert_eq!(generation(extra.as_ref()).await, 0);
+                assert!(activations.lock().unwrap().last().unwrap().generation > original);
+                router.close().await.unwrap();
+            }
+            node.shutdown().await.unwrap();
+            directory.close().await.unwrap();
+        },
+    )
+    .await;
+}
+
 #[test]
 fn authority_groups_keep_explicit_route_sets() {
     let first = NodeAddr::mem("directory-a");
@@ -2157,6 +2304,58 @@ async fn full_entity_capacity_and_control_reservation() {
         full_capacity(),
     )
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "explicit managed partition residency and Directory history check"]
+async fn managed_partition_residency() {
+    use parrot_node::sharding::PartitionMemberFactory;
+    use parrot_remote::roles::directory::DirectoryReserve;
+    run_node_scenario("concurrency::managed_partition_residency", async {
+        let (_data, mut directory, node, routes) = isolated(60000).await;
+        let groups = std::collections::BTreeMap::from([("full-capacity".to_owned(), (directory.handle(), DirectoryReserve::default()))]);
+        let mut config = ShardConfig::new("residency",vec![NodeAddr::mem("capacity-host")],"full-capacity",routes);
+        config.max_entities = 4096;
+        let layout = PartitionLayout::partitioned("bounded", 64);
+        for count in [100_000, 1_000_000] {
+            let keys = (0..count).map(|i| format!("id-{i}")).collect::<Vec<_>>();
+            let names = keys.iter().map(String::as_str).collect::<Vec<_>>();
+            let report = layout.preflight_managed_partitions(&config,&groups,&names,&names[..1000]).await.unwrap();
+            let group = &report["full-capacity"];
+            assert_eq!((group.new_planned,group.new_migration,group.held),(64,0,0));
+            println!("planned_keys={count} planned_records={}",group.new_planned);
+        }
+        let activated = Arc::new(AtomicUsize::new(0));
+        let record = activated.clone();
+        let router = node.install_managed_partitions(config.clone(),layout.clone(),PartitionMemberFactory::Memory(Arc::new(move |_| {
+            record.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(MemberCounter(0)))
+        })), Default::default(), Default::default(), Default::default()).await.unwrap();
+        let started = std::time::Instant::now();
+        let mut refs = Vec::with_capacity(config.max_entities);
+        for i in 0..config.max_entities {
+            let actor = reference(&node, &router, &format!("id-{i}")).await;
+            let total=actor.send_with_timeout(Box::new(NInc(i as u64 + 1)),Some(WAIT)).await.unwrap().downcast::<NTotal>().unwrap();
+            assert_eq!(total.0, i as u64 + 1);
+            refs.push(actor);
+        }
+        let cold = started.elapsed();
+        let extra = reference(&node, &router, "full").await;
+        assert!(matches!(extra.send(Box::new(NGetTotal)).await,Err(ActorError::MessageHandlingError(text)) if text.contains("entity capacity")));
+        let report = layout.preflight_managed_partitions(&config,&groups,&[],&[]).await.unwrap();
+        assert_eq!(report["full-capacity"].held,64);
+        for (i,actor) in refs.iter().enumerate().rev() {
+            assert_eq!(generation(actor.as_ref()).await, i as u64+1);
+        }
+        assert_eq!(activated.load(Ordering::SeqCst),config.max_entities);
+        println!("resident={} held=64 cold_ms={} round_trip_ms={}",refs.len(),cold.as_millis(),started.elapsed().as_millis());
+        tokio::time::timeout(Duration::from_secs(60),router.close()).await.unwrap().unwrap();
+        let report = layout.preflight_managed_partitions(&config,&groups,&["id-0"],&[]).await.unwrap();
+        let group = &report["full-capacity"];
+        assert_eq!((group.held,group.new_planned),(0,0));
+        node.shutdown().await.unwrap();
+        directory.close().await.unwrap();
+    }).await;
 }
 
 async fn full_capacity() {

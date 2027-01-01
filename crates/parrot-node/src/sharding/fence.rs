@@ -5,6 +5,7 @@ use super::*;
 pub(crate) enum Fencing {
     #[default]
     Graceful,
+    Managed(Arc<super::managed::PartitionClaims>),
     #[cfg(feature = "postgres")]
     Postgres {
         pool: sqlx::PgPool,
@@ -107,7 +108,7 @@ impl Fencing {
         Ok(None)
     }
     pub(super) fn allows_takeover(&self) -> bool {
-        !matches!(self, Self::Graceful)
+        !matches!(self, Self::Graceful | Self::Managed(_))
     }
 
     pub(super) async fn install(
@@ -117,7 +118,7 @@ impl Fencing {
         timeout: Duration,
     ) -> ActorResult<Option<uuid::Uuid>> {
         match self {
-            Self::Graceful => {
+            Self::Graceful | Self::Managed(_) => {
                 let _ = (record, activate, timeout);
                 Ok(None)
             }

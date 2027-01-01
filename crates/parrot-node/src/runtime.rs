@@ -435,6 +435,37 @@ impl RunningNode {
         )
     }
 
+    /// Share one Directory claim per partition. Each logical key retains its
+    /// own queue, resident slot and lifecycle. Requires graceful handoff and
+    /// a distinct family from any per-key installation. Drain all hosts before
+    /// migrating a layout. Application state is not stored in the shared claim.
+    pub fn install_managed_partitions(
+        &self,
+        config: crate::sharding::ShardConfig,
+        layout: crate::sharding::PartitionLayout,
+        factory: crate::sharding::PartitionMemberFactory,
+        policy: crate::sharding::ShardHostPolicy,
+        lifecycle: crate::sharding::ShardLifecyclePolicy,
+        authorities: crate::sharding::ShardAuthorityGroups,
+    ) -> parrot_api::types::BoxedFuture<'_, Result<crate::sharding::ShardRouter, NodeError>> {
+        self.install_shard_host(
+            config,
+            factory.bind(layout.clone()),
+            crate::sharding::fence::Fencing::Managed(Default::default()),
+            crate::sharding::ShardMembership::DirectProbes,
+            crate::sharding::capacity::Installation {
+                layout,
+                lifecycle,
+                policy,
+                budget: self.shard_budget.clone(),
+                authorities: Some(authorities),
+                snapshot_store: None,
+                input_store: None,
+                input_store_factory: None,
+            },
+        )
+    }
+
     /// Install managed memory entities with an optional durable business
     /// snapshot store. A configured store receives a snapshot from each entity
     /// before explicit, idle or node-shutdown retirement and injects the last
