@@ -251,6 +251,49 @@ async fn conflicting_request_cannot_resolve_another_pending_effect() {
 }
 
 #[tokio::test]
+async fn cancelled_ledger_wait_releases_only_undispatched_usage() {
+    use parrot_agent_durable::{IdempotencyClaim, IdempotencyStore, StoreError};
+    struct Waiting(tokio::sync::Notify);
+    #[async_trait]
+    impl IdempotencyStore for Waiting {
+        async fn claim(&self, _: &str, _: &str) -> Result<IdempotencyClaim, StoreError> {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+        async fn complete(&self, _: &str, _: AgentValue) -> Result<(), StoreError> {
+            unreachable!()
+        }
+        async fn result(&self, _: &str) -> Result<Option<AgentValue>, StoreError> {
+            unreachable!()
+        }
+    }
+    let ledger = Arc::new(Waiting(Default::default()));
+    let reg = ToolRegistry::default();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let call = write_call();
+    reg.register(
+        call.tool.clone(),
+        Arc::new(EchoTool {
+            calls: calls.clone(),
+        }),
+    )
+    .unwrap();
+    let runner = ToolRunner::new(reg)
+        .with_ledger(ledger.clone())
+        .with_approval(|_, _| true);
+    let worker = runner.clone();
+    let job = tokio::spawn(async move { worker.call(call).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), ledger.0.notified())
+        .await
+        .unwrap();
+    assert_eq!(runner.usage().calls, 1);
+    job.abort();
+    assert!(job.await.unwrap_err().is_cancelled());
+    assert_eq!(runner.usage(), Default::default());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn ledger_replay_does_not_charge_a_second_execution() {
     let ledger = Arc::new(parrot_agent_durable::MemoryIdempotencyStore::default());
     let calls = Arc::new(AtomicUsize::new(0));

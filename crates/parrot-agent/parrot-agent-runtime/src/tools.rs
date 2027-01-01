@@ -121,6 +121,24 @@ enum Effect {
     Done(Vec<u8>, AgentValue),
 }
 
+// A cancelled ledger future may have claimed the key, but the local
+// executor has not run. Only the ledger can resolve that claim on retry.
+struct ToolReservation<'a> {
+    usage: &'a Mutex<UsageTotals>,
+    bytes: u64,
+    dispatched: bool,
+}
+
+impl Drop for ToolReservation<'_> {
+    fn drop(&mut self) {
+        if !self.dispatched {
+            let mut usage = self.usage.lock().unwrap();
+            usage.calls -= 1;
+            usage.bytes -= self.bytes;
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ToolRunner {
     registry: ToolRegistry,
@@ -363,15 +381,14 @@ impl ToolRunner {
             .unwrap()
             .charge(self.policy.budget, 0, 0, intent.len() as u64, 0)
             .map_err(|e| ToolRuntimeError::BudgetExceeded(e.to_string()))?;
+        let mut reservation = ToolReservation {
+            usage: &self.usage,
+            bytes: intent.len() as u64,
+            dispatched: false,
+        };
         if let Some((ledger, key, fingerprint)) = &claim {
-            let result = ledger.claim(key, fingerprint).await;
-            if !matches!(result, Ok(IdempotencyClaim::New)) {
-                // Another worker won, or admission failed before dispatch.
-                let mut usage = self.usage.lock().unwrap();
-                usage.calls -= 1;
-                usage.bytes -= intent.len() as u64;
-            }
-            if result? == IdempotencyClaim::Existing {
+            if ledger.claim(key, fingerprint).await? == IdempotencyClaim::Existing {
+                drop(reservation);
                 let output = ledger
                     .result(key)
                     .await?
@@ -388,6 +405,7 @@ impl ToolRunner {
                 *state = Effect::Pending(intent.clone());
             }
         }
+        reservation.dispatched = true;
         let execute = registered.executor.execute(call);
         let output = match def.timeout() {
             Some(limit) => timeout(limit, execute)
