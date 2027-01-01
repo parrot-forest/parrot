@@ -301,6 +301,135 @@ async fn malformed_changes_preserve_state() {
 #[cfg(feature = "postgres")]
 #[tokio::test]
 #[ignore = "requires PARROT_ORCHESTRATION_DATABASE_URL"]
+async fn postgres_turn_ledger_fences_claims_and_preserves_pending_across_handoff() {
+    use parrot_agent_durable::postgres::{PgPool, PostgresAgentStore};
+    use parrot_agent_durable::{ClaimState, IdempotencyClaim};
+    let url = std::env::var("PARROT_ORCHESTRATION_DATABASE_URL").unwrap();
+    let app = format!("turn-{:?}", std::process::id());
+    let db = PgPool::connect(&url).await.unwrap();
+    let a = PostgresAgentStore::new(db.clone(), &app, "r", "t").unwrap();
+    let b = PostgresAgentStore::new(PgPool::connect(&url).await.unwrap(), &app, "r", "t").unwrap();
+    a.migrate().await.unwrap();
+    a.commit_session("s", "a", "create", START, &Create)
+        .await
+        .unwrap();
+    let begin = Begin {
+        turn: "one".into(),
+        input: AgentValue::Null,
+        messages: vec![ChatMessage::text(MessageRole::User, "ask")],
+    };
+    let Applied(open) = a
+        .commit_session("s", "a", "start", CREATED, &begin)
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let old = a.turn_ledger("s", "one", "a", open).unwrap();
+    let wrong = b.turn_ledger("s", "one", "b", open).unwrap();
+    assert!(wrong.claim("effect", "input").await.is_err());
+    assert_eq!(
+        old.claim("effect", "input").await.unwrap(),
+        IdempotencyClaim::New
+    );
+    let mut lock = db.begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar(
+        "select pg_backend_pid() from parrot_agent_sessions where application_id=$1 and session_id='s' for update"
+    ).bind(&app).fetch_one(&mut *lock).await.unwrap();
+    let pool = &db;
+    let wait_for = |owner: i32| async move {
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            loop {
+                let waiting: Option<i32> = sqlx::query_scalar(
+                    "select pid from pg_stat_activity where $1 = any(pg_blocking_pids(pid)) limit 1"
+                ).bind(owner).fetch_optional(pool).await.unwrap();
+                if let Some(pid) = waiting {
+                    return pid;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let source = a.clone();
+    let offer = tokio::spawn(async move {
+        source
+            .commit_session("s", "a", "offer", open, &Offer { target: "b".into() })
+            .await
+    });
+    let first = wait_for(pid).await;
+    let late = old.clone();
+    let queued = tokio::spawn(async move { late.claim("next", "input").await });
+    wait_for(first).await;
+    lock.commit().await.unwrap();
+    assert!(queued.await.unwrap().is_err());
+    let Applied(frozen) = offer.await.unwrap().unwrap() else {
+        panic!()
+    };
+    assert!(old.claim("next", "input").await.is_err());
+    let pending = a.turn_ledger("s", "one", "a", frozen).unwrap();
+    assert!(pending.claim("next", "input").await.is_err());
+    let Applied(taken) = b
+        .commit_session(
+            "s",
+            "b",
+            "accept",
+            frozen,
+            &Accept {
+                offer: "offer".into(),
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(old.complete("effect", AgentValue::Null).await.is_err());
+    assert!(old.inspect_claim("effect", "input").await.is_err());
+    let current = b.turn_ledger("s", "one", "b", taken).unwrap();
+    assert_eq!(current.inspect_claim("next", "input").await.unwrap(), None);
+    assert_eq!(
+        current.inspect_claim("effect", "input").await.unwrap(),
+        Some(ClaimState::Pending)
+    );
+    assert_eq!(
+        current.claim("effect", "input").await.unwrap(),
+        IdempotencyClaim::Existing
+    );
+    assert!(current.claim("effect", "changed").await.is_err());
+    current
+        .complete("effect", AgentValue::Integer(12))
+        .await
+        .unwrap();
+    assert_eq!(
+        current.result("effect").await.unwrap(),
+        Some(AgentValue::Integer(12))
+    );
+    assert!(old.result("effect").await.is_err());
+    let complete = Complete {
+        turn: "one".into(),
+        output: AgentValue::Integer(12),
+        messages: vec![ChatMessage::text(MessageRole::Assistant, "done")],
+    };
+    let Applied(end) = b
+        .commit_session("s", "b", "end", taken, &complete)
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(b
+        .turn_ledger("s", "one", "b", end)
+        .unwrap()
+        .claim("next", "input")
+        .await
+        .is_err());
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires PARROT_ORCHESTRATION_DATABASE_URL"]
 async fn postgres_session_handoff() {
     use parrot_agent_durable::postgres::{PgPool, PostgresAgentStore};
     use parrot_agent_durable::{ClaimState, IdempotencyClaim, IdempotencyStore};

@@ -15,7 +15,10 @@ fn cursor(revision: i64, generation: i64) -> Result<SessionCursor, StoreError> {
     })
 }
 
-fn read(id: &str, (revision, generation, bytes): Record) -> Result<SessionState, StoreError> {
+pub(super) fn read(
+    id: &str,
+    (revision, generation, bytes): Record,
+) -> Result<SessionState, StoreError> {
     SessionState::decode(id, cursor(revision, generation)?, &bytes)
 }
 

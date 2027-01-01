@@ -49,6 +49,7 @@ pub struct PostgresAgentStore {
     application: String,
     runtime: String,
     tenant: String,
+    turn: Option<ledger::TurnBinding>,
 }
 
 fn db_error(error: sqlx::Error) -> StoreError {
@@ -127,6 +128,7 @@ impl PostgresAgentStore {
             application: application.into(),
             runtime: runtime.into(),
             tenant: tenant.into(),
+            turn: None,
         })
     }
 
