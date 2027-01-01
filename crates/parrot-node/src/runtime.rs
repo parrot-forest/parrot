@@ -468,8 +468,9 @@ impl RunningNode {
     }
 
     /// Install partition ownership with PostgreSQL takeover and per-key fences.
-    /// Use migrations through 012 and a single Directory group. All business
-    /// writes need PostgresPartitionMember::require_current in their transaction.
+    /// Use migrations through 013 and a single Directory group. The member's
+    /// postgres_operations check write authority. For additional business writes
+    /// call PostgresPartitionMember::require_current in the same transaction.
     /// Persist state there as retirement callbacks cannot run after a crash.
     #[cfg(feature = "postgres")]
     #[allow(clippy::too_many_arguments)]
@@ -483,7 +484,7 @@ impl RunningNode {
         policy: crate::sharding::ShardHostPolicy,
         lifecycle: crate::sharding::ShardLifecyclePolicy,
     ) -> parrot_api::types::BoxedFuture<'_, Result<crate::sharding::ShardRouter, NodeError>> {
-        let factory = factory.bind(layout.clone(), config.directory_group.clone());
+        let factory = factory.bind(layout.clone());
         let fencing = crate::sharding::fence::Fencing::Postgres {
             pool,
             group: config.directory_group.clone(),

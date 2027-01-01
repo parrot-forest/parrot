@@ -33,8 +33,7 @@ impl PartitionMember {
 #[derive(Clone)]
 pub struct PostgresPartitionMember {
     member: PartitionMember,
-    group: String,
-    ticket: uuid::Uuid,
+    pub(super) activation: postgres::Activation,
 }
 
 #[cfg(feature = "postgres")]
@@ -50,10 +49,10 @@ impl PostgresPartitionMember {
         tx: &mut sqlx::PgTransaction<'_>,
     ) -> Result<(), sqlx::Error> {
         sqlx::query("SELECT parrot_shard.require_member($1,$2,$3,$4::text::uuid)")
-            .bind(&self.group)
+            .bind(&self.activation.group)
             .bind(&self.member.resource)
             .bind(&self.member.key)
-            .bind(self.ticket.to_string())
+            .bind(self.activation.ticket.to_string())
             .execute(&mut **tx)
             .await?;
         Ok(())
@@ -70,15 +69,15 @@ pub enum PostgresPartitionMemberFactory {
 
 #[cfg(feature = "postgres")]
 impl PostgresPartitionMemberFactory {
-    pub(crate) fn bind(self, layout: PartitionLayout, group: String) -> ShardEntityFactory {
-        let member = move |e: ShardEntity| {
-            let ticket = e
-                .postgres_effect_ticket()
+    pub(crate) fn bind(self, layout: PartitionLayout) -> ShardEntityFactory {
+        let member = move |mut e: ShardEntity| {
+            let activation = e
+                .effect_ticket
+                .take()
                 .ok_or_else(|| error("missing partition member ticket"))?;
             Ok::<_, ActorError>(PostgresPartitionMember {
                 member: PartitionMember::from_entity(&layout, e),
-                group: group.clone(),
-                ticket,
+                activation,
             })
         };
         match self {

@@ -25,7 +25,7 @@ pub use routing_gate::{
 
 #[derive(Clone)]
 pub(super) struct Activation {
-    group: String,
+    pub(super) group: String,
     family: String,
     resource: String,
     key: String,
@@ -57,7 +57,7 @@ pub struct Route<'a> {
     pub layout: i64,
 }
 
-/// A transaction-scoped API bound to the current direct shard activation.
+/// A transaction-scoped API bound to one direct shard or partition member.
 pub struct Operations<'a> {
     activation: &'a Activation,
     route: Route<'a>,
@@ -67,12 +67,40 @@ pub struct Operations<'a> {
 impl ShardEntity {
     /// Graceful-only families cannot manufacture a database proof.
     pub fn postgres_operations<'a>(&'a self, route: Route<'a>) -> Option<Operations<'a>> {
-        let activation = self.effect_ticket.as_ref()?;
-        Some(Operations {
+        Some(Operations::new(self.effect_ticket.as_ref()?, route))
+    }
+}
+
+impl super::PostgresPartitionMember {
+    /// Creates a previously absent route at version 1 and returns the active
+    /// version. Only a trusted controller should bootstrap a route. Reconcile
+    /// ambiguous commits with PostgresRoutingGate::observe before retrying.
+    pub async fn create_route(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        route: Route<'_>,
+    ) -> Result<i64, Error> {
+        self.postgres_operations(route)
+            .query("SELECT parrot_shard.create_member_route(ROW($1,$2,$3,$4,$5,$6,$7,$8,$9::text::uuid)::parrot_shard.route_proof,$10)")
+            .fetch_one(&mut **tx)
+            .await?
+            .try_get(0)
+    }
+
+    /// Operations use the member's own key and ticket. The caller supplies
+    /// the trusted routing manifest and must authorize each request.
+    pub fn postgres_operations<'a>(&'a self, route: Route<'a>) -> Operations<'a> {
+        Operations::new(&self.activation, route)
+    }
+}
+
+impl<'a> Operations<'a> {
+    fn new(activation: &'a Activation, route: Route<'a>) -> Self {
+        Self {
             activation,
             route,
             key: activation.key.as_bytes(),
-        })
+        }
     }
 }
 

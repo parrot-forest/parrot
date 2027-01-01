@@ -85,13 +85,33 @@ check "$activate,1,'a','right','$new')" "$new"
 check "$require,'left','$old')" ""
 reject "$require,'right','$old')" 55000
 reject "SELECT parrot_shard.require_current($partition,'$old')" 55000
+member_scope="'managed','app','family','partition-zero'"
+member_init="ROW($member_scope,1,1,$partition,'$old')::parrot_shard.route_proof"
+member_v1="ROW($member_scope,2,1,$partition,'$old')::parrot_shard.route_proof"
+member_v2="ROW($member_scope,2,1,$partition,'$third')::parrot_shard.route_proof"
+reject "SET ROLE app_reader; SELECT parrot_shard.create_member_route($member_init,'left')" 42501
+reject "SELECT parrot_shard.create_member_route($member_init,'right')" 55000
+check "SELECT parrot_shard.create_member_route($member_init,'left')" 2
+reject "SELECT parrot_shard.create_member_route($member_init,'left')" 23505
+member_args="'caller','op','data',now()+interval '5 minutes',1,4"
+reject "SELECT * FROM parrot_shard.accept_operation($member_v1,'right',$member_args)" 55000
+reject "SET synchronous_commit=local; SELECT * FROM parrot_shard.accept_operation($member_v1,'left',$member_args)" 55000
+check "SELECT * FROM parrot_shard.accept_operation($member_v1,'left',$member_args)" '1|Pending||t'
+check "SELECT epoch FROM parrot_shard.claim_operation($member_v1,'left',60000)" 1
 check "$retire,'left','$old')" ""
 reject "$require,'left','$old')" 55000
 check "$require,'right','$new')" ""
 check "$activate,1,'a','left','$third')" "$third"
 check "$retire,'left','$old')" ""
 check "$require,'left','$third')" ""
+reject "SELECT parrot_shard.complete_operation($member_v1,'left',1,1,0,'state','reply')" 55000
+reject "SELECT parrot_shard.complete_operation($member_v2,'left',1,1,0,'state','reply')" 55000
+check "SELECT epoch FROM parrot_shard.claim_operation($member_v2,'left',60000)" 2
+check "SELECT parrot_shard.complete_operation($member_v2,'left',1,2,0,'state','reply')" 1
+check "SELECT outcome,convert_from(response,'UTF8'),inserted FROM parrot_shard.accept_operation($member_v2,'left',$member_args)" 'Completed|reply|f'
+printf 'PASS partition route, inbox, member-bound reclaim, snapshot and replay\n'
 check "$activate,2,'b','left','$new')" "$new"
+reject "SELECT * FROM parrot_shard.accept_operation($member_v2,'left',$member_args)" 55000
 reject "$require,'left','$third')" 55000
 reject "$require,'right','$new')" 55000
 reject "$activate,1,'a','left','$old')" 55000
@@ -199,7 +219,7 @@ reject "$accept($proof,'entity','issuer','beta','12345',$deadline,2,12)" 53000
 check "$accept($proof,'entity','other','alpha','1234',$deadline,2,12)" "2|Pending||t"
 reject "$accept($proof,'entity','issuer','beta','',$deadline,2,12)" 53000
 check "$admit" "1|Pending||f"
-check "SELECT last_seq,queued_bytes FROM parrot_shard.entity_state" "2|12"
+check "SELECT last_seq,queued_bytes FROM parrot_shard.entity_state WHERE tenant='tenant'" "2|12"
 printf 'PASS concurrent replay, caller isolation, rollback and queue bounds\n'
 
 # Hold an authorized transaction open via stdin until the contender times out.
@@ -275,7 +295,7 @@ reject "$complete($current,'entity',1,1,0,'state','result')" 55000
 finish="$complete($current,'entity',1,2,0,'state','result')"
 check "BEGIN; $finish; ROLLBACK" 1
 check "$lookup($identity)" "1|Claimed"
-check "SELECT revision,through_seq,queued_bytes FROM parrot_shard.entity_state" "0|0|12"
+check "SELECT revision,through_seq,queued_bytes FROM parrot_shard.entity_state WHERE tenant='tenant'" "0|0|12"
 check "$finish" 1
 reject "$finish" 55000
 check "$lookup($identity)" "1|Completed"
@@ -291,12 +311,12 @@ check "$claim($current,'entity',60000)" ""
 check "$accept($current,'entity','issuer','expired','x',clock_timestamp()+interval '100 ms',2,12)" "3|Pending||t"
 sql -c 'SELECT pg_sleep(0.12)' >/dev/null
 check "$claim($current,'entity',60000)" "3|Expired|0|2"
-check "SELECT revision,through_seq,queued_bytes FROM parrot_shard.entity_state" "2|3|0"
+check "SELECT revision,through_seq,queued_bytes FROM parrot_shard.entity_state WHERE tenant='tenant'" "2|3|0"
 check "$claim($current,'entity',60000)" ""
 printf 'PASS expired claim recovery, late write rejection, expiry and capacity release\n'
 pg_ctl -D "$data" -m immediate -w stop >/dev/null
 start_cluster
-check "SELECT revision,through_seq,queued_bytes,convert_from(snapshot,'UTF8') FROM parrot_shard.entity_state" "2|3|0|state2"
+check "SELECT revision,through_seq,queued_bytes,convert_from(snapshot,'UTF8') FROM parrot_shard.entity_state WHERE tenant='tenant'" "2|3|0|state2"
 check "$lookup($identity)" "1|Completed"
 check "$lookup('tenant','app','family','entity','issuer','expired')" "3|Expired"
 check "$claim($current,'entity',60000)" ""
@@ -348,7 +368,7 @@ check "$reconcile($current,'entity','$two',1,'receipt-2')" "Completed"
 reject "$reconcile($current,'entity','$two',1,'replay')" 55000
 check "$read_effect($current,'entity',60000)" ""
 check "$effect_operation" "4|Completed"
-check "SELECT revision,through_seq,queued_bytes FROM parrot_shard.entity_state" "3|4|0"
+check "SELECT revision,through_seq,queued_bytes FROM parrot_shard.entity_state WHERE tenant='tenant'" "3|4|0"
 check "SELECT count(*) FROM parrot_shard.effect_outbox WHERE status='Confirmed' AND receipt IS NOT NULL" 2
 printf 'PASS lost ACK, unknown preservation, reconciliation role and final receipts\n'
 for seq in 5 6; do
@@ -368,11 +388,11 @@ for seq in 5 6; do
         pending="$second"
     fi
     # Only the test database owner can advance this deadline deterministically.
-    sql -c "UPDATE parrot_shard.entity_inbox SET expires_at=clock_timestamp() WHERE seq=$seq"
+    sql -c "UPDATE parrot_shard.entity_inbox SET expires_at=clock_timestamp() WHERE tenant='tenant' AND seq=$seq"
     check "$read_effect($current,'entity',60000)" "$pending|0|$expected||"
     check "$lookup('tenant','app','family','entity','issuer','expire-$seq')" "$seq|$expected"
     check "$read_effect($current,'entity',60000)" ""
-    check "SELECT through_seq,queued_bytes FROM parrot_shard.entity_state" "$seq|0"
+    check "SELECT through_seq,queued_bytes FROM parrot_shard.entity_state WHERE tenant='tenant'" "$seq|0"
 done
 check "SELECT count(*) FROM parrot_shard.effect_outbox WHERE status='Skipped'" 3
 check "SELECT count(*) FROM parrot_shard.effect_outbox WHERE status='Confirmed'" 3

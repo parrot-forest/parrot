@@ -157,6 +157,7 @@ async fn managed_partition_shares_ownership_but_not_key_state() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "run bash tools/shard_routing_gate.sh --rust"]
 async fn postgres_partition_members_retire_independently() {
+    use parrot_node::sharding::postgres::{Admission, Next, Route, Status, Submission};
     use parrot_node::sharding::{
         PostgresPartitionMember, PostgresPartitionMemberFactory, ShardMembership,
     };
@@ -213,6 +214,33 @@ async fn postgres_partition_members_retire_independently() {
         let member = |index: usize| history.lock().unwrap()[index].clone();
         let old = member(0);
         let sibling = member(1);
+        let mut route = Route {
+            tenant: "managed-host",
+            application: "test",
+            unit: b"partition-zero",
+            version: 1,
+            layout: 1,
+        };
+        let input = |operation| Submission {
+            caller: "customer",
+            operation,
+            canonical_input: b"add",
+            deadline_ms: 4_102_444_800_000,
+            max_items: 1,
+            max_bytes: 3,
+        };
+        let mut init = pool.begin().await.unwrap();
+        route.version = old.create_route(&mut init, route).await.unwrap();
+        assert_eq!(route.version, 2);
+        let original = old.postgres_operations(route);
+        assert!(matches!(
+            original.accept(&mut init, input("first")).await.unwrap(),
+            Admission::Inserted(_)
+        ));
+        let Next::Compute(abandoned) = original.claim(&mut init, 60_000).await.unwrap() else {
+            panic!("expected initial member claim");
+        };
+        init.commit().await.unwrap();
         let mut tx = pool.begin().await.unwrap();
         old.require_current(&mut tx).await.unwrap();
         let draining = router.clone();
@@ -242,6 +270,64 @@ async fn postgres_partition_members_retire_independently() {
         task.await.unwrap().unwrap();
         assert_eq!(generation(a.as_ref()).await, first);
         let current = member(2);
+        let successor = current.postgres_operations(route);
+        let mut failed = pool.begin().await.unwrap();
+        let stale_write = original
+            .complete(&mut failed, &abandoned, b"late", b"late")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            stale_write.as_database_error().unwrap().code().as_deref(),
+            Some("55000")
+        );
+        failed.rollback().await.unwrap();
+        let mut resume = pool.begin().await.unwrap();
+        let Next::Compute(claim) = successor.claim(&mut resume, 60_000).await.unwrap() else {
+            panic!("successor did not reclaim the pending operation");
+        };
+        assert!(claim.epoch > abandoned.epoch);
+        assert_eq!(claim.input, b"add");
+        assert_eq!(claim.snapshot, None);
+        resume.commit().await.unwrap();
+        for commit in [false, true] {
+            let mut write = pool.begin().await.unwrap();
+            assert_eq!(
+                successor
+                    .complete(&mut write, &claim, b"state", b"ok")
+                    .await
+                    .unwrap(),
+                1
+            );
+            if commit {
+                write.commit().await.unwrap();
+            } else {
+                write.rollback().await.unwrap();
+            }
+        }
+        let mut verify = pool.begin().await.unwrap();
+        let Admission::Replay(receipt) =
+            successor.accept(&mut verify, input("first")).await.unwrap()
+        else {
+            panic!("completed operation was inserted twice");
+        };
+        assert_eq!(receipt.status, Status::Completed);
+        assert_eq!(receipt.result.unwrap(), b"ok");
+        successor
+            .accept(&mut verify, input("second"))
+            .await
+            .unwrap();
+        let Next::Compute(next) = successor.claim(&mut verify, 60_000).await.unwrap() else {
+            panic!("missing follow-up claim");
+        };
+        assert_eq!(next.snapshot.unwrap(), b"state");
+        assert_eq!(next.revision, 1);
+        assert!(sibling
+            .postgres_operations(route)
+            .lookup(&mut verify, "customer", "first")
+            .await
+            .unwrap()
+            .is_none());
+        verify.rollback().await.unwrap();
         let mut tx = pool.begin().await.unwrap();
         let stale = old.require_current(&mut tx).await.unwrap_err();
         assert_eq!(
