@@ -70,6 +70,20 @@ class GatewayEnvelopeSpec extends AnyFunSuite {
       assert(s.effects.get() == 6)
     }
   }
+  test("a received terminal reply releases its correlation before the next request") {
+    session { s =>
+      s.handshake()
+      for (n <- 1 to 256) {
+        val success = (n & 1) == 1
+        s.send(ASK, 37, if (success) "bin:echo" else "bin:fail", Array[Byte](0, 0, 0, 0, n.toByte))
+        val reply = s.read().getOrElse(fail(s"closed during correlation reuse on turn $n"))
+        assert(reply.correlationId == 37)
+        assert(reply.frameType == (if (success) REPLY else REPLY_ERR))
+        if (success) assert(reply.payload.sameElements(Array(n.toByte)))
+      }
+      assert(s.effects.get() == 256)
+    }
+  }
   for (key <- Vector("bin:oversized-reply", "bin:bad-reply-key", "bin:bad-error-code", "bin:bad-error-detail")) {
     test(s"$key retires the connection instead of stranding the caller after execution") {
       session { s =>

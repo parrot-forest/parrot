@@ -496,9 +496,24 @@ class ParrotServerHandler(
               WireFrame.encodeErrPayload(WireFrame.ErrCode.Overloaded, "gateway ASK capacity exhausted")))
           case Left(_) => WireConnection.close(ctx)
           case Right(ticket) =>
+            // Queue the receipt and release the correlation in one channel turn.
+            // Otherwise the peer can read the receipt and reuse the ID before
+            // the actor dispatcher returns from writeAndFlush.
+            def finish(reply: => Unit): Unit = {
+              val loop = ctx.executor()
+              if (loop.inEventLoop()) ticket.complete(reply)
+              else try {
+                loop.execute(new Runnable {
+                  override def run(): Unit = ticket.complete(reply)
+                })
+              } catch {
+                case _: java.util.concurrent.RejectedExecutionException =>
+                  ticket.complete { WireConnection.close(ctx) }
+              }
+            }
             // Do not capture msg: it may own an inbound ByteBuf or a second copy
             // of the request. Terminal callbacks need only the receipt metadata.
-            def failed(error: Throwable): Unit = ticket.complete {
+            def failed(error: Throwable): Unit = finish {
           writeResponse(ctx)(WireFrame.Frame(WireFrame.PROTOCOL_VERSION, FrameType.REPLY_ERR, 0, cid, 0, 8, replyTo, "",
                 WireFrame.encodeErrPayload(WireFrame.ErrCode.Timeout,
                   Option(error.getMessage).getOrElse("ask failed"))))
@@ -509,10 +524,10 @@ class ParrotServerHandler(
                        else Ask(cid, akkaPath, key, realPayload, ref, parent)
               )(ParrotServerHandler.askTimeout, scheduler)
               future.onComplete {
-                case Success(Replied(_, responseKey, payload)) => ticket.complete {
+                case Success(Replied(_, responseKey, payload)) => finish {
                   writeResponse(ctx)(WireFrame.Frame(WireFrame.PROTOCOL_VERSION, FrameType.REPLY, 0, cid, 0, 8, replyTo, responseKey, payload))
                 }
-                case Success(ReplyErr(_, code, detail)) => ticket.complete {
+                case Success(ReplyErr(_, code, detail)) => finish {
                   writeResponse(ctx)(WireFrame.Frame(WireFrame.PROTOCOL_VERSION, FrameType.REPLY_ERR, 0, cid, 0, 8, replyTo, "",
                     WireFrame.encodeErrPayload(code, detail)))
                 }
