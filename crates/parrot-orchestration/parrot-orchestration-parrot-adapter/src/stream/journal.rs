@@ -311,14 +311,15 @@ impl ActorStreamJournal {
         let available_from = page
             .events
             .first()
-            .and_then(|event| event_sequence(&key, event));
-        if available_from.is_none() && count > 0 {
-            return Err(ActorStreamRecoveryError::Gap {
-                requested_from: offset,
-                available_from: None,
-            });
-        }
-        if available_from.is_some_and(|sequence| sequence > offset) {
+            .map(|record| {
+                let sequence = event_sequence(&key, record).ok_or(DurableError::Conflict)?;
+                if record.run_id != key || record.event_id != format!("{key}-{sequence}") {
+                    return Err(DurableError::Conflict);
+                }
+                Ok(sequence)
+            })
+            .transpose()?;
+        if available_from.is_none_or(|sequence| sequence > offset) {
             return Err(ActorStreamRecoveryError::Gap {
                 requested_from: offset,
                 available_from,
@@ -335,15 +336,21 @@ impl ActorStreamJournal {
         {
             return Err(DurableError::Conflict.into());
         }
-        for record in page.events {
-            let sequence = progress.next_sequence;
+        // A sink may perform an irreversible action. Check the entire bounded
+        // page before its first send, including the terminal summary.
+        for (sequence, record) in (offset..).zip(&page.events) {
             let last = sequence + 1 == source.next_sequence && source.summary.is_some();
-            let content = record.payload.clone().ok_or(DurableError::Conflict)?;
-            if record != event(&key, sequence, content.clone(), last)
-                || (last && source.summary.as_ref() != Some(&content))
+            let content = record.payload.as_ref().ok_or(DurableError::Conflict)?;
+            if *record != event(&key, sequence, content.clone(), last)
+                || (last && source.summary.as_ref() != Some(content))
             {
                 return Err(DurableError::Conflict.into());
             }
+        }
+        for record in page.events {
+            let sequence = progress.next_sequence;
+            let last = sequence + 1 == source.next_sequence && source.summary.is_some();
+            let content = record.payload.ok_or(DurableError::Conflict)?;
             sink.send(StreamChunk {
                 request_id: id.operation_id.clone(),
                 sequence,
@@ -594,6 +601,7 @@ mod tests {
 
     struct GapStore {
         inner: MemoryAtomicDurableStore,
+        corrupt: Option<usize>,
     }
 
     #[async_trait]
@@ -630,7 +638,11 @@ mod tests {
 
         async fn read(&self, run_id: &str) -> Result<Vec<OrchestrationEvent>, DurableError> {
             let mut events = self.inner.read(run_id).await?;
-            if !events.is_empty() {
+            if let Some(index) = self.corrupt {
+                if let Some(record) = events.get_mut(index) {
+                    record.event_id = "corrupt".into();
+                }
+            } else if !events.is_empty() {
                 events.remove(0);
             }
             Ok(events)
@@ -641,6 +653,7 @@ mod tests {
     async fn replay_reports_gap_after_retention_removed_prefix() {
         let journal = ActorStreamJournal::new(Arc::new(GapStore {
             inner: MemoryAtomicDurableStore::default(),
+            corrupt: None,
         }));
         let id = id();
         journal.begin(&id, u64::MAX).await.unwrap();
@@ -661,6 +674,42 @@ mod tests {
                 available_from: Some(1)
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn reject_corrupt_page_before_any_delivery_or_ack() {
+        for index in [1, 0] {
+            let store = Arc::new(GapStore {
+                inner: MemoryAtomicDurableStore::default(),
+                corrupt: Some(index),
+            });
+            let journal = ActorStreamJournal::new(store.clone());
+            let id = id();
+            journal.begin(&id, u64::MAX).await.unwrap();
+            journal
+                .append(&id, 0, Value::Integer(42), false)
+                .await
+                .unwrap();
+            journal
+                .append(&id, 1, Value::Integer(43), true)
+                .await
+                .unwrap();
+            let sink = Arc::new(Sink::default());
+            let result = journal.replay(&id, "consumer", sink.clone(), 2).await;
+            assert!(
+                matches!(
+                    result,
+                    Err(ActorStreamRecoveryError::Durable(DurableError::Conflict))
+                ),
+                "{result:?}"
+            );
+            assert!(sink.0.lock().await.is_empty());
+            assert!(store
+                .load(&key_for(&id, "consumer").unwrap())
+                .await
+                .unwrap()
+                .is_none());
+        }
     }
 
     #[tokio::test]
