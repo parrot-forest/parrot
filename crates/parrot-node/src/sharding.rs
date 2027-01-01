@@ -364,9 +364,10 @@ impl Placement {
                 return Err(error("invalid or duplicate shard member"));
             }
         }
-        let ring = HashRing::try_new_with_seed(
+        let ring = HashRing::try_new_with_algorithm_and_seed(
             &routes.keys().cloned().collect::<Vec<_>>(),
             policy.vnodes_per_member,
+            policy.hash_algorithm,
             policy.hash_seed,
         )
         .map_err(|e| error(e.to_string()))?;
@@ -378,9 +379,10 @@ impl Placement {
                     return Err(error("SWIM shard placement requires membership gossip"));
                 }
                 Arc::new(
-                    HashRing::try_new_with_seed(
+                    HashRing::try_new_with_algorithm_and_seed(
                         &reachability::swim_members(remote, &routes).await,
                         policy.vnodes_per_member,
+                        policy.hash_algorithm,
                         policy.hash_seed,
                     )
                     .map_err(|e| error(e.to_string()))?,

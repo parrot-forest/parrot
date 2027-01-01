@@ -318,6 +318,7 @@ pub struct DirectoryShards<N = HashMap<String, DirEntry>> {
     ring: crate::sharding::HashRing,
     vnodes_per_shard: usize,
     hash_seed: u64,
+    hash_algorithm: crate::sharding::HashRingAlgorithm,
     // Keep the configured participants even if a public test/embedded replica
     // is temporarily absent. Iterating only the live map would hide lost shards.
     shard_ids: Vec<String>,
@@ -415,6 +416,24 @@ impl DirectoryShards {
             .expect("invalid directory shard routing configuration")
     }
 
+    /// Construct a directory ring with an explicit algorithm and immutable seed.
+    pub fn new_with_vnodes_algorithm_and_seed(
+        shard_count: usize,
+        clock: std::sync::Arc<dyn Clock>,
+        vnodes_per_shard: usize,
+        hash_algorithm: crate::sharding::HashRingAlgorithm,
+        hash_seed: u64,
+    ) -> Self {
+        Self::try_new_with_vnodes_algorithm_and_seed(
+            shard_count,
+            clock,
+            vnodes_per_shard,
+            hash_algorithm,
+            hash_seed,
+        )
+        .expect("invalid directory shard routing configuration")
+    }
+
     /// Fallible form of [`Self::new_with_vnodes`].
     pub fn try_new_with_vnodes(
         shard_count: usize,
@@ -431,7 +450,30 @@ impl DirectoryShards {
         vnodes_per_shard: usize,
         hash_seed: u64,
     ) -> Result<Self, crate::sharding::HashRingError> {
-        Self::try_with_nodes(shard_count, clock, vnodes_per_shard, hash_seed)
+        Self::try_new_with_vnodes_algorithm_and_seed(
+            shard_count,
+            clock,
+            vnodes_per_shard,
+            crate::sharding::HashRingAlgorithm::default(),
+            hash_seed,
+        )
+    }
+
+    /// Fallible directory ring constructor with an explicit algorithm and seed.
+    pub fn try_new_with_vnodes_algorithm_and_seed(
+        shard_count: usize,
+        clock: std::sync::Arc<dyn Clock>,
+        vnodes_per_shard: usize,
+        hash_algorithm: crate::sharding::HashRingAlgorithm,
+        hash_seed: u64,
+    ) -> Result<Self, crate::sharding::HashRingError> {
+        Self::try_with_nodes(
+            shard_count,
+            clock,
+            vnodes_per_shard,
+            hash_algorithm,
+            hash_seed,
+        )
     }
 
     /// Create shards with packed node registrations and the same Raft and query semantics.
@@ -448,7 +490,13 @@ impl DirectoryShards {
         clock: std::sync::Arc<dyn Clock>,
         vnodes_per_shard: usize,
     ) -> Result<DirectoryShards<CompactNodes>, crate::sharding::HashRingError> {
-        DirectoryShards::<CompactNodes>::try_with_nodes(shard_count, clock, vnodes_per_shard, 0)
+        DirectoryShards::<CompactNodes>::try_with_nodes(
+            shard_count,
+            clock,
+            vnodes_per_shard,
+            crate::sharding::HashRingAlgorithm::default(),
+            0,
+        )
     }
 
     /// Compact-node directory ring constructor with an explicit immutable seed.
@@ -462,6 +510,24 @@ impl DirectoryShards {
             shard_count,
             clock,
             vnodes_per_shard,
+            crate::sharding::HashRingAlgorithm::default(),
+            hash_seed,
+        )
+    }
+
+    /// Compact-node directory ring constructor with an explicit algorithm and seed.
+    pub fn new_compact_with_vnodes_algorithm_and_seed(
+        shard_count: usize,
+        clock: std::sync::Arc<dyn Clock>,
+        vnodes_per_shard: usize,
+        hash_algorithm: crate::sharding::HashRingAlgorithm,
+        hash_seed: u64,
+    ) -> Result<DirectoryShards<CompactNodes>, crate::sharding::HashRingError> {
+        DirectoryShards::<CompactNodes>::try_with_nodes(
+            shard_count,
+            clock,
+            vnodes_per_shard,
+            hash_algorithm,
             hash_seed,
         )
     }
@@ -469,21 +535,33 @@ impl DirectoryShards {
 #[allow(private_bounds)]
 impl<N: Nodes> DirectoryShards<N> {
     fn with_nodes(shard_count: usize, clock: std::sync::Arc<dyn Clock>) -> Self {
-        Self::try_with_nodes(shard_count, clock, 256, 0)
-            .expect("invalid directory shard routing configuration")
+        Self::try_with_nodes(
+            shard_count,
+            clock,
+            256,
+            crate::sharding::HashRingAlgorithm::default(),
+            0,
+        )
+        .expect("invalid directory shard routing configuration")
     }
 
     fn try_with_nodes(
         shard_count: usize,
         clock: std::sync::Arc<dyn Clock>,
         vnodes_per_shard: usize,
+        hash_algorithm: crate::sharding::HashRingAlgorithm,
         hash_seed: u64,
     ) -> Result<Self, crate::sharding::HashRingError> {
         let ids: Vec<String> = (0..shard_count).map(|i| format!("dir-s{i}")).collect();
         // Validate the complete placement contract before allocating any
         // embedded Raft replicas. Invalid budgets must have no allocation
         // side effects in the host constructor.
-        let ring = crate::sharding::HashRing::try_new_with_seed(&ids, vnodes_per_shard, hash_seed)?;
+        let ring = crate::sharding::HashRing::try_new_with_algorithm_and_seed(
+            &ids,
+            vnodes_per_shard,
+            hash_algorithm,
+            hash_seed,
+        )?;
         let mut shards = HashMap::new();
         for id in &ids {
             shards.insert(
@@ -498,6 +576,7 @@ impl<N: Nodes> DirectoryShards<N> {
             identity: std::sync::Arc::new(()),
             vnodes_per_shard,
             hash_seed,
+            hash_algorithm,
         })
     }
 
@@ -509,6 +588,11 @@ impl<N: Nodes> DirectoryShards<N> {
     /// The immutable hash seed used by this directory ring.
     pub fn hash_seed(&self) -> u64 {
         self.hash_seed
+    }
+
+    /// Algorithm used by this immutable directory ring.
+    pub fn hash_algorithm(&self) -> crate::sharding::HashRingAlgorithm {
+        self.hash_algorithm
     }
 
     /// key → 目标 shard id（读写同环）。

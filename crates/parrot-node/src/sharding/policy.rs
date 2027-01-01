@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::{error, segment, ActorResult, Duration, ShardConfig};
+use parrot_remote::sharding::HashRingAlgorithm;
 
 #[cfg(feature = "scheme")]
 pub(super) mod scheme;
@@ -17,6 +18,8 @@ pub struct ShardHostPolicy {
     /// Immutable direct-ring hash seed. Zero preserves historical placement.
     /// Changing it requires a coordinated drain and reinstallation.
     pub hash_seed: u64,
+    /// Hash algorithm for the direct ring. The default preserves legacy routes.
+    pub hash_algorithm: HashRingAlgorithm,
     /// Direct entity workers under each local supervisor.
     pub workers_per_supervisor: usize,
     /// Upper bound on local worker supervisors, created lazily.
@@ -39,6 +42,7 @@ impl Default for ShardHostPolicy {
             max_members: 64,
             vnodes_per_member: 256,
             hash_seed: 0,
+            hash_algorithm: HashRingAlgorithm::default(),
             workers_per_supervisor: 512,
             max_supervisors: 512,
             authority_parallelism: 16,
@@ -160,18 +164,22 @@ mod tests {
             max_members: 8,
             vnodes_per_member: 32,
             hash_seed: 42,
+            hash_algorithm: HashRingAlgorithm::Sha256,
             ..Default::default()
         };
         let json = policy.to_json(&config).unwrap();
         let toml = policy.to_toml(&config).unwrap();
         assert!(json.contains("\"hash_seed\": 42"));
+        assert!(json.contains("\"hash_algorithm\": \"sha256\""));
         assert!(toml.contains("hash_seed = 42"));
+        assert!(toml.contains("hash_algorithm = \"sha256\""));
         assert_eq!(ShardHostPolicy::from_json(&json, &config).unwrap(), policy);
         assert_eq!(ShardHostPolicy::from_toml(&toml, &config).unwrap(), policy);
         #[cfg(feature = "scheme")]
         {
             let sexp = policy.to_sexp(&config).unwrap();
             assert!(sexp.contains("(hash-seed . 42)"));
+            assert!(sexp.contains("(hash-algorithm . sha256)"));
             assert_eq!(ShardHostPolicy::from_sexp(&sexp, &config).unwrap(), policy);
         }
     }

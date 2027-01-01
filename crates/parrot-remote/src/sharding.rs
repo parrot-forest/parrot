@@ -8,6 +8,7 @@
 //! Independent coordinators can reserve the same key; production hosts still
 //! need an authority protocol, actual retirement and retry/deduplication logic.
 
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
@@ -19,6 +20,20 @@ pub struct HashRing {
     /// Sorted (hash, canonical node index); strings are owned once per node.
     vnodes: Vec<(u64, usize)>,
     hash_seed: u64,
+    hash_algorithm: HashRingAlgorithm,
+}
+
+/// Hash algorithm used by a ring placement contract.
+///
+/// `Fnv1aSplitMix64` is the compatibility default. `Sha256` is available for
+/// new deployments that prefer a standard cryptographic digest. Changing the
+/// algorithm changes placement and requires coordinated migration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HashRingAlgorithm {
+    #[default]
+    Fnv1aSplitMix64,
+    Sha256,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -48,15 +63,31 @@ fn fnv1a(data: &[u8]) -> u64 {
 /// Hash input for a ring generation. Seed zero intentionally preserves the
 /// historical routing vectors. Nonzero seeds are domain-separated so a ring
 /// can be reinstalled with an explicit, versioned placement contract.
-fn ring_hash(data: &[u8], seed: u64) -> u64 {
-    if seed == 0 {
-        return fnv1a(data);
+fn ring_hash(data: &[u8], seed: u64, algorithm: HashRingAlgorithm) -> u64 {
+    match algorithm {
+        HashRingAlgorithm::Fnv1aSplitMix64 => {
+            if seed == 0 {
+                return fnv1a(data);
+            }
+            let mut input = Vec::with_capacity(24 + data.len());
+            input.extend_from_slice(b"parrot-hash-ring-v1\0");
+            input.extend_from_slice(&seed.to_be_bytes());
+            input.extend_from_slice(data);
+            fnv1a(&input)
+        }
+        HashRingAlgorithm::Sha256 => {
+            let mut digest = Sha256::new();
+            digest.update(b"parrot-hash-ring-sha256-v1\0");
+            digest.update(seed.to_be_bytes());
+            digest.update(data);
+            let bytes = digest.finalize();
+            u64::from_be_bytes(
+                bytes[..8]
+                    .try_into()
+                    .expect("SHA-256 digest is at least 8 bytes"),
+            )
+        }
     }
-    let mut input = Vec::with_capacity(24 + data.len());
-    input.extend_from_slice(b"parrot-hash-ring-v1\0");
-    input.extend_from_slice(&seed.to_be_bytes());
-    input.extend_from_slice(data);
-    fnv1a(&input)
 }
 
 impl HashRing {
@@ -86,6 +117,21 @@ impl HashRing {
         vnodes_per_node: usize,
         hash_seed: u64,
     ) -> Result<Self, HashRingError> {
+        Self::try_new_with_algorithm_and_seed(
+            nodes,
+            vnodes_per_node,
+            HashRingAlgorithm::default(),
+            hash_seed,
+        )
+    }
+
+    /// Fallible constructor with an explicit algorithm and immutable seed.
+    pub fn try_new_with_algorithm_and_seed(
+        nodes: &[String],
+        vnodes_per_node: usize,
+        hash_algorithm: HashRingAlgorithm,
+        hash_seed: u64,
+    ) -> Result<Self, HashRingError> {
         for (index, node) in nodes.iter().enumerate() {
             parrot_config::endpoint::validate_node_id(node)
                 .map_err(|_| HashRingError::InvalidNode { index })?;
@@ -110,7 +156,7 @@ impl HashRing {
             .map_err(|_| HashRingError::Capacity)?;
         for (index, n) in members.iter().enumerate() {
             for i in 0..vnodes_per_node {
-                let h = ring_hash(format!("{n}#{i}").as_bytes(), hash_seed);
+                let h = ring_hash(format!("{n}#{i}").as_bytes(), hash_seed, hash_algorithm);
                 vnodes.push((h, index));
             }
         }
@@ -119,6 +165,7 @@ impl HashRing {
             nodes: members.into_iter().cloned().collect(),
             vnodes,
             hash_seed,
+            hash_algorithm,
         })
     }
 
@@ -129,12 +176,24 @@ impl HashRing {
             .expect("invalid hash ring configuration")
     }
 
+    /// Construct a ring with an explicit algorithm and immutable seed.
+    #[track_caller]
+    pub fn new_with_algorithm_and_seed(
+        nodes: &[String],
+        vnodes_per_node: usize,
+        hash_algorithm: HashRingAlgorithm,
+        hash_seed: u64,
+    ) -> Self {
+        Self::try_new_with_algorithm_and_seed(nodes, vnodes_per_node, hash_algorithm, hash_seed)
+            .expect("invalid hash ring configuration")
+    }
+
     /// key → 宿主节点（顺时针第一虚节点）。
     pub fn node(&self, key: &str) -> Option<&str> {
         if self.vnodes.is_empty() {
             return None;
         }
-        let h = ring_hash(key.as_bytes(), self.hash_seed);
+        let h = ring_hash(key.as_bytes(), self.hash_seed, self.hash_algorithm);
         let idx = self.vnodes.partition_point(|(vh, _)| *vh < h);
         let idx = if idx == self.vnodes.len() { 0 } else { idx };
         Some(&self.nodes[self.vnodes[idx].1])
@@ -155,6 +214,11 @@ impl HashRing {
     /// Seed used by this immutable placement ring. Zero is the legacy vector.
     pub fn hash_seed(&self) -> u64 {
         self.hash_seed
+    }
+
+    /// Algorithm used by this immutable placement ring.
+    pub fn hash_algorithm(&self) -> HashRingAlgorithm {
+        self.hash_algorithm
     }
 
     /// Returns whether this identity participates in the current placement.
@@ -224,6 +288,7 @@ struct CoordinatorState {
     ring: HashRing,
     vnodes_per_node: usize,
     hash_seed: u64,
+    hash_algorithm: HashRingAlgorithm,
     entities: HashMap<String, EntityRecord>,
 }
 
@@ -262,6 +327,23 @@ impl ShardCoordinator {
             .expect("invalid shard coordinator configuration")
     }
 
+    /// Construct a coordinator with an explicit ring algorithm and seed.
+    #[track_caller]
+    pub fn new_with_vnodes_algorithm_and_seed(
+        nodes: &[String],
+        vnodes_per_node: usize,
+        hash_algorithm: HashRingAlgorithm,
+        hash_seed: u64,
+    ) -> Self {
+        Self::try_new_with_vnodes_algorithm_and_seed(
+            nodes,
+            vnodes_per_node,
+            hash_algorithm,
+            hash_seed,
+        )
+        .expect("invalid shard coordinator configuration")
+    }
+
     /// Fallible form of [`Self::new_with_vnodes`].
     pub fn try_new_with_vnodes(
         nodes: &[String],
@@ -276,11 +358,32 @@ impl ShardCoordinator {
         vnodes_per_node: usize,
         hash_seed: u64,
     ) -> Result<Self, HashRingError> {
+        Self::try_new_with_vnodes_algorithm_and_seed(
+            nodes,
+            vnodes_per_node,
+            HashRingAlgorithm::default(),
+            hash_seed,
+        )
+    }
+
+    /// Fallible coordinator constructor with an explicit ring algorithm and seed.
+    pub fn try_new_with_vnodes_algorithm_and_seed(
+        nodes: &[String],
+        vnodes_per_node: usize,
+        hash_algorithm: HashRingAlgorithm,
+        hash_seed: u64,
+    ) -> Result<Self, HashRingError> {
         Ok(Self {
             state: RwLock::new(CoordinatorState {
-                ring: HashRing::try_new_with_seed(nodes, vnodes_per_node, hash_seed)?,
+                ring: HashRing::try_new_with_algorithm_and_seed(
+                    nodes,
+                    vnodes_per_node,
+                    hash_algorithm,
+                    hash_seed,
+                )?,
                 vnodes_per_node,
                 hash_seed,
+                hash_algorithm,
                 entities: HashMap::new(),
             }),
         })
@@ -297,13 +400,22 @@ impl ShardCoordinator {
         self.state.read().unwrap().hash_seed
     }
 
+    /// Algorithm retained for initial placement and every rebalance.
+    pub fn hash_algorithm(&self) -> HashRingAlgorithm {
+        self.state.read().unwrap().hash_algorithm
+    }
+
     /// Atomically replace placement and return all pending retirements in key
     /// order. Invalid membership leaves the previous state intact. A draining
     /// generation cannot become active again if membership later returns.
     pub fn rebalance(&self, alive: &[String]) -> Result<Vec<ShardMigration>, HashRingError> {
         let mut state = self.state.write().unwrap();
-        let replacement =
-            HashRing::try_new_with_seed(alive, state.vnodes_per_node, state.hash_seed)?;
+        let replacement = HashRing::try_new_with_algorithm_and_seed(
+            alive,
+            state.vnodes_per_node,
+            state.hash_algorithm,
+            state.hash_seed,
+        )?;
         state.ring = replacement;
         let CoordinatorState { ring, entities, .. } = &mut *state;
         let mut moves = Vec::new();

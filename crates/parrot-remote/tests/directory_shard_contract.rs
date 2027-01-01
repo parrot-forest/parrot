@@ -1,6 +1,7 @@
 use parrot_remote::{
     raft::{ManualClock, Role},
     roles::directory::{DirCmd, DirQuery, DirectoryShards},
+    sharding::HashRingAlgorithm,
 };
 use std::sync::Arc;
 
@@ -38,6 +39,20 @@ fn directory_ring_hash_seed_is_explicit_and_legacy_default_is_zero() {
         (0..5000).any(|n| legacy.route(&format!("seed-{n}")) != seeded.route(&format!("seed-{n}"))),
         "a nonzero directory seed must change at least one placement vector"
     );
+}
+
+#[test]
+fn directory_ring_supports_sha256_algorithm_as_a_versioned_contract() {
+    let directory = DirectoryShards::new_with_vnodes_algorithm_and_seed(
+        3,
+        Arc::new(ManualClock::new()),
+        11,
+        HashRingAlgorithm::Sha256,
+        42,
+    );
+    assert_eq!(directory.hash_algorithm(), HashRingAlgorithm::Sha256);
+    assert_eq!(directory.hash_seed(), 42);
+    assert!(directory.route("sha256-route").is_some());
 }
 
 #[test]

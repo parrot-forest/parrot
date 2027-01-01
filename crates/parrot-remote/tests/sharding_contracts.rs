@@ -1,5 +1,6 @@
 use parrot_remote::sharding::{
-    entity_key_of, EntityLease, EntityStatus, HashRing, HashRingError, ShardCoordinator,
+    entity_key_of, EntityLease, EntityStatus, HashRing, HashRingAlgorithm, HashRingError,
+    ShardCoordinator,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -164,6 +165,28 @@ fn seeded_ring_is_deterministic_and_legacy_seed_zero_is_unchanged() {
                 != legacy.node(&format!("seed-{index}"))),
         "a nonzero seed must change at least one placement vector"
     );
+}
+
+#[test]
+fn sha256_ring_is_deterministic_and_coordinator_retains_the_algorithm() {
+    let ring = HashRing::new_with_algorithm_and_seed(&nodes(), 256, HashRingAlgorithm::Sha256, 42);
+    let repeat =
+        HashRing::new_with_algorithm_and_seed(&nodes(), 256, HashRingAlgorithm::Sha256, 42);
+    assert_eq!(ring.hash_algorithm(), HashRingAlgorithm::Sha256);
+    assert_eq!(ring.hash_seed(), 42);
+    for index in 0..5000 {
+        let key = format!("sha-{index}");
+        assert_eq!(ring.node(&key), repeat.node(&key));
+    }
+    let coordinator = ShardCoordinator::new_with_vnodes_algorithm_and_seed(
+        &nodes(),
+        17,
+        HashRingAlgorithm::Sha256,
+        42,
+    );
+    assert_eq!(coordinator.hash_algorithm(), HashRingAlgorithm::Sha256);
+    coordinator.rebalance(&nodes()[..2]).unwrap();
+    assert_eq!(coordinator.hash_algorithm(), HashRingAlgorithm::Sha256);
 }
 
 #[test]

@@ -5,6 +5,7 @@ use parrot_node::sharding::{
     ShardMigrationPhase, ShardMigrationSnapshot, ShardMigrationSnapshotStore, ShardMigrationStore,
 };
 use parrot_remote::roles::directory::ownership::OwnershipCommand;
+use parrot_remote::sharding::HashRingAlgorithm;
 
 struct MemberCounter(u64);
 
@@ -2681,6 +2682,7 @@ fn shard_policy_scheme_matches_native_toml_json_and_datum() {
         max_members: 32,
         vnodes_per_member: 256,
         hash_seed: 0,
+        hash_algorithm: HashRingAlgorithm::Fnv1aSplitMix64,
         workers_per_supervisor: 128,
         max_supervisors: 8,
         authority_parallelism: 8,

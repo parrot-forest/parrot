@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::{error, ActorResult, ShardConfig, ShardHostPolicy};
 use crate::sharding::ShardNodePolicy;
+use parrot_remote::sharding::HashRingAlgorithm;
 use parrot_scheme::{parse_portable_sexpr, ConfigLoader, Datum};
 use serde::de::{value::MapDeserializer, DeserializeOwned};
+use serde::Deserialize;
 
 impl ShardHostPolicy {
     /// Load a static Scheme alist without evaluating code.
@@ -37,7 +39,7 @@ impl ShardHostPolicy {
     /// Decode a native alist from a host VM. Accept dotted pairs and
     /// two-element lists. Scheme uses hyphens, serde field names use underscores.
     pub fn from_scheme_datum(datum: &Datum, config: &ShardConfig) -> ActorResult<Self> {
-        let policy: Self = decode(datum)?;
+        let policy = decode_host_policy(datum)?;
         policy.validate(config)?;
         Ok(policy)
     }
@@ -47,7 +49,7 @@ impl ShardHostPolicy {
         self.validate(config)?;
         Ok(format!(
             "((max-members . {}) (vnodes-per-member . {}) \
-(hash-seed . {}) \
+(hash-seed . {}) (hash-algorithm . {}) \
 (workers-per-supervisor . {}) (max-supervisors . {}) \
 (authority-parallelism . {}) (observation-interval-ms . {}) \
 (probe-dial-timeout-ms . {}) (probe-parallelism . {}) \
@@ -55,6 +57,10 @@ impl ShardHostPolicy {
             self.max_members,
             self.vnodes_per_member,
             self.hash_seed,
+            match self.hash_algorithm {
+                HashRingAlgorithm::Fnv1aSplitMix64 => "fnv1a-split-mix64",
+                HashRingAlgorithm::Sha256 => "sha256",
+            },
             self.workers_per_supervisor,
             self.max_supervisors,
             self.authority_parallelism,
@@ -64,6 +70,34 @@ impl ShardHostPolicy {
             self.probe_failure_threshold
         ))
     }
+}
+
+fn decode_host_policy(datum: &Datum) -> ActorResult<ShardHostPolicy> {
+    let entries = fields(datum)?;
+    let mut numeric = Vec::new();
+    let mut algorithm = None;
+    for (name, value) in entries {
+        if name == "hash_algorithm" {
+            let text = match value {
+                Datum::Symbol(text) | Datum::String(text) => text.as_str(),
+                _ => return Err(error("expected a hash algorithm name")),
+            };
+            algorithm = Some(match text {
+                "fnv1a-split-mix64" | "fnv1a" => HashRingAlgorithm::Fnv1aSplitMix64,
+                "sha256" => HashRingAlgorithm::Sha256,
+                _ => return Err(error(format!("unsupported shard hash algorithm {text}"))),
+            });
+        } else {
+            numeric.push((name, unsigned(value, "shard policy field")?));
+        }
+    }
+    let map = MapDeserializer::<_, serde::de::value::Error>::new(numeric.into_iter());
+    let mut policy = ShardHostPolicy::deserialize(map)
+        .map_err(|e| error(format!("invalid shard host policy: {e}")))?;
+    if let Some(algorithm) = algorithm {
+        policy.hash_algorithm = algorithm;
+    }
+    Ok(policy)
 }
 
 impl ShardNodePolicy {
