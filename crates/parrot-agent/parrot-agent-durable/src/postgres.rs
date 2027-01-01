@@ -3,6 +3,7 @@
 use super::*;
 pub use sqlx::PgPool;
 use sqlx::{Postgres, Transaction};
+mod sessions;
 
 pub const POSTGRES_SCHEMA: &str = r#"
 create table if not exists parrot_agent_children (
@@ -17,6 +18,22 @@ create table if not exists parrot_agent_journals (
     application_id text not null, runtime_id text not null, tenant_id text not null,
     run_id text not null, revision bigint not null check (revision>0), journal bytea not null,
     primary key(application_id,runtime_id,tenant_id,run_id)
+);
+create table if not exists parrot_agent_sessions (
+    application_id text not null, runtime_id text not null, tenant_id text not null,
+    session_id text not null, revision bigint not null check (revision>0),
+    generation bigint not null check (generation between 1 and revision), document bytea not null,
+    primary key(application_id,runtime_id,tenant_id,session_id)
+);
+create table if not exists parrot_agent_session_receipts (
+    application_id text not null, runtime_id text not null, tenant_id text not null,
+    session_id text not null, operation_id text not null,
+    binding bytea not null check (octet_length(binding)=32),
+    revision bigint not null check (revision>0),
+    generation bigint not null check (generation between 1 and revision),
+    primary key(application_id,runtime_id,tenant_id,session_id,operation_id),
+    foreign key(application_id,runtime_id,tenant_id,session_id)
+        references parrot_agent_sessions(application_id,runtime_id,tenant_id,session_id)
 );
 "#;
 

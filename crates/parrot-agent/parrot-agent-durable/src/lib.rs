@@ -10,6 +10,7 @@ use thiserror::Error;
 mod journal;
 #[cfg(feature = "postgres")]
 pub mod postgres;
+pub mod session;
 pub use journal::{Journal, JournalStatus, JournalUsage, RunJournal};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -306,6 +307,7 @@ pub trait IdempotencyStore: Send + Sync {
 
 #[derive(Clone, Default)]
 pub struct MemoryStore {
+    sessions: session::Sessions,
     checkpoints: Arc<Mutex<BTreeMap<String, Checkpoint>>>,
     events: Arc<Mutex<BTreeMap<String, Vec<AgentEvent>>>>,
     runs: Arc<Mutex<BTreeMap<String, Journal>>>,

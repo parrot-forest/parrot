@@ -9,6 +9,7 @@ mod graph;
 mod message;
 mod policy;
 mod schema;
+mod session;
 mod tool;
 mod value;
 
@@ -23,6 +24,9 @@ pub use message::{
 };
 pub use policy::{validate_tool_effect, BudgetError, CapabilityPolicy, UsageBudget, UsageTotals};
 pub use schema::{AgentSchema, CanonicalSchema, SchemaCompatibility, SchemaError, SchemaSource};
+pub use session::{
+    ContextCompactor, KeepLastMessages, Session, SessionError, SessionId, Turn, TurnId,
+};
 pub use tool::{
     ApprovalPolicy, EffectClass, ToolCall, ToolCapabilities, ToolDefinition, ToolError,
 };
