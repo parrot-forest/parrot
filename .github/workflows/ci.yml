@@ -146,6 +146,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Fixed SDK, actual TCP, serial handlers and guest retirement
         env:
+          # Each gateway compiles its Erlang modules at startup. Bound concurrent
+          # launches on small runners without changing the readiness deadlines.
+          N: '2'
           PARROT_ERLANG_CAUSAL_OUTPUT: ${{ runner.temp }}/erlang-causal
         run: make test-erl-causal-rust test-erl-mtls test-erl-delivery test-erl-durable test-erl-durable-sdk
       - name: Retain sources, SDK hashes, bytecode, commands and receipts

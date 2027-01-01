@@ -5,7 +5,7 @@ use parrot_orchestration_runtime::{
     CheckpointStatus, CheckpointStore, MemoryCheckpointStore, RuntimeError,
 };
 use parrot_orchestration_scheme_adapter::{ResidentSchemeNode, RestartableSchemeNode};
-use parrot_scheme::{LocalActorBackend, SchemeActor, SchemeActorConfig};
+use parrot_scheme::{ActorCommand, ActorHostBackend, SchemeActor, SchemeActorConfig};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Notify;
 
@@ -182,9 +182,28 @@ async fn dropped_scheme_dispatch_recovers_original_operation() {
 }
 
 const HOLD: &str = r#"(import (rnrs) (parrot actor))
-    (define (handle-message msg) (let loop () (loop)))"#;
+    (define (handle-message msg) (actor-ask "/pending" msg 10000))"#;
 
-async fn timed_out_actor(executor: Arc<dyn NodeExecutor>) -> String {
+// Keep the invocation pending independently of VM instruction speed.
+#[derive(Default)]
+struct PendingActor(AtomicUsize);
+
+impl ActorHostBackend for PendingActor {
+    fn handle_command(
+        &self,
+        _: &str,
+        command: ActorCommand,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = parrot_scheme::Result<Datum>> + Send + '_>,
+    > {
+        assert!(matches!(command, ActorCommand::Ask { target, .. } if target == "/pending"));
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(std::future::pending())
+    }
+}
+
+async fn timed_out_actor(executor: Arc<dyn NodeExecutor>, host: &PendingActor) -> String {
+    let before = host.0.load(Ordering::SeqCst);
     let mut spec = node("scheme");
     spec.timeout_ms = Some(150);
     spec.max_attempts = 3;
@@ -200,9 +219,18 @@ async fn timed_out_actor(executor: Arc<dyn NodeExecutor>) -> String {
         )
         .await;
     let cp = store.load("resident").await.unwrap().unwrap();
-    let active = &cp.active_nodes[0];
+    assert_eq!(host.0.load(Ordering::SeqCst), before + 1, "{result:?}");
+    let [active] = cp.active_nodes.as_slice() else {
+        panic!(
+            "expected one interrupted operation, got {:?} with {result:?}",
+            cp.status
+        );
+    };
     assert_eq!(active.context.attempt, 1);
     let id = format!("resident:{}", active.context.step_id);
+    assert!(
+        matches!(&cp.status, CheckpointStatus::Unknown { operation_id, .. } if operation_id == &id)
+    );
     assert!(matches!(
         result,
         Err(RuntimeError::Unknown { operation_id, .. }) if operation_id == id
@@ -216,40 +244,43 @@ async fn timed_out_actor(executor: Arc<dyn NodeExecutor>) -> String {
 
 #[tokio::test]
 async fn resident_timeout_retires_actor_without_a_second_attempt() {
-    let (actor, _backend) = SchemeActor::start_local(
+    let host = Arc::new(PendingActor::default());
+    let actor = SchemeActor::start(
         SchemeActorConfig {
             slice: 64,
             ..Default::default()
         },
+        host.clone(),
         "hold.ss",
         HOLD,
     )
     .await
     .unwrap();
     let node = Arc::new(ResidentSchemeNode::new(actor));
-    timed_out_actor(node.clone()).await;
+    timed_out_actor(node.clone(), &host).await;
     assert!(node.actor().lock().await.is_stopped());
 }
 
 #[tokio::test]
 async fn restartable_timeout_retains_identity_across_restart() {
+    let host = Arc::new(PendingActor::default());
     let actor = Arc::new(
         RestartableSchemeNode::start(
             SchemeActorConfig {
                 slice: 64,
                 ..Default::default()
             },
-            LocalActorBackend::new(),
+            host.clone(),
             "hold.ss",
             HOLD,
         )
         .await
         .unwrap(),
     );
-    let first = timed_out_actor(actor.clone()).await;
+    let first = timed_out_actor(actor.clone(), &host).await;
     assert!(!actor.is_running().await);
     actor.restart().await.unwrap();
     assert!(actor.is_running().await);
-    assert_eq!(timed_out_actor(actor.clone()).await, first);
+    assert_eq!(timed_out_actor(actor.clone(), &host).await, first);
     assert!(!actor.is_running().await);
 }
