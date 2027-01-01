@@ -526,9 +526,7 @@ impl WasmHost {
                             "Wasm initializer retired before startup acknowledgement".into(),
                         ))
                     });
-                    if let Err(error) = started {
-                        return Err(cleanup.rollback(owned, error).await);
-                    }
+                    cleanup.confirm_guest_start(&mut owned, started).await?;
                 }
                 Err(error) => {
                     return Err(cleanup.rollback(owned, error).await);

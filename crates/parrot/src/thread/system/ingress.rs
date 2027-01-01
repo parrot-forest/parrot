@@ -145,12 +145,26 @@ impl InboundRoots {
     /// Wait after the entire pool has been created. Only newly bound Thread
     /// roots participate. Custom references own their own startup protocol.
     pub async fn wait_started(&self) -> Result<(), String> {
+        self.wait_range(0..self.paths.len()).await
+    }
+
+    /// Wait for one confirmed guest to leave init before another member can
+    /// trigger pool rollback. Does not require later slots to be confirmed.
+    pub async fn wait_member_started(&self, index: usize) -> Result<(), String> {
+        if index >= self.paths.len() {
+            return Err("factory root index out of bounds".into());
+        }
+        self.wait_range(index..index + 1).await
+    }
+
+    async fn wait_range(&self, range: std::ops::Range<usize>) -> Result<(), String> {
         use futures::{StreamExt, stream::FuturesUnordered};
 
         let deadline = tokio::time::Instant::now() + self.system.creation_timeout();
         let mut activations = FuturesUnordered::new();
         let mut retirements = FuturesUnordered::new();
-        for ((path, _), slot) in self.paths.iter().zip(&self.startups) {
+        let members = self.paths[range.clone()].iter().zip(&self.startups[range]);
+        for ((path, _), slot) in members.clone() {
             let Some(startup) = slot
                 .get()
                 .ok_or_else(|| format!("actor {path} not confirmed"))?
@@ -185,7 +199,7 @@ impl InboundRoots {
         }
         // A previous member can stop while another is still initializing.
         let registry = self.system.registry.read().unwrap();
-        for ((path, _), slot) in self.paths.iter().zip(&self.startups) {
+        for ((path, _), slot) in members {
             if let Some(Some(startup)) = slot.get()
                 && !registry.get(path).is_some_and(|entry| {
                     let lifetime = entry.lifetime();

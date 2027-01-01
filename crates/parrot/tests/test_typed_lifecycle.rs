@@ -101,6 +101,8 @@ async fn check_pool_startup(replace: bool, blocked_first: bool) {
         .reserve_inbound_roots(&paths, Arc::new(std::sync::atomic::AtomicBool::new(true)))
         .unwrap();
     assert!(roots.wait_started().await.is_err());
+    assert!(roots.wait_member_started(first_slot).await.is_err());
+    assert!(roots.wait_member_started(paths.len()).await.is_err());
     let first = system
         .spawn_typed::<Counter, Read>(counter(11), "/first")
         .await
@@ -109,6 +111,7 @@ async fn check_pool_startup(replace: bool, blocked_first: bool) {
     roots
         .confirm(first_slot, &*first.clone().into_dyn())
         .unwrap();
+    roots.wait_member_started(first_slot).await.unwrap();
     let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let release = Arc::new(tokio::sync::Notify::new());
     let second = system
@@ -125,6 +128,9 @@ async fn check_pool_startup(replace: bool, blocked_first: bool) {
         .confirm(1 - first_slot, &*second.clone().into_dyn())
         .unwrap();
     event(&mut rx, "init").await;
+    let single = roots.wait_member_started(1 - first_slot);
+    tokio::pin!(single);
+    assert!(futures::poll!(&mut single).is_pending());
     let readiness = roots.wait_started();
     tokio::pin!(readiness);
     assert!(futures::poll!(&mut readiness).is_pending());
@@ -135,6 +141,7 @@ async fn check_pool_startup(replace: bool, blocked_first: bool) {
             .await
             .unwrap();
         assert_eq!(other.ask(Read).await.unwrap(), 23);
+        assert!(roots.wait_member_started(first_slot).await.is_err());
         let error = tokio::time::timeout(Duration::from_secs(1), readiness)
             .await
             .expect("a blocked initializer hid another member's retirement")

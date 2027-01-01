@@ -501,9 +501,7 @@ impl DylibHost {
                             "native initializer retired before startup acknowledgement".into(),
                         ))
                     });
-                    if let Err(error) = result {
-                        return Err(cleanup.rollback(owned, error).await);
-                    }
+                    cleanup.confirm_guest_start(&mut owned, result).await?;
                 }
                 Err(error) => return Err(cleanup.rollback(owned, error).await),
             }

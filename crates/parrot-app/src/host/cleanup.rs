@@ -121,6 +121,25 @@ impl Scope {
         }
         Ok(())
     }
+    #[cfg(any(feature = "wasm", feature = "dylib"))]
+    pub(super) async fn confirm_guest_start(
+        &self,
+        owned: &mut OwnedReferences,
+        initialized: Result<(), DeployError>,
+    ) -> Result<(), DeployError> {
+        let result = match (initialized, &self.ingress) {
+            (Ok(()), Some(roots)) => roots
+                .wait_member_started(owned.len() - 1)
+                .await
+                .map_err(DeployError::Engine),
+            (result, _) => result,
+        };
+        if let Err(error) = result {
+            return Err(self.rollback(std::mem::take(owned), error).await);
+        }
+        Ok(())
+    }
+
     pub(super) async fn rollback(
         &self,
         mut owned: OwnedReferences,
