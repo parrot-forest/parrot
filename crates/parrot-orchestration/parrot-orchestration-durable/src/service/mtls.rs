@@ -48,7 +48,7 @@ use super::*;
 use parrot_orchestration_runtime::CancellationHandle;
 use rustls::pki_types::pem::PemObject;
 pub use rustls::{
-    pki_types::{CertificateDer, PrivateKeyDer, ServerName},
+    pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName},
     RootCertStore,
 };
 use sha2::{Digest, Sha256};
@@ -874,10 +874,26 @@ impl MtlsServiceConfig {
         chain: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
     ) -> Result<Self, DurableError> {
+        Self::new_with_crls(client_roots, Vec::new(), chain, key)
+    }
+
+    /// Build a server trust configuration with optional client-certificate
+    /// revocation lists. When CRLs are present, revocation status is required
+    /// and the CRL `nextUpdate` timestamp is enforced. Rotate the complete
+    /// configuration through [`MtlsDurableServer::replace`] so a stale CRL
+    /// cannot remain installed after a generation change.
+    pub fn new_with_crls(
+        client_roots: RootCertStore,
+        crls: Vec<CertificateRevocationListDer<'static>>,
+        chain: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> Result<Self, DurableError> {
         let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
             Arc::new(client_roots),
             provider(),
         )
+        .with_crls(crls)
+        .enforce_revocation_expiration()
         .build()
         .map_err(|_| invalid())?;
         let mut config = rustls::ServerConfig::builder_with_provider(provider())
@@ -1232,5 +1248,21 @@ mod tests {
             .unwrap();
         assert!(matches!(guarded.current().await, Err(DurableError::Fenced)));
         assert_eq!(guarded.last_generation(), Some(7));
+    }
+
+    #[test]
+    fn mtls_config_supports_compatibility_and_crl_constructors() {
+        let certificate = CertificateDer::from_pem_slice(RSA_CERT).unwrap();
+        let key = PrivateKeyDer::from_pem_slice(RSA_PKCS8).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate.clone()).unwrap();
+
+        assert!(
+            MtlsServiceConfig::new(roots.clone(), vec![certificate.clone()], key.clone_key(),)
+                .is_ok()
+        );
+        assert!(
+            MtlsServiceConfig::new_with_crls(roots, Vec::new(), vec![certificate], key).is_ok()
+        );
     }
 }
