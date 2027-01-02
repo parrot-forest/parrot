@@ -2609,8 +2609,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn timer_claim_limit_is_bounded_and_compatible_by_default() {
+    #[tokio::test]
+    async fn timer_claim_limit_is_bounded_and_compatible_by_default() {
         let pool = PgPoolOptions::new()
             .connect_lazy("postgres://user:pass@127.0.0.1:1/orchestration")
             .unwrap();
@@ -2619,9 +2619,15 @@ mod tests {
             DurableNamespace::new("app", "runtime", "tenant", "run"),
         );
         assert_eq!(store.timer_claim_limit(), DEFAULT_TIMER_CLAIM_LIMIT);
-        assert_eq!(store.with_timer_claim_limit(0).timer_claim_limit(), 1);
         assert_eq!(
-            store.with_timer_claim_limit(usize::MAX).timer_claim_limit(),
+            store.clone().with_timer_claim_limit(0).timer_claim_limit(),
+            1
+        );
+        assert_eq!(
+            store
+                .clone()
+                .with_timer_claim_limit(usize::MAX)
+                .timer_claim_limit(),
             MAX_TIMER_CLAIM_LIMIT
         );
         assert_eq!(store.with_timer_claim_limit(17).timer_claim_limit(), 17);

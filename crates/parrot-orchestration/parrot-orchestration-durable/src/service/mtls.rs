@@ -51,7 +51,11 @@ pub use rustls::{
     RootCertStore,
 };
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, io, sync::RwLock};
+use std::{
+    collections::BTreeMap,
+    io,
+    sync::{Mutex, RwLock},
+};
 use tokio::{sync::watch, task::JoinSet};
 use tokio_rustls::{rustls, TlsAcceptor, TlsConnector};
 
@@ -117,6 +121,25 @@ pub trait MtlsDurableServiceCredentialProvider: Send + Sync {
     async fn current(&self) -> Result<MtlsDurableServiceCredentials, DurableError>;
 }
 
+fn validate_credentials(credentials: &MtlsDurableServiceCredentials) -> Result<(), DurableError> {
+    if credentials.roots.is_empty()
+        || credentials.chain.is_empty()
+        || credentials.key.secret_der().is_empty()
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn credentials_equal(
+    left: &MtlsDurableServiceCredentials,
+    right: &MtlsDurableServiceCredentials,
+) -> bool {
+    left.roots.roots == right.roots.roots
+        && left.chain == right.chain
+        && left.key.secret_der() == right.key.secret_der()
+}
+
 /// In-memory credential provider for local deployments and conformance tests.
 /// Replacement is atomic and rejects a generation rollback.
 pub struct StaticMtlsDurableServiceCredentialProvider {
@@ -125,24 +148,14 @@ pub struct StaticMtlsDurableServiceCredentialProvider {
 
 impl StaticMtlsDurableServiceCredentialProvider {
     pub fn new(credentials: MtlsDurableServiceCredentials) -> Result<Self, DurableError> {
-        if credentials.roots.is_empty()
-            || credentials.chain.is_empty()
-            || credentials.key.secret_der().is_empty()
-        {
-            return Err(invalid());
-        }
+        validate_credentials(&credentials)?;
         Ok(Self {
             current: RwLock::new(credentials),
         })
     }
 
     pub fn replace(&self, credentials: MtlsDurableServiceCredentials) -> Result<(), DurableError> {
-        if credentials.roots.is_empty()
-            || credentials.chain.is_empty()
-            || credentials.key.secret_der().is_empty()
-        {
-            return Err(invalid());
-        }
+        validate_credentials(&credentials)?;
         let mut current = self
             .current
             .write()
@@ -151,16 +164,70 @@ impl StaticMtlsDurableServiceCredentialProvider {
             return Err(DurableError::Fenced);
         }
         if credentials.generation == current.generation {
-            if credentials.roots.roots != current.roots.roots
-                || credentials.chain != current.chain
-                || credentials.key.secret_der() != current.key.secret_der()
-            {
+            if !credentials_equal(&credentials, &current) {
                 return Err(DurableError::Conflict);
             }
             return Ok(());
         }
         *current = credentials;
         Ok(())
+    }
+}
+
+/// Adds a monotonic generation fence to an arbitrary credential source.
+///
+/// External KMS, HSM and certificate-watcher implementations only need to
+/// implement [`MtlsDurableServiceCredentialProvider`]. Wrapping that source
+/// with this type makes every consumer reject a generation rollback and a
+/// same-generation material change, even when the source itself does not
+/// persist or enforce those invariants. The first valid snapshot establishes
+/// the local baseline. A newer generation replaces it atomically.
+pub struct MonotonicMtlsDurableServiceCredentialProvider {
+    inner: Arc<dyn MtlsDurableServiceCredentialProvider>,
+    current: Mutex<Option<MtlsDurableServiceCredentials>>,
+}
+
+impl MonotonicMtlsDurableServiceCredentialProvider {
+    pub fn new(inner: Arc<dyn MtlsDurableServiceCredentialProvider>) -> Self {
+        Self {
+            inner,
+            current: Mutex::new(None),
+        }
+    }
+
+    pub fn last_generation(&self) -> Option<u64> {
+        self.current
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map(|credentials| credentials.generation)
+    }
+}
+
+#[async_trait]
+impl MtlsDurableServiceCredentialProvider for MonotonicMtlsDurableServiceCredentialProvider {
+    async fn current(&self) -> Result<MtlsDurableServiceCredentials, DurableError> {
+        let candidate = self.inner.current().await?;
+        validate_credentials(&candidate)?;
+        let mut current = self
+            .current
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match current.as_ref() {
+            Some(previous) if candidate.generation < previous.generation => {
+                Err(DurableError::Fenced)
+            }
+            Some(previous)
+                if candidate.generation == previous.generation
+                    && !credentials_equal(&candidate, previous) =>
+            {
+                Err(DurableError::Conflict)
+            }
+            _ => {
+                *current = Some(candidate.clone());
+                Ok(candidate)
+            }
+        }
     }
 }
 
@@ -319,6 +386,9 @@ impl MtlsDurableServicePoolTransport {
         if values.is_empty() {
             return Err(invalid());
         }
+        let credentials = Arc::new(MonotonicMtlsDurableServiceCredentialProvider::new(
+            credentials,
+        ));
         Ok(Self {
             endpoints: values.into(),
             discovery: None,
@@ -337,6 +407,9 @@ impl MtlsDurableServicePoolTransport {
         name: ServerName<'static>,
         credentials: Arc<dyn MtlsDurableServiceCredentialProvider>,
     ) -> Self {
+        let credentials = Arc::new(MonotonicMtlsDurableServiceCredentialProvider::new(
+            credentials,
+        ));
         Self {
             endpoints: Arc::new([]),
             discovery: Some(discovery),
@@ -842,5 +915,92 @@ impl DurableServiceHandler for Peer {
             });
         }
         response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    struct SequenceProvider {
+        values: Mutex<VecDeque<MtlsDurableServiceCredentials>>,
+    }
+
+    #[async_trait]
+    impl MtlsDurableServiceCredentialProvider for SequenceProvider {
+        async fn current(&self) -> Result<MtlsDurableServiceCredentials, DurableError> {
+            let mut values = self
+                .values
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let value = values
+                .pop_front()
+                .or_else(|| values.back().cloned())
+                .ok_or_else(|| DurableError::Store("credential sequence exhausted".into()))?;
+            Ok(value)
+        }
+    }
+
+    fn credentials(generation: u64, marker: u8) -> MtlsDurableServiceCredentials {
+        let mut roots = RootCertStore::empty();
+        roots.roots.push(rustls::pki_types::TrustAnchor {
+            subject: vec![marker].into(),
+            subject_public_key_info: vec![marker].into(),
+            name_constraints: None,
+        });
+        MtlsDurableServiceCredentials {
+            generation,
+            roots,
+            chain: vec![CertificateDer::from(vec![marker])],
+            key: rustls::pki_types::PrivatePkcs8KeyDer::from(vec![marker]).into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn monotonic_provider_rejects_generation_rollback() {
+        let source = Arc::new(SequenceProvider {
+            values: Mutex::new(VecDeque::from([credentials(7, 7), credentials(6, 6)])),
+        });
+        let provider = MonotonicMtlsDurableServiceCredentialProvider::new(source);
+
+        assert_eq!(provider.current().await.unwrap().generation, 7);
+        assert!(matches!(
+            provider.current().await,
+            Err(DurableError::Fenced)
+        ));
+        assert_eq!(provider.last_generation(), Some(7));
+    }
+
+    #[tokio::test]
+    async fn monotonic_provider_rejects_same_generation_material_drift() {
+        let source = Arc::new(SequenceProvider {
+            values: Mutex::new(VecDeque::from([credentials(7, 7), credentials(7, 8)])),
+        });
+        let provider = MonotonicMtlsDurableServiceCredentialProvider::new(source);
+
+        provider.current().await.unwrap();
+        assert!(matches!(
+            provider.current().await,
+            Err(DurableError::Conflict)
+        ));
+        assert_eq!(provider.last_generation(), Some(7));
+    }
+
+    #[tokio::test]
+    async fn monotonic_provider_accepts_idempotent_and_newer_snapshots() {
+        let source = Arc::new(SequenceProvider {
+            values: Mutex::new(VecDeque::from([
+                credentials(7, 7),
+                credentials(7, 7),
+                credentials(8, 8),
+            ])),
+        });
+        let provider = MonotonicMtlsDurableServiceCredentialProvider::new(source);
+
+        assert_eq!(provider.current().await.unwrap().generation, 7);
+        assert_eq!(provider.current().await.unwrap().generation, 7);
+        assert_eq!(provider.current().await.unwrap().generation, 8);
+        assert_eq!(provider.last_generation(), Some(8));
     }
 }
