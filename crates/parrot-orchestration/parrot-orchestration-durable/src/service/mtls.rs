@@ -46,6 +46,7 @@
 //! ```
 use super::*;
 use parrot_orchestration_runtime::CancellationHandle;
+use rustls::pki_types::pem::PemObject;
 pub use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, ServerName},
     RootCertStore,
@@ -54,6 +55,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     io,
+    path::{Path, PathBuf},
     sync::{Mutex, RwLock},
 };
 use tokio::{sync::watch, task::JoinSet};
@@ -239,6 +241,142 @@ impl MtlsDurableServiceCredentialProvider for StaticMtlsDurableServiceCredential
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone())
+    }
+}
+
+/// A local reference provider that loads a credential snapshot from PEM files.
+///
+/// The generation file is read before and after the material files. Deployments
+/// must publish certificate and key files atomically, then replace the
+/// generation file last. A generation change observed during one read is
+/// rejected so callers cannot build a TLS config from mixed rotation files.
+/// Wrap this provider in [`MonotonicMtlsDurableServiceCredentialProvider`] to
+/// reject rollback and same-generation material drift across calls. Production
+/// KMS or HSM integrations should implement the provider trait directly.
+#[derive(Clone, Debug)]
+pub struct FileMtlsDurableServiceCredentialProvider {
+    roots_path: PathBuf,
+    chain_path: PathBuf,
+    key_path: PathBuf,
+    generation_path: PathBuf,
+}
+
+impl FileMtlsDurableServiceCredentialProvider {
+    pub fn new(
+        roots_path: impl Into<PathBuf>,
+        chain_path: impl Into<PathBuf>,
+        key_path: impl Into<PathBuf>,
+        generation_path: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            roots_path: roots_path.into(),
+            chain_path: chain_path.into(),
+            key_path: key_path.into(),
+            generation_path: generation_path.into(),
+        }
+    }
+
+    pub fn roots_path(&self) -> &Path {
+        &self.roots_path
+    }
+
+    pub fn chain_path(&self) -> &Path {
+        &self.chain_path
+    }
+
+    pub fn key_path(&self) -> &Path {
+        &self.key_path
+    }
+
+    pub fn generation_path(&self) -> &Path {
+        &self.generation_path
+    }
+
+    async fn read_generation(&self) -> Result<u64, DurableError> {
+        let bytes = tokio::fs::read(&self.generation_path)
+            .await
+            .map_err(|error| file_error(&self.generation_path, error))?;
+        let text = std::str::from_utf8(&bytes).map_err(|error| {
+            DurableError::Store(format!("invalid TLS credential generation: {error}"))
+        })?;
+        text.trim().parse::<u64>().map_err(|error| {
+            DurableError::Store(format!("invalid TLS credential generation: {error}"))
+        })
+    }
+}
+
+fn file_error(path: &Path, error: io::Error) -> DurableError {
+    DurableError::Store(format!("TLS credential file {}: {error}", path.display()))
+}
+
+fn parse_certificate_chain(
+    path: &Path,
+    bytes: &[u8],
+) -> Result<Vec<CertificateDer<'static>>, DurableError> {
+    let mut certificates = Vec::new();
+    for certificate in CertificateDer::pem_slice_iter(bytes) {
+        certificates.push(certificate.map_err(|error| {
+            DurableError::Store(format!(
+                "invalid TLS certificate file {}: {error}",
+                path.display()
+            ))
+        })?);
+    }
+    if certificates.is_empty() {
+        return Err(DurableError::Store(format!(
+            "TLS certificate file {} contains no certificates",
+            path.display()
+        )));
+    }
+    Ok(certificates)
+}
+
+fn parse_roots(path: &Path, bytes: &[u8]) -> Result<RootCertStore, DurableError> {
+    let certificates = parse_certificate_chain(path, bytes)?;
+    let mut roots = RootCertStore::empty();
+    for certificate in certificates {
+        roots.add(certificate).map_err(|error| {
+            DurableError::Store(format!(
+                "invalid TLS root certificate {}: {error}",
+                path.display()
+            ))
+        })?;
+    }
+    if roots.is_empty() {
+        return Err(invalid());
+    }
+    Ok(roots)
+}
+
+#[async_trait]
+impl MtlsDurableServiceCredentialProvider for FileMtlsDurableServiceCredentialProvider {
+    async fn current(&self) -> Result<MtlsDurableServiceCredentials, DurableError> {
+        let generation = self.read_generation().await?;
+        let (roots, chain, key) = tokio::try_join!(
+            tokio::fs::read(&self.roots_path),
+            tokio::fs::read(&self.chain_path),
+            tokio::fs::read(&self.key_path),
+        )
+        .map_err(|error| DurableError::Store(format!("TLS credential file read: {error}")))?;
+        let end_generation = self.read_generation().await?;
+        if generation != end_generation {
+            return Err(DurableError::Conflict);
+        }
+        let chain = parse_certificate_chain(&self.chain_path, &chain)?;
+        let key = PrivateKeyDer::from_pem_slice(&key).map_err(|error| {
+            DurableError::Store(format!(
+                "invalid TLS private key file {}: {error}",
+                self.key_path.display()
+            ))
+        })?;
+        let credentials = MtlsDurableServiceCredentials {
+            generation,
+            roots: parse_roots(&self.roots_path, &roots)?,
+            chain,
+            key,
+        };
+        validate_credentials(&credentials)?;
+        Ok(credentials)
     }
 }
 
@@ -923,6 +1061,13 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
 
+    const RSA_CERT: &[u8] =
+        include_bytes!("../../../../parrot-remote/tests/fixtures/pem/rsa-cert.pem");
+    const RSA_PKCS1: &[u8] =
+        include_bytes!("../../../../parrot-remote/tests/fixtures/pem/rsa-pkcs1.pem");
+    const RSA_PKCS8: &[u8] =
+        include_bytes!("../../../../parrot-remote/tests/fixtures/pem/rsa-pkcs8.pem");
+
     struct SequenceProvider {
         values: Mutex<VecDeque<MtlsDurableServiceCredentials>>,
     }
@@ -1002,5 +1147,78 @@ mod tests {
         assert_eq!(provider.current().await.unwrap().generation, 7);
         assert_eq!(provider.current().await.unwrap().generation, 8);
         assert_eq!(provider.last_generation(), Some(8));
+    }
+
+    async fn write_file_provider_fixture(
+        directory: &std::path::Path,
+        generation: &str,
+        key: &[u8],
+    ) -> FileMtlsDurableServiceCredentialProvider {
+        tokio::fs::write(directory.join("roots.pem"), RSA_CERT)
+            .await
+            .unwrap();
+        tokio::fs::write(directory.join("chain.pem"), RSA_CERT)
+            .await
+            .unwrap();
+        tokio::fs::write(directory.join("client.key"), key)
+            .await
+            .unwrap();
+        tokio::fs::write(directory.join("generation"), generation)
+            .await
+            .unwrap();
+        FileMtlsDurableServiceCredentialProvider::new(
+            directory.join("roots.pem"),
+            directory.join("chain.pem"),
+            directory.join("client.key"),
+            directory.join("generation"),
+        )
+    }
+
+    #[tokio::test]
+    async fn file_provider_loads_pem_snapshot_and_generation() {
+        let directory = tempfile::tempdir().unwrap();
+        for key in [RSA_PKCS1, RSA_PKCS8] {
+            let provider = write_file_provider_fixture(directory.path(), " 42\n", key).await;
+            let credentials = provider.current().await.unwrap();
+            assert_eq!(credentials.generation, 42);
+            assert_eq!(credentials.roots.len(), 1);
+            assert_eq!(credentials.chain.len(), 1);
+            assert!(!credentials.key.secret_der().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn file_provider_rejects_invalid_generation_and_missing_material() {
+        let directory = tempfile::tempdir().unwrap();
+        let provider =
+            write_file_provider_fixture(directory.path(), "not-a-number", RSA_PKCS8).await;
+        assert!(matches!(
+            provider.current().await,
+            Err(DurableError::Store(_))
+        ));
+
+        tokio::fs::write(directory.path().join("generation"), "7")
+            .await
+            .unwrap();
+        tokio::fs::remove_file(directory.path().join("client.key"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            provider.current().await,
+            Err(DurableError::Store(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn file_provider_rejects_empty_certificate_material() {
+        let directory = tempfile::tempdir().unwrap();
+        let provider = write_file_provider_fixture(directory.path(), "7", RSA_PKCS8).await;
+        tokio::fs::write(directory.path().join("roots.pem"), b"# no certificates\n")
+            .await
+            .unwrap();
+        assert!(matches!(
+            provider.current().await,
+            Err(DurableError::Store(_))
+        ));
     }
 }
