@@ -1061,12 +1061,9 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
 
-    const RSA_CERT: &[u8] =
-        include_bytes!("../../../../parrot-remote/tests/fixtures/pem/rsa-cert.pem");
-    const RSA_PKCS1: &[u8] =
-        include_bytes!("../../../../parrot-remote/tests/fixtures/pem/rsa-pkcs1.pem");
-    const RSA_PKCS8: &[u8] =
-        include_bytes!("../../../../parrot-remote/tests/fixtures/pem/rsa-pkcs8.pem");
+    const RSA_CERT: &[u8] = include_bytes!("../../tests/fixtures/pem/rsa-cert.pem");
+    const RSA_PKCS1: &[u8] = include_bytes!("../../tests/fixtures/pem/rsa-pkcs1.pem");
+    const RSA_PKCS8: &[u8] = include_bytes!("../../tests/fixtures/pem/rsa-pkcs8.pem");
 
     struct SequenceProvider {
         values: Mutex<VecDeque<MtlsDurableServiceCredentials>>,
