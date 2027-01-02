@@ -136,6 +136,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn company_service_health_probe_confirms_protocol_and_readiness() {
+        let root = tempfile::tempdir().expect("durable service root");
+        let (mut server, endpoint) = spawn_service(&root).await;
+        let store = client(&endpoint).await;
+        let health = store.health().await.expect("health probe");
+        assert_eq!(
+            health.protocol_version,
+            parrot_orchestration_durable::service::DURABLE_SERVICE_PROTOCOL_VERSION
+        );
+        assert!(health.ready);
+        assert!(store.read(RUN).await.unwrap().is_empty());
+        stop(&mut server).await;
+    }
+
+    #[tokio::test]
     async fn audit_cursor_serializes_two_clients_and_recovers_lost_ack() {
         use parrot_decision_runtime::{
             DecisionAuditCursorStore, DecisionAuditError, DurableDecisionAuditCursorStore,

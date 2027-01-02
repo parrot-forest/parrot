@@ -10,7 +10,7 @@ use super::{error, segment, ActorResult, PartitionLayout};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -390,6 +390,24 @@ pub struct ShardInputRecord {
     pub payload_sha256: String,
 }
 
+/// The durable state of an accepted managed TELL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShardInputReceiptState {
+    Pending,
+    Completed,
+}
+
+/// A queryable receipt for a managed TELL.  A missing receipt is deliberately
+/// distinct from either state because completed receipts are bounded by the
+/// configured retention window.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShardInputReceipt {
+    pub record: ShardInputRecord,
+    pub state: ShardInputReceiptState,
+}
+
 impl ShardInputRecord {
     pub fn new(
         family: impl Into<String>,
@@ -558,6 +576,20 @@ pub trait ShardInputStore: Send + Sync {
     async fn append(&self, record: ShardInputRecord) -> ActorResult<ShardInputRecord>;
     async fn pending(&self, family: &str, key: &str) -> ActorResult<Vec<ShardInputRecord>>;
     async fn ack(&self, family: &str, key: &str, operation_id: &str) -> ActorResult<()>;
+
+    /// Resolve a previously accepted operation to its pending or completed
+    /// receipt.  Backends that cannot provide a durable lookup must reject the
+    /// query explicitly rather than silently reporting an unknown operation.
+    async fn lookup(
+        &self,
+        _family: &str,
+        _key: &str,
+        _operation_id: &str,
+    ) -> ActorResult<Option<ShardInputReceipt>> {
+        Err(error(
+            "shard input receipt lookup is not supported by this backend",
+        ))
+    }
 }
 
 /// Build a fenced input store for the exact generation that is being
@@ -585,6 +617,173 @@ struct FileShardInputState {
 pub struct FileShardInputStore {
     journal: FileShardMigrationStore,
     limits: ShardInputLimits,
+}
+
+/// Bounded in-process staging backend for managed TELLs.
+///
+/// This backend deliberately has no restart or cross-process guarantees. It
+/// is useful for lightweight memory entities and conformance tests while
+/// preserving the same admission, idempotency, sequence and receipt contract
+/// as [`FileShardInputStore`]. Production handoff must use a durable backend.
+#[derive(Clone)]
+pub struct MemoryShardInputStore {
+    state: Arc<Mutex<HashMap<(String, String), FileShardInputState>>>,
+    limits: ShardInputLimits,
+}
+
+impl MemoryShardInputStore {
+    pub fn new() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(HashMap::new())),
+            limits: ShardInputLimits::default(),
+        }
+    }
+
+    pub fn with_limits(mut self, limits: ShardInputLimits) -> ActorResult<Self> {
+        limits.validate()?;
+        self.limits = limits;
+        Ok(self)
+    }
+
+    fn identity(family: &str, key: &str) -> ActorResult<(String, String)> {
+        if !segment(family, 64) || !valid_snapshot_key(key) {
+            return Err(error("invalid shard input identity"));
+        }
+        Ok((family.to_owned(), key.to_owned()))
+    }
+}
+
+impl Default for MemoryShardInputStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait::async_trait]
+impl ShardInputStore for MemoryShardInputStore {
+    async fn append(&self, mut record: ShardInputRecord) -> ActorResult<ShardInputRecord> {
+        record.validate()?;
+        self.limits.validate()?;
+        if record.payload.len() > self.limits.max_record_bytes {
+            return Err(error("shard input payload exceeds record budget"));
+        }
+        let identity = Self::identity(&record.family, &record.key)?;
+        let mut state = self.state.lock().await;
+        let entry = state
+            .entry(identity)
+            .or_insert_with(|| FileShardInputState {
+                version: 1,
+                family: record.family.clone(),
+                key: record.key.clone(),
+                next_sequence: 1,
+                pending: Vec::new(),
+                completed: Vec::new(),
+            });
+        if let Some(existing) = entry
+            .pending
+            .iter()
+            .chain(&entry.completed)
+            .find(|existing| existing.operation_id == record.operation_id)
+        {
+            if existing.layout_revision != record.layout_revision
+                || existing.type_key != record.type_key
+                || existing.payload_sha256 != record.payload_sha256
+                || existing.payload != record.payload
+            {
+                return Err(error("conflicting shard input operation"));
+            }
+            return Ok(existing.clone());
+        }
+        if entry.pending.len() >= self.limits.max_pending_items {
+            return Err(error("shard input pending item budget exceeded"));
+        }
+        let used = entry
+            .pending
+            .iter()
+            .map(|item| item.payload.len())
+            .try_fold(record.payload.len(), usize::checked_add)
+            .ok_or_else(|| error("shard input pending byte budget overflow"))?;
+        if used > self.limits.max_pending_bytes {
+            return Err(error("shard input pending byte budget exceeded"));
+        }
+        record.sequence = entry.next_sequence;
+        entry.next_sequence = entry
+            .next_sequence
+            .checked_add(1)
+            .ok_or_else(|| error("shard input sequence overflow"))?;
+        entry.pending.push(record.clone());
+        Ok(record)
+    }
+
+    async fn pending(&self, family: &str, key: &str) -> ActorResult<Vec<ShardInputRecord>> {
+        let identity = Self::identity(family, key)?;
+        Ok(self
+            .state
+            .lock()
+            .await
+            .get(&identity)
+            .map(|state| state.pending.clone())
+            .unwrap_or_default())
+    }
+
+    async fn ack(&self, family: &str, key: &str, operation_id: &str) -> ActorResult<()> {
+        let identity = Self::identity(family, key)?;
+        if operation_id.is_empty() || operation_id.len() > 128 {
+            return Err(error("invalid shard input operation id"));
+        }
+        let mut state = self.state.lock().await;
+        let Some(entry) = state.get_mut(&identity) else {
+            return Ok(());
+        };
+        let Some(position) = entry
+            .pending
+            .iter()
+            .position(|record| record.operation_id == operation_id)
+        else {
+            return Ok(());
+        };
+        let record = entry.pending.remove(position);
+        if entry.completed.len() == self.limits.max_completed_receipts {
+            entry.completed.remove(0);
+        }
+        entry.completed.push(record);
+        Ok(())
+    }
+
+    async fn lookup(
+        &self,
+        family: &str,
+        key: &str,
+        operation_id: &str,
+    ) -> ActorResult<Option<ShardInputReceipt>> {
+        let identity = Self::identity(family, key)?;
+        if operation_id.is_empty() || operation_id.len() > 128 {
+            return Err(error("invalid shard input operation id"));
+        }
+        let state = self.state.lock().await;
+        let Some(entry) = state.get(&identity) else {
+            return Ok(None);
+        };
+        if let Some(record) = entry
+            .pending
+            .iter()
+            .find(|record| record.operation_id == operation_id)
+        {
+            return Ok(Some(ShardInputReceipt {
+                record: record.clone(),
+                state: ShardInputReceiptState::Pending,
+            }));
+        }
+        Ok(entry
+            .completed
+            .iter()
+            .find(|record| record.operation_id == operation_id)
+            .cloned()
+            .map(|record| ShardInputReceipt {
+                record,
+                state: ShardInputReceiptState::Completed,
+            }))
+    }
 }
 
 impl FileShardInputStore {
@@ -711,6 +910,11 @@ impl ShardInputStore for FileShardInputStore {
     }
 
     async fn pending(&self, family: &str, key: &str) -> ActorResult<Vec<ShardInputRecord>> {
+        // Reads participate in the same family lease as append/ack. Atomic
+        // replacement prevents torn JSON, while the lease prevents a recovery
+        // pass from observing a writer between its state read and replacement.
+        let _gate = self.journal.gate.lock().await;
+        let _lock = self.journal.acquire_lock(family).await?;
         let Some(state) = self.load_unlocked(family, key).await? else {
             return Ok(Vec::new());
         };
@@ -736,6 +940,41 @@ impl ShardInputStore for FileShardInputStore {
         }
         state.completed.push(record);
         self.save_unlocked(&state).await
+    }
+
+    async fn lookup(
+        &self,
+        family: &str,
+        key: &str,
+        operation_id: &str,
+    ) -> ActorResult<Option<ShardInputReceipt>> {
+        if operation_id.is_empty() || operation_id.len() > 128 {
+            return Err(error("invalid shard input operation id"));
+        }
+        let _gate = self.journal.gate.lock().await;
+        let _lock = self.journal.acquire_lock(family).await?;
+        let Some(state) = self.load_unlocked(family, key).await? else {
+            return Ok(None);
+        };
+        if let Some(record) = state
+            .pending
+            .iter()
+            .find(|record| record.operation_id == operation_id)
+        {
+            return Ok(Some(ShardInputReceipt {
+                record: record.clone(),
+                state: ShardInputReceiptState::Pending,
+            }));
+        }
+        Ok(state
+            .completed
+            .iter()
+            .find(|record| record.operation_id == operation_id)
+            .cloned()
+            .map(|record| ShardInputReceipt {
+                record,
+                state: ShardInputReceiptState::Completed,
+            }))
     }
 }
 
@@ -891,6 +1130,8 @@ impl ShardMigrationSnapshotStore for FileShardMigrationSnapshotStore {
         if target_layout_revision == 0 {
             return Err(error("invalid target shard migration layout revision"));
         }
+        let _gate = self.journal.gate.lock().await;
+        let _lock = self.journal.acquire_lock(family).await?;
         let snapshot = self
             .load_unlocked(family, key)
             .await?
@@ -910,6 +1151,8 @@ impl ShardMigrationSnapshotStore for FileShardMigrationSnapshotStore {
         if target_layout_revision == 0 {
             return Err(error("invalid target shard migration layout revision"));
         }
+        let _gate = self.journal.gate.lock().await;
+        let _lock = self.journal.acquire_lock(family).await?;
         let Some(snapshot) = self.load_unlocked(family, key).await? else {
             return Ok(None);
         };
@@ -1110,15 +1353,12 @@ impl FileShardMigrationStore {
             .map_err(|e| error(format!("encode migration journal: {e}")))?;
         Self::atomic_write(&path, &bytes).await
     }
-}
 
-#[async_trait::async_trait]
-impl ShardMigrationStore for FileShardMigrationStore {
-    async fn load(&self, family: &str) -> ActorResult<Option<ShardMigrationPlan>> {
+    async fn load_unlocked(&self, family: &str) -> ActorResult<Option<ShardMigrationPlan>> {
         let path = self.path(family)?;
         let bytes = match tokio::fs::read(&path).await {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(io_error) if io_error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(io_error) => return Err(error(format!("read migration journal: {io_error}"))),
         };
         let plan: ShardMigrationPlan = serde_json::from_slice(&bytes)
@@ -1129,10 +1369,22 @@ impl ShardMigrationStore for FileShardMigrationStore {
         }
         Ok(Some(plan))
     }
+}
+
+#[async_trait::async_trait]
+impl ShardMigrationStore for FileShardMigrationStore {
+    async fn load(&self, family: &str) -> ActorResult<Option<ShardMigrationPlan>> {
+        // Reads use the same gate and family lease as writes so a controller
+        // cannot observe a journal while another process is replacing it.
+        let _gate = self.gate.lock().await;
+        let _lock = self.acquire_lock(family).await?;
+        self.load_unlocked(family).await
+    }
 
     async fn save(&self, plan: &ShardMigrationPlan) -> ActorResult<()> {
+        let _gate = self.gate.lock().await;
         let _lock = self.acquire_lock(&plan.family).await?;
-        let previous = self.load(&plan.family).await?;
+        let previous = self.load_unlocked(&plan.family).await?;
         if previous.as_ref() == Some(plan) {
             return Ok(());
         }
@@ -1152,7 +1404,7 @@ impl ShardMigrationStore for FileShardMigrationStore {
         let _gate = self.gate.lock().await;
         let _lock = self.acquire_lock(&expected.family).await?;
         let current = self
-            .load(&expected.family)
+            .load_unlocked(&expected.family)
             .await?
             .ok_or_else(|| error("missing shard migration journal for compare-and-save"))?;
         if current != *expected {
@@ -1672,6 +1924,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn file_store_load_observes_the_family_lease() {
+        let root = tempfile::tempdir().unwrap();
+        let store = FileShardMigrationStore::new(root.path())
+            .with_lock_policy(Duration::from_millis(20), Duration::from_secs(60));
+        let (source, target) = layouts();
+        let plan = ShardMigrationPlan::new("orders", source, target).unwrap();
+        store.save(&plan).await.unwrap();
+
+        let lock = store.acquire_lock("orders").await.unwrap();
+        assert!(
+            store.load("orders").await.is_err(),
+            "journal reads must not bypass an active family lease"
+        );
+        drop(lock);
+        assert_eq!(store.load("orders").await.unwrap(), Some(plan));
+    }
+
+    #[tokio::test]
     async fn competing_journals_cannot_replace_an_active_plan_or_change_family() {
         let root = tempfile::tempdir().unwrap();
         let first = FileShardMigrationStore::new(root.path());
@@ -1775,6 +2045,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn snapshot_acquire_observes_the_family_lease() {
+        let root = tempfile::tempdir().unwrap();
+        let store = FileShardMigrationSnapshotStore::new(root.path())
+            .with_lock_policy(Duration::from_millis(20), Duration::from_secs(60));
+        let snapshot =
+            ShardMigrationSnapshot::new("orders", "order/42", 7, 3, 2, b"state".to_vec()).unwrap();
+        store.transfer(&snapshot).await.unwrap();
+        let lock = store.journal.acquire_lock("orders").await.unwrap();
+        assert!(
+            store.acquire("orders", "order/42", 2).await.is_err(),
+            "snapshot acquire must not bypass an active family lease"
+        );
+        assert!(
+            store
+                .acquire_optional("orders", "order/42", 2)
+                .await
+                .is_err(),
+            "optional snapshot acquire must not bypass an active family lease"
+        );
+        drop(lock);
+        assert_eq!(
+            store.acquire("orders", "order/42", 2).await.unwrap(),
+            snapshot
+        );
+    }
+
+    #[tokio::test]
     async fn file_input_store_is_bounded_idempotent_and_recoverable() {
         let root = tempfile::tempdir().unwrap();
         let store = FileShardInputStore::new(root.path())
@@ -1839,7 +2136,123 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["op-2"]
         );
+        assert_eq!(
+            reopened
+                .lookup("orders", "order-1", "op-1")
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            ShardInputReceiptState::Completed
+        );
+        assert_eq!(
+            reopened
+                .lookup("orders", "order-1", "op-2")
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            ShardInputReceiptState::Pending
+        );
+        assert!(reopened
+            .lookup("orders", "order-1", "missing")
+            .await
+            .unwrap()
+            .is_none());
         assert_eq!(reopened.append(first).await.unwrap().operation_id, "op-1");
+    }
+
+    #[tokio::test]
+    async fn memory_input_store_preserves_order_idempotency_and_receipts() {
+        let store = MemoryShardInputStore::new()
+            .with_limits(ShardInputLimits {
+                max_pending_items: 2,
+                max_pending_bytes: 64,
+                max_record_bytes: 32,
+                max_completed_receipts: 1,
+            })
+            .unwrap();
+        let record = ShardInputRecord::new(
+            "orders",
+            "order-1",
+            "op-1",
+            1,
+            "bin:orders::Increment#v1",
+            b"one".to_vec(),
+        )
+        .unwrap();
+        let (first, replay) = tokio::join!(store.append(record.clone()), store.append(record));
+        let first = first.unwrap();
+        assert_eq!(replay.unwrap(), first);
+        assert_eq!(first.sequence, 1);
+
+        let second = ShardInputRecord::new(
+            "orders",
+            "order-1",
+            "op-2",
+            1,
+            "bin:orders::Increment#v1",
+            b"two".to_vec(),
+        )
+        .unwrap();
+        assert_eq!(store.append(second).await.unwrap().sequence, 2);
+        assert_eq!(store.pending("orders", "order-1").await.unwrap().len(), 2);
+        store.ack("orders", "order-1", "op-1").await.unwrap();
+        assert_eq!(
+            store
+                .lookup("orders", "order-1", "op-1")
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            ShardInputReceiptState::Completed
+        );
+        assert_eq!(
+            store
+                .lookup("orders", "order-1", "op-2")
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            ShardInputReceiptState::Pending
+        );
+        assert!(store.pending("../orders", "order-1").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn memory_input_store_rejects_conflicting_replay_and_pending_overflow() {
+        let store = MemoryShardInputStore::new()
+            .with_limits(ShardInputLimits {
+                max_pending_items: 1,
+                max_pending_bytes: 3,
+                max_record_bytes: 3,
+                max_completed_receipts: 1,
+            })
+            .unwrap();
+        let first = ShardInputRecord::new(
+            "orders",
+            "order-1",
+            "op-1",
+            1,
+            "bin:orders::Increment#v1",
+            b"one".to_vec(),
+        )
+        .unwrap();
+        store.append(first.clone()).await.unwrap();
+        let mut conflict = first.clone();
+        conflict.payload = b"two".to_vec();
+        conflict.payload_sha256 = digest_snapshot_payload(&conflict.payload);
+        assert!(store.append(conflict).await.is_err());
+        let overflow = ShardInputRecord::new(
+            "orders",
+            "order-1",
+            "op-2",
+            1,
+            "bin:orders::Increment#v1",
+            b"x".to_vec(),
+        )
+        .unwrap();
+        assert!(store.append(overflow).await.is_err());
     }
 
     #[tokio::test]
@@ -1882,6 +2295,20 @@ mod tests {
         ));
         tokio::fs::write(path, b"broken").await.unwrap();
         assert!(store.pending("orders", "order-1").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn file_input_pending_observes_the_family_lease() {
+        let root = tempfile::tempdir().unwrap();
+        let store = FileShardInputStore::new(root.path())
+            .with_lock_policy(Duration::from_millis(20), Duration::from_secs(60));
+        let lock = store.journal.acquire_lock("orders").await.unwrap();
+        assert!(
+            store.pending("orders", "order-1").await.is_err(),
+            "pending must not bypass an active lease"
+        );
+        drop(lock);
+        assert!(store.pending("orders", "order-1").await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1981,5 +2408,138 @@ mod tests {
         assert!(write_started.elapsed() >= Duration::from_millis(150));
         assert!(child.wait_with_output().unwrap().status.success());
         assert_eq!(store.load("orders").await.unwrap(), Some(plan));
+    }
+
+    #[tokio::test]
+    async fn file_store_load_waits_for_process_lease() {
+        const CHILD_ENV: &str = "PARROT_MIGRATION_LOAD_LOCK_CHILD";
+        const ROOT_ENV: &str = "PARROT_MIGRATION_LOAD_LOCK_ROOT";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let root = std::env::var_os(ROOT_ENV).expect("load lock test root");
+            let store = FileShardMigrationStore::new(root)
+                .with_lock_policy(Duration::from_secs(2), Duration::from_secs(5));
+            let _lock = store.acquire_lock("orders").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            return;
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let (source, target) = layouts();
+        let plan = ShardMigrationPlan::new("orders", source, target).unwrap();
+        let store = FileShardMigrationStore::new(root.path());
+        store.save(&plan).await.unwrap();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sharding::migration::tests::file_store_load_waits_for_process_lease",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .env(ROOT_ENV, root.path())
+            .spawn()
+            .unwrap();
+        let lock_path = store.lock_path("orders").unwrap();
+        let started = std::time::Instant::now();
+        while read_migration_lock(&lock_path).is_none() {
+            assert!(started.elapsed() < Duration::from_secs(2));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let store = FileShardMigrationStore::new(root.path())
+            .with_lock_policy(Duration::from_secs(2), Duration::from_secs(5));
+        let read_started = std::time::Instant::now();
+        assert_eq!(store.load("orders").await.unwrap(), Some(plan));
+        assert!(read_started.elapsed() >= Duration::from_millis(150));
+        assert!(child.wait_with_output().unwrap().status.success());
+    }
+
+    #[tokio::test]
+    async fn snapshot_acquire_waits_for_process_lease() {
+        const CHILD_ENV: &str = "PARROT_MIGRATION_SNAPSHOT_LOAD_LOCK_CHILD";
+        const ROOT_ENV: &str = "PARROT_MIGRATION_SNAPSHOT_LOAD_LOCK_ROOT";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let root = std::env::var_os(ROOT_ENV).expect("snapshot load lock test root");
+            let store = FileShardMigrationSnapshotStore::new(root)
+                .with_lock_policy(Duration::from_secs(2), Duration::from_secs(5));
+            let _lock = store.journal.acquire_lock("orders").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            return;
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let snapshot =
+            ShardMigrationSnapshot::new("orders", "order/42", 7, 3, 2, b"state".to_vec()).unwrap();
+        let store = FileShardMigrationSnapshotStore::new(root.path());
+        store.transfer(&snapshot).await.unwrap();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sharding::migration::tests::snapshot_acquire_waits_for_process_lease",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .env(ROOT_ENV, root.path())
+            .spawn()
+            .unwrap();
+        let lock_path = store.journal.lock_path("orders").unwrap();
+        let started = std::time::Instant::now();
+        while read_migration_lock(&lock_path).is_none() {
+            assert!(started.elapsed() < Duration::from_secs(2));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let store = FileShardMigrationSnapshotStore::new(root.path())
+            .with_lock_policy(Duration::from_secs(2), Duration::from_secs(5));
+        let read_started = std::time::Instant::now();
+        assert_eq!(
+            store.acquire("orders", "order/42", 2).await.unwrap(),
+            snapshot
+        );
+        assert!(read_started.elapsed() >= Duration::from_millis(150));
+        assert!(child.wait_with_output().unwrap().status.success());
+    }
+
+    #[tokio::test]
+    async fn input_pending_waits_for_process_lease() {
+        const CHILD_ENV: &str = "PARROT_MIGRATION_INPUT_LOAD_LOCK_CHILD";
+        const ROOT_ENV: &str = "PARROT_MIGRATION_INPUT_LOAD_LOCK_ROOT";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let root = std::env::var_os(ROOT_ENV).expect("input load lock test root");
+            let store = FileShardInputStore::new(root)
+                .with_lock_policy(Duration::from_secs(2), Duration::from_secs(5));
+            let _lock = store.journal.acquire_lock("orders").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            return;
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let store = FileShardInputStore::new(root.path());
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sharding::migration::tests::input_pending_waits_for_process_lease",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .env(ROOT_ENV, root.path())
+            .spawn()
+            .unwrap();
+        let lock_path = store.journal.lock_path("orders").unwrap();
+        let started = std::time::Instant::now();
+        while read_migration_lock(&lock_path).is_none() {
+            assert!(started.elapsed() < Duration::from_secs(2));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let store = FileShardInputStore::new(root.path())
+            .with_lock_policy(Duration::from_secs(2), Duration::from_secs(5));
+        let read_started = std::time::Instant::now();
+        assert!(store
+            .pending("orders", "order/42")
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(read_started.elapsed() >= Duration::from_millis(150));
+        assert!(child.wait_with_output().unwrap().status.success());
     }
 }

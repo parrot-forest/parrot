@@ -79,9 +79,10 @@ pub use layout::{PartitionHashAlgorithm, PartitionKeyCodec, PartitionLayout, Par
 pub use lifecycle::ShardLifecyclePolicy;
 pub use migration::{
     FileShardInputStore, FileShardMigrationSnapshotStore, FileShardMigrationStore,
-    ShardInputLimits, ShardInputRecord, ShardInputStore, ShardInputStoreFactory,
-    ShardMigrationController, ShardMigrationPhase, ShardMigrationPlan, ShardMigrationSnapshot,
-    ShardMigrationSnapshotStore, ShardMigrationStore, MAX_SHARD_MIGRATION_SNAPSHOT_BYTES,
+    MemoryShardInputStore, ShardInputLimits, ShardInputReceipt, ShardInputReceiptState,
+    ShardInputRecord, ShardInputStore, ShardInputStoreFactory, ShardMigrationController,
+    ShardMigrationPhase, ShardMigrationPlan, ShardMigrationSnapshot, ShardMigrationSnapshotStore,
+    ShardMigrationStore, MAX_SHARD_MIGRATION_SNAPSHOT_BYTES,
 };
 pub use migration_limit::{ShardMigrationLimiter, ShardMigrationLimits};
 pub use policy::ShardHostPolicy;

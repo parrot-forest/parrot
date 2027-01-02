@@ -729,6 +729,7 @@ async fn trusted_placement_revocation_drains_without_static_fallback() {
                 preferred_zone: None,
                 min_capacity: 2,
                 max_members: 1,
+                min_distinct_zones: 1,
             };
             router
                 .update_trusted_members(1, &policy, &members, &descriptors, &observations)
@@ -756,6 +757,68 @@ async fn trusted_placement_revocation_drains_without_static_fallback() {
                 .await
                 .unwrap();
             assert!(generation(actor.as_ref()).await > first);
+            node.shutdown().await.unwrap();
+            directory.close().await.unwrap();
+        },
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trusted_placement_requires_minimum_distinct_zones() {
+    use parrot_node::sharding::{ShardNodeDescriptor, ShardNodeObservation, ShardPlacementPolicy};
+    run_node_scenario(
+        "concurrency::trusted_placement_requires_minimum_distinct_zones",
+        async {
+            let (_data, mut directory, node, routes) = isolated(30000).await;
+            let events = new_events();
+            let cfg = ShardConfig::new("spread", vec![], "full-capacity", routes);
+            let router = node.install_shards(cfg, factory(&events)).await.unwrap();
+            let members = vec![NodeAddr::mem("spread-a"), NodeAddr::mem("spread-b")];
+            let mut descriptors = members
+                .iter()
+                .map(|address| ShardNodeDescriptor {
+                    address: address.clone(),
+                    incarnation: 1,
+                    revision: 1,
+                    expires_at_ms: u64::MAX,
+                    pool: "isolated".into(),
+                    zone: "east".into(),
+                    capabilities: vec!["compute".into()],
+                    capacity: 4,
+                })
+                .collect::<Vec<_>>();
+            let observations = members
+                .iter()
+                .map(|address| ShardNodeObservation {
+                    address: address.clone(),
+                    incarnation: 1,
+                    healthy: true,
+                    available: 4,
+                })
+                .collect::<Vec<_>>();
+            let policy = ShardPlacementPolicy {
+                required_pool: "isolated".into(),
+                required_capabilities: vec!["compute".into()],
+                preferred_zone: None,
+                min_capacity: 2,
+                max_members: 2,
+                min_distinct_zones: 2,
+            };
+            assert!(router
+                .update_trusted_members(1, &policy, &members, &descriptors, &observations)
+                .await
+                .is_err());
+            assert_eq!(router.trusted_placement_revision(), None);
+            descriptors[1].zone = "west".into();
+            descriptors
+                .iter_mut()
+                .for_each(|descriptor| descriptor.revision = 2);
+            router
+                .update_trusted_members(2, &policy, &members, &descriptors, &observations)
+                .await
+                .unwrap();
+            assert_eq!(router.trusted_placement_revision(), Some(2));
             node.shutdown().await.unwrap();
             directory.close().await.unwrap();
         },

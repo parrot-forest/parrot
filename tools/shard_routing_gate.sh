@@ -291,8 +291,11 @@ check "$input_append($input_proof,'input-entity','input-op',1,'test/input',$inpu
 check "$input_append($input_proof,'input-entity','input-op',1,'test/input',$input_body,$input_digest,2,1024,8)" "1"
 reject "$input_append($input_proof,'input-entity','input-op',1,'test/input',convert_to('other','UTF8'),sha256(convert_to('other','UTF8')),2,1024,8)" P0003
 check "SELECT count(*) FROM parrot_shard.pending_managed_input($input_proof,'input-entity')" "1"
+check "SELECT acknowledged,sequence FROM parrot_shard.lookup_managed_input($input_proof,'input-entity','input-op')" "f|1"
 sql -c "SELECT parrot_shard.ack_managed_input($input_proof,'input-entity','input-op',8)" >/dev/null
 check "SELECT count(*) FROM parrot_shard.pending_managed_input($input_proof,'input-entity')" "0"
+check "SELECT acknowledged,sequence FROM parrot_shard.lookup_managed_input($input_proof,'input-entity','input-op')" "t|1"
+check "SELECT count(*) FROM parrot_shard.lookup_managed_input($input_proof,'input-entity','missing-op')" "0"
 check "$input_append($input_proof,'input-entity','input-op',1,'test/input',$input_body,$input_digest,2,1024,8)" "1"
 printf 'PASS managed input route fencing, replay, conflict and acknowledgement\n'
 

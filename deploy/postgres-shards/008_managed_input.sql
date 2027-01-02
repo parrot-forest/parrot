@@ -135,6 +135,33 @@ BEGIN
 END;
 $$;
 
+-- Resolve both pending and retained completed receipts.  A missing row is
+-- intentionally returned as NULL because completed history is bounded by the
+-- caller's retention policy.
+CREATE FUNCTION parrot_shard.lookup_managed_input(
+    p parrot_shard.route_proof, entity text, operation text
+) RETURNS TABLE(operation_id text, sequence bigint, layout_revision bigint,
+                type_key text, payload bytea, payload_sha256 bytea,
+                acknowledged boolean)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+BEGIN
+    IF entity IS NULL OR octet_length(entity) NOT BETWEEN 1 AND 256
+        OR operation IS NULL OR octet_length(operation) NOT BETWEEN 1 AND 128 THEN
+        RAISE EXCEPTION 'invalid managed input lookup' USING ERRCODE='22023';
+    END IF;
+    PERFORM parrot_shard.require_route(p.tenant,p.application,p.family,p.unit_key,
+        p.gate_version,p.layout_id,p.directory_group,p.resource,p.ticket);
+    PERFORM pg_advisory_xact_lock(hashtextextended(
+        p.tenant || ':' || p.application || ':' || p.family || ':' ||
+        encode(p.unit_key,'hex') || ':' || entity, 0));
+    RETURN QUERY SELECT x.operation_id,x.sequence,x.layout_revision,x.type_key,
+        x.payload,x.payload_sha256,x.acknowledged
+      FROM parrot_shard.managed_input AS x
+     WHERE x.tenant=p.tenant AND x.application=p.application AND x.family=p.family
+       AND x.unit_key=p.unit_key AND x.entity_key=entity AND x.operation_id=operation;
+END;
+$$;
+
 -- Run inside the same transaction as the caller's business mutations.
 -- Missing history is unknown. Only an exact retained receipt proves success.
 CREATE FUNCTION parrot_shard.begin_managed_replay(
@@ -179,6 +206,7 @@ REVOKE ALL ON FUNCTION
     parrot_shard.begin_managed_replay(parrot_shard.route_proof,text,text,bigint,bigint,text,bytea,bigint),
     parrot_shard.append_managed_input(parrot_shard.route_proof,text,text,bigint,text,bytea,bytea,bigint,bigint,bigint),
     parrot_shard.pending_managed_input(parrot_shard.route_proof,text),
-    parrot_shard.ack_managed_input(parrot_shard.route_proof,text,text,bigint)
+    parrot_shard.ack_managed_input(parrot_shard.route_proof,text,text,bigint),
+    parrot_shard.lookup_managed_input(parrot_shard.route_proof,text,text)
     FROM PUBLIC;
 COMMIT;

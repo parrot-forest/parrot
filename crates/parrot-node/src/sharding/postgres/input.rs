@@ -6,7 +6,10 @@
 
 use super::super::{
     error,
-    migration::{ShardInputLimits, ShardInputRecord, ShardInputStore},
+    migration::{
+        ShardInputLimits, ShardInputReceipt, ShardInputReceiptState, ShardInputRecord,
+        ShardInputStore,
+    },
     ActorResult, ShardEntity,
 };
 use async_trait::async_trait;
@@ -351,6 +354,45 @@ impl ShardInputStore for PostgresShardInputStore {
         .await
         .map_err(Self::db)?;
         tx.commit().await.map_err(Self::db)
+    }
+
+    async fn lookup(
+        &self,
+        family: &str,
+        key: &str,
+        operation_id: &str,
+    ) -> ActorResult<Option<ShardInputReceipt>> {
+        self.check_entity(family, key)?;
+        if operation_id.is_empty() || operation_id.len() > 128 {
+            return Err(error("invalid shard input operation id"));
+        }
+        let mut tx = self.pool.begin().await.map_err(Self::db)?;
+        let row = Self::route_params(
+            &self.route,
+            sqlx::query(
+                "SELECT * FROM parrot_shard.lookup_managed_input(\
+                    ROW($1,$2,$3,$4,$5,$6,$7,$8,$9::text::uuid)::parrot_shard.route_proof, $10, $11)",
+            ),
+        )
+        .bind(key)
+        .bind(operation_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(Self::db)?;
+        let receipt = row
+            .map(|row| -> ActorResult<ShardInputReceipt> {
+                Ok(ShardInputReceipt {
+                    record: Self::record(&self.route, key, &row)?,
+                    state: if row.try_get::<bool, _>("acknowledged").map_err(Self::db)? {
+                        ShardInputReceiptState::Completed
+                    } else {
+                        ShardInputReceiptState::Pending
+                    },
+                })
+            })
+            .transpose()?;
+        tx.commit().await.map_err(Self::db)?;
+        Ok(receipt)
     }
 }
 

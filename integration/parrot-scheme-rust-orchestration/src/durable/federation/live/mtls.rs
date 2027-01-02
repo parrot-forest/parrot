@@ -1,10 +1,12 @@
 use super::*;
 use parrot_orchestration_durable::service::{
     mtls::{
-        CertificateDer, MtlsDurableServer, MtlsDurableServiceTransport as Transport,
-        MtlsServiceConfig, PrivateKeyDer, RootCertStore, ServerName,
+        CertificateDer, MtlsDurableServer, MtlsDurableServiceCredentials,
+        MtlsDurableServicePoolTransport as PoolTransport,
+        MtlsDurableServiceTransport as Transport, MtlsServiceConfig,
+        PrivateKeyDer, RootCertStore, ServerName, StaticMtlsDurableServiceCredentialProvider,
     },
-    DurableServiceServerConfig,
+    DurableServiceEndpoint, DurableServiceServerConfig, StaticDurableServiceDiscovery,
 };
 use parrot_orchestration_runtime::CancellationHandle;
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
@@ -97,6 +99,170 @@ async fn launch(
     let cancel = stop.clone();
     let task = tokio::spawn(async move { server.serve(socket, limits, &cancel).await.unwrap() });
     (addr, stop, task)
+}
+
+#[tokio::test]
+async fn mtls_replica_pool_fails_over_before_the_application_frame() {
+    let journal = local();
+    let (expected, handler, _) = live(&journal).await;
+    let ca = Ca::new();
+    let peer = ca.issue("worker.test");
+    let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead.local_addr().unwrap().to_string();
+    drop(dead);
+    let server = MtlsDurableServer::new(ca.config(&peer, handler));
+    let (live_addr, stop, task) = launch(server, Default::default()).await;
+    let transport = PoolTransport::new(
+        [dead_addr, live_addr],
+        ServerName::try_from("journal.test").unwrap(),
+        ca.roots.clone(),
+        vec![peer.0.clone()],
+        peer.1.clone_key(),
+    )
+    .unwrap();
+    client(transport).create(expected).await.unwrap();
+    stop.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn mtls_replica_pool_refreshes_authenticated_discovery() {
+    let journal = local();
+    let (expected, handler, _) = live(&journal).await;
+    let ca = Ca::new();
+    let peer = ca.issue("worker.test");
+    let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead.local_addr().unwrap().to_string();
+    drop(dead);
+    let server = MtlsDurableServer::new(ca.config(&peer, handler));
+    let (live_addr, stop, task) = launch(server, Default::default()).await;
+    let discovery = Arc::new(
+        StaticDurableServiceDiscovery::new([
+            DurableServiceEndpoint::new(dead_addr, 10, 1).unwrap(),
+            DurableServiceEndpoint::new(live_addr, 20, 2).unwrap(),
+        ])
+        .unwrap(),
+    );
+    let transport = PoolTransport::from_discovery(
+        discovery,
+        ServerName::try_from("journal.test").unwrap(),
+        ca.roots.clone(),
+        vec![peer.0.clone()],
+        peer.1.clone_key(),
+    )
+    .unwrap();
+    client(transport).create(expected).await.unwrap();
+    stop.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn mtls_replica_pool_health_probe_confirms_ready_backend() {
+    let journal = local();
+    let (expected, handler, _) = live(&journal).await;
+    let ca = Ca::new();
+    let peer = ca.issue("worker.test");
+    let probe_handler = Arc::new(HealthProbeHandler { inner: handler });
+    let server = MtlsDurableServer::new(ca.config(&peer, probe_handler));
+    let (live_addr, stop, task) = launch(server, Default::default()).await;
+    let discovery = Arc::new(
+        StaticDurableServiceDiscovery::new([DurableServiceEndpoint::new(live_addr, 1, 7).unwrap()])
+            .unwrap(),
+    );
+    let transport = PoolTransport::from_discovery(
+        discovery,
+        ServerName::try_from("journal.test").unwrap(),
+        ca.roots.clone(),
+        vec![peer.0.clone()],
+        peer.1.clone_key(),
+    )
+    .unwrap();
+    let raw = DurableServiceClient::new(Arc::new(transport.clone()), namespace(""));
+    let health = raw.health().await.unwrap();
+    assert!(health.ready);
+    assert_eq!(health.protocol_version, 1);
+    client(transport).create(expected).await.unwrap();
+    stop.cancel();
+    task.await.unwrap();
+}
+
+struct HealthProbeHandler {
+    inner: Arc<Service>,
+}
+
+#[async_trait::async_trait]
+impl DurableServiceHandler for HealthProbeHandler {
+    async fn handle(&self, request: DurableServiceRequest) -> DurableServiceResponse {
+        if matches!(request.operation, DurableServiceOperation::Health) {
+            return DurableServiceResponse {
+                version: parrot_orchestration_durable::service::DURABLE_SERVICE_PROTOCOL_VERSION,
+                request_id: request.request_id,
+                result: Ok(parrot_orchestration_durable::service::DurableServiceValue::Health(
+                    parrot_orchestration_durable::service::DurableServiceHealth {
+                        protocol_version:
+                            parrot_orchestration_durable::service::DURABLE_SERVICE_PROTOCOL_VERSION,
+                        ready: true,
+                    },
+                )),
+            };
+        }
+        self.inner.handle(request).await
+    }
+}
+
+#[tokio::test]
+async fn mtls_replica_pool_reloads_credentials_and_rejects_generation_rollback() {
+    let journal = local();
+    let (expected, handler, _) = live(&journal).await;
+    let ca = Ca::new();
+    let peer = ca.issue("worker.test");
+    let server = MtlsDurableServer::new(ca.config(&peer, handler));
+    let (addr, stop, task) = launch(server, Default::default()).await;
+    let provider = Arc::new(
+        StaticMtlsDurableServiceCredentialProvider::new(MtlsDurableServiceCredentials {
+            generation: 1,
+            roots: ca.roots.clone(),
+            chain: vec![peer.0.clone()],
+            key: peer.1.clone_key(),
+        })
+        .unwrap(),
+    );
+    let transport = PoolTransport::from_credentials(
+        [addr],
+        ServerName::try_from("journal.test").unwrap(),
+        provider.clone(),
+    )
+    .unwrap();
+    client(transport).create(expected).await.unwrap();
+    provider
+        .replace(MtlsDurableServiceCredentials {
+            generation: 1,
+            roots: ca.roots.clone(),
+            chain: vec![peer.0.clone()],
+            key: peer.1.clone_key(),
+        })
+        .unwrap();
+    let replacement = ca.issue("worker.test");
+    assert!(matches!(
+        provider.replace(MtlsDurableServiceCredentials {
+            generation: 1,
+            roots: ca.roots.clone(),
+            chain: vec![replacement.0],
+            key: replacement.1,
+        }),
+        Err(DurableError::Conflict)
+    ));
+    assert!(matches!(
+        provider.replace(MtlsDurableServiceCredentials {
+            generation: 0,
+            roots: ca.roots,
+            chain: vec![peer.0],
+            key: peer.1,
+        }),
+        Err(DurableError::Fenced)
+    ));
+    stop.cancel();
+    task.await.unwrap();
 }
 
 #[tokio::test]
@@ -323,6 +489,7 @@ async fn handshake_timeout_frees_the_slot_and_shutdown_drains_the_admitted_reque
         DurableServiceServerConfig {
             max_connections: 1,
             request_timeout: Duration::from_secs(2),
+            max_frame_bytes: parrot_orchestration_durable::service::DURABLE_SERVICE_MAX_FRAME_BYTES,
         },
     )
     .await;

@@ -101,6 +101,14 @@ pub struct ShardPlacementPolicy {
     pub preferred_zone: Option<String>,
     pub min_capacity: u64,
     pub max_members: usize,
+    /// Minimum number of distinct failure domains represented by the selected
+    /// members. A value of one preserves the historical placement behavior.
+    #[serde(default = "default_min_distinct_zones")]
+    pub min_distinct_zones: usize,
+}
+
+const fn default_min_distinct_zones() -> usize {
+    1
 }
 
 fn labels(values: &[String]) -> bool {
@@ -119,6 +127,8 @@ impl ShardPlacementPolicy {
                 .is_some_and(|z| !segment(z, 128))
             || self.min_capacity == 0
             || !(1..=64).contains(&self.max_members)
+            || self.min_distinct_zones == 0
+            || self.min_distinct_zones > self.max_members
         {
             return Err(error("invalid shard placement policy"));
         }
@@ -217,14 +227,44 @@ impl ShardPlacementPolicy {
                 continue;
             }
             let preferred = self.preferred_zone.as_ref() == Some(&node.zone);
-            ranked.push((!preferred, std::cmp::Reverse(available), id, &node.address));
+            ranked.push((
+                !preferred,
+                std::cmp::Reverse(available),
+                id,
+                node.zone.as_str(),
+                &node.address,
+            ));
         }
-        ranked.sort_unstable_by_key(|(other, capacity, id, _)| (*other, *capacity, *id));
-        Ok(ranked
-            .into_iter()
-            .take(self.max_members)
-            .map(|(_, _, _, a)| a.clone())
-            .collect())
+        ranked.sort_unstable_by_key(|(other, capacity, id, _, _)| (*other, *capacity, *id));
+        if ranked.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut selected = Vec::with_capacity(self.max_members);
+        let mut zones = BTreeSet::new();
+        for (_, _, _, zone, address) in &ranked {
+            if zones.len() >= self.min_distinct_zones {
+                break;
+            }
+            if zones.insert(*zone) {
+                selected.push((*address).clone());
+            }
+        }
+        if zones.len() < self.min_distinct_zones {
+            return Err(error(format!(
+                "placement requires {} distinct zones, found {}",
+                self.min_distinct_zones,
+                zones.len()
+            )));
+        }
+        for (_, _, _, _, address) in ranked {
+            if selected.len() == self.max_members {
+                break;
+            }
+            if !selected.iter().any(|existing| existing == address) {
+                selected.push(address.clone());
+            }
+        }
+        Ok(selected)
     }
 }
 
@@ -257,6 +297,7 @@ impl ShardPlacementPolicy {
             preferred_zone: None,
             min_capacity: 0,
             max_members: 0,
+            min_distinct_zones: default_min_distinct_zones(),
         };
         for (name, field) in fields(datum)? {
             match name.as_str() {
@@ -279,6 +320,10 @@ impl ShardPlacementPolicy {
                     value.max_members = usize::try_from(unsigned(field, &name)?)
                         .map_err(|_| error("placement member count overflows usize"))?
                 }
+                "min_distinct_zones" => {
+                    value.min_distinct_zones = usize::try_from(unsigned(field, &name)?)
+                        .map_err(|_| error("placement zone count overflows usize"))?
+                }
                 _ => return Err(error(format!("unknown placement policy field {name}"))),
             }
         }
@@ -297,12 +342,13 @@ impl ShardPlacementPolicy {
             .join(" ");
         let zone = self.preferred_zone.as_deref().map_or("#f", |value| value);
         Ok(format!(
-            "((required-pool . {}) (preferred-zone . {}) (required-capabilities ({})) (min-capacity . {}) (max-members . {}))",
+            "((required-pool . {}) (preferred-zone . {}) (required-capabilities ({})) (min-capacity . {}) (max-members . {}) (min-distinct-zones . {}))",
             self.required_pool,
             zone,
             capabilities,
             self.min_capacity,
-            self.max_members
+            self.max_members,
+            self.min_distinct_zones
         ))
     }
 }
@@ -318,6 +364,7 @@ mod tests {
             preferred_zone: Some("east".into()),
             min_capacity: 2,
             max_members: 2,
+            min_distinct_zones: 1,
         }
     }
 
@@ -378,6 +425,99 @@ mod tests {
         assert!(policy().select(8, &routes, &nodes, &obs, 99).is_err());
     }
 
+    #[test]
+    fn selection_satisfies_minimum_distinct_zones() {
+        let routes: Vec<_> = ["a", "b", "c"].into_iter().map(NodeAddr::mem).collect();
+        let descriptors: Vec<_> = routes
+            .iter()
+            .enumerate()
+            .map(|(index, address)| ShardNodeDescriptor {
+                address: address.clone(),
+                incarnation: 1,
+                revision: 1,
+                expires_at_ms: 100,
+                pool: "private".into(),
+                zone: if index == 0 { "east" } else { "west" }.into(),
+                capabilities: vec!["compute".into()],
+                capacity: 10,
+            })
+            .collect();
+        let observations: Vec<_> = routes
+            .iter()
+            .map(|address| ShardNodeObservation {
+                address: address.clone(),
+                incarnation: 1,
+                healthy: true,
+                available: 10,
+            })
+            .collect();
+        let policy = ShardPlacementPolicy {
+            min_distinct_zones: 2,
+            ..policy()
+        };
+        let selected = policy
+            .select(1, &routes, &descriptors, &observations, 99)
+            .unwrap();
+        assert_eq!(selected.len(), 2);
+        assert_ne!(descriptors[0].address, descriptors[1].address);
+        assert!(selected.contains(&descriptors[0].address));
+        assert!(selected
+            .iter()
+            .any(|address| address == &descriptors[1].address));
+    }
+
+    #[test]
+    fn selection_rejects_insufficient_distinct_zones() {
+        let routes: Vec<_> = ["a", "b"].into_iter().map(NodeAddr::mem).collect();
+        let descriptors: Vec<_> = routes
+            .iter()
+            .map(|address| ShardNodeDescriptor {
+                address: address.clone(),
+                incarnation: 1,
+                revision: 1,
+                expires_at_ms: 100,
+                pool: "private".into(),
+                zone: "east".into(),
+                capabilities: vec!["compute".into()],
+                capacity: 10,
+            })
+            .collect();
+        let observations: Vec<_> = routes
+            .iter()
+            .map(|address| ShardNodeObservation {
+                address: address.clone(),
+                incarnation: 1,
+                healthy: true,
+                available: 10,
+            })
+            .collect();
+        let policy = ShardPlacementPolicy {
+            min_distinct_zones: 2,
+            ..policy()
+        };
+        assert!(policy
+            .select(1, &routes, &descriptors, &observations, 99)
+            .is_err());
+    }
+
+    #[test]
+    fn legacy_json_and_toml_default_to_one_zone() {
+        let json = r#"{"required_pool":"private","min_capacity":2,"max_members":2}"#;
+        assert_eq!(
+            ShardPlacementPolicy::from_json(json)
+                .unwrap()
+                .min_distinct_zones,
+            1
+        );
+        let toml = "required_pool = \"private\"\nmin_capacity = 2\nmax_members = 2\n";
+        assert_eq!(
+            ShardPlacementPolicy::from_toml(toml)
+                .unwrap()
+                .min_distinct_zones,
+            1
+        );
+    }
+
     #[cfg(feature = "scheme")]
     #[test]
     fn placement_configuration_equivalence() {
@@ -415,6 +555,13 @@ mod tests {
         assert_eq!(
             ShardPlacementPolicy::from_sexp(&without_zone.to_sexp().unwrap()).unwrap(),
             without_zone
+        );
+        let legacy = "((required-pool private) (preferred-zone #f) (required-capabilities ()) (min-capacity 2) (max-members 2))";
+        assert_eq!(
+            ShardPlacementPolicy::from_sexp(legacy)
+                .unwrap()
+                .min_distinct_zones,
+            1
         );
         assert!(ShardPlacementPolicy::from_sexp("((required-pool private))").is_err());
     }

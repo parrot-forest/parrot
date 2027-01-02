@@ -51,7 +51,7 @@ pub use rustls::{
     RootCertStore,
 };
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, io};
+use std::{collections::BTreeMap, io, sync::RwLock};
 use tokio::{sync::watch, task::JoinSet};
 use tokio_rustls::{rustls, TlsAcceptor, TlsConnector};
 
@@ -70,6 +70,111 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
         .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()))
 }
 
+fn client_connector(
+    roots: RootCertStore,
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<TlsConnector, DurableError> {
+    if roots.is_empty() {
+        return Err(invalid());
+    }
+    let mut config = rustls::ClientConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|_| invalid())?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(chain, key)
+        .map_err(|_| invalid())?;
+    config.alpn_protocols = vec![ALPN.to_vec()];
+    config.resumption = rustls::client::Resumption::disabled();
+    Ok(Arc::new(config).into())
+}
+
+/// One client credential snapshot.  The generation is supplied by the
+/// deployment credential authority and must never move backwards.
+pub struct MtlsDurableServiceCredentials {
+    pub generation: u64,
+    pub roots: RootCertStore,
+    pub chain: Vec<CertificateDer<'static>>,
+    pub key: PrivateKeyDer<'static>,
+}
+
+impl Clone for MtlsDurableServiceCredentials {
+    fn clone(&self) -> Self {
+        Self {
+            generation: self.generation,
+            roots: self.roots.clone(),
+            chain: self.chain.clone(),
+            key: self.key.clone_key(),
+        }
+    }
+}
+
+/// Credential source used by the reloadable mTLS pool.  Implement this over a
+/// KMS/HSM or certificate watcher in production.  The returned snapshot is
+/// read before each new TLS connection, never after an application frame.
+#[async_trait]
+pub trait MtlsDurableServiceCredentialProvider: Send + Sync {
+    async fn current(&self) -> Result<MtlsDurableServiceCredentials, DurableError>;
+}
+
+/// In-memory credential provider for local deployments and conformance tests.
+/// Replacement is atomic and rejects a generation rollback.
+pub struct StaticMtlsDurableServiceCredentialProvider {
+    current: RwLock<MtlsDurableServiceCredentials>,
+}
+
+impl StaticMtlsDurableServiceCredentialProvider {
+    pub fn new(credentials: MtlsDurableServiceCredentials) -> Result<Self, DurableError> {
+        if credentials.roots.is_empty()
+            || credentials.chain.is_empty()
+            || credentials.key.secret_der().is_empty()
+        {
+            return Err(invalid());
+        }
+        Ok(Self {
+            current: RwLock::new(credentials),
+        })
+    }
+
+    pub fn replace(&self, credentials: MtlsDurableServiceCredentials) -> Result<(), DurableError> {
+        if credentials.roots.is_empty()
+            || credentials.chain.is_empty()
+            || credentials.key.secret_der().is_empty()
+        {
+            return Err(invalid());
+        }
+        let mut current = self
+            .current
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if credentials.generation < current.generation {
+            return Err(DurableError::Fenced);
+        }
+        if credentials.generation == current.generation {
+            if credentials.roots.roots != current.roots.roots
+                || credentials.chain != current.chain
+                || credentials.key.secret_der() != current.key.secret_der()
+            {
+                return Err(DurableError::Conflict);
+            }
+            return Ok(());
+        }
+        *current = credentials;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl MtlsDurableServiceCredentialProvider for StaticMtlsDurableServiceCredentialProvider {
+    async fn current(&self) -> Result<MtlsDurableServiceCredentials, DurableError> {
+        Ok(self
+            .current
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone())
+    }
+}
+
 /// A fixed endpoint and client identity. Replace the transport when rotating
 /// credentials. Every request authenticates both peers on a fresh connection.
 #[derive(Clone)]
@@ -78,6 +183,7 @@ pub struct MtlsDurableServiceTransport {
     name: ServerName<'static>,
     connector: TlsConnector,
     timeout: Duration,
+    max_frame_bytes: usize,
 }
 
 impl MtlsDurableServiceTransport {
@@ -89,28 +195,171 @@ impl MtlsDurableServiceTransport {
         key: PrivateKeyDer<'static>,
     ) -> Result<Self, DurableError> {
         let endpoint = endpoint.into();
-        if roots.is_empty() || endpoint.trim().is_empty() {
+        DurableServiceEndpoint::new(endpoint.clone(), 0, 0)?;
+        if roots.is_empty() {
             return Err(invalid());
         }
-        let mut config = rustls::ClientConfig::builder_with_provider(provider())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(|_| invalid())?
-            .with_root_certificates(roots)
-            .with_client_auth_cert(chain, key)
-            .map_err(|_| invalid())?;
-        config.alpn_protocols = vec![ALPN.to_vec()];
-        config.resumption = rustls::client::Resumption::disabled();
         Ok(Self {
             endpoint,
             name,
-            connector: Arc::new(config).into(),
+            connector: client_connector(roots, chain, key)?,
             timeout: Duration::from_secs(10),
+            max_frame_bytes: DURABLE_SERVICE_MAX_FRAME_BYTES,
         })
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
+        self.timeout = timeout.max(Duration::from_millis(1));
         self
+    }
+
+    pub fn with_max_frame_bytes(mut self, max_frame_bytes: usize) -> Self {
+        self.max_frame_bytes = max_frame_bytes.clamp(1, u32::MAX as usize);
+        self
+    }
+}
+
+/// Replica-aware mTLS transport for a company Durable Service.
+///
+/// A later endpoint is tried only when TCP connection or TLS/ALPN setup fails.
+/// Once the application frame has been written, every failure remains
+/// `Unknown` and no other replica is contacted.
+#[derive(Clone)]
+pub struct MtlsDurableServicePoolTransport {
+    endpoints: Arc<[String]>,
+    discovery: Option<Arc<dyn DurableServiceDiscovery>>,
+    name: ServerName<'static>,
+    connector: Option<TlsConnector>,
+    credentials: Option<Arc<dyn MtlsDurableServiceCredentialProvider>>,
+    timeout: Duration,
+    max_frame_bytes: usize,
+}
+
+impl MtlsDurableServicePoolTransport {
+    pub fn new<I, S>(
+        endpoints: I,
+        name: ServerName<'static>,
+        roots: RootCertStore,
+        chain: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> Result<Self, DurableError>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut values = Vec::new();
+        for endpoint in endpoints {
+            let endpoint = endpoint.into();
+            if endpoint.trim().is_empty() {
+                continue;
+            }
+            DurableServiceEndpoint::new(endpoint.clone(), 0, 0)?;
+            if values.iter().any(|value| value == &endpoint) {
+                continue;
+            }
+            values.push(endpoint);
+        }
+        if values.is_empty() {
+            return Err(invalid());
+        }
+        Ok(Self {
+            endpoints: values.into(),
+            discovery: None,
+            name,
+            connector: Some(client_connector(roots, chain, key)?),
+            credentials: None,
+            timeout: Duration::from_secs(10),
+            max_frame_bytes: DURABLE_SERVICE_MAX_FRAME_BYTES,
+        })
+    }
+
+    /// Build a pool whose endpoint list is refreshed for every request by an
+    /// authenticated discovery implementation.
+    pub fn from_discovery(
+        discovery: Arc<dyn DurableServiceDiscovery>,
+        name: ServerName<'static>,
+        roots: RootCertStore,
+        chain: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> Result<Self, DurableError> {
+        Ok(Self {
+            endpoints: Arc::new([]),
+            discovery: Some(discovery),
+            name,
+            connector: Some(client_connector(roots, chain, key)?),
+            credentials: None,
+            timeout: Duration::from_secs(10),
+            max_frame_bytes: DURABLE_SERVICE_MAX_FRAME_BYTES,
+        })
+    }
+
+    /// Build a fixed-endpoint pool that reloads client credentials before
+    /// every new TLS connection.
+    pub fn from_credentials<I, S>(
+        endpoints: I,
+        name: ServerName<'static>,
+        credentials: Arc<dyn MtlsDurableServiceCredentialProvider>,
+    ) -> Result<Self, DurableError>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut values = Vec::new();
+        for endpoint in endpoints {
+            let endpoint = endpoint.into();
+            if endpoint.trim().is_empty() {
+                continue;
+            }
+            DurableServiceEndpoint::new(endpoint.clone(), 0, 0)?;
+            if values.iter().any(|value| value == &endpoint) {
+                continue;
+            }
+            values.push(endpoint);
+        }
+        if values.is_empty() {
+            return Err(invalid());
+        }
+        Ok(Self {
+            endpoints: values.into(),
+            discovery: None,
+            name,
+            connector: None,
+            credentials: Some(credentials),
+            timeout: Duration::from_secs(10),
+            max_frame_bytes: DURABLE_SERVICE_MAX_FRAME_BYTES,
+        })
+    }
+
+    /// Build a discovery-backed pool that reloads client credentials before
+    /// every new TLS connection.
+    pub fn from_discovery_with_credentials(
+        discovery: Arc<dyn DurableServiceDiscovery>,
+        name: ServerName<'static>,
+        credentials: Arc<dyn MtlsDurableServiceCredentialProvider>,
+    ) -> Self {
+        Self {
+            endpoints: Arc::new([]),
+            discovery: Some(discovery),
+            name,
+            connector: None,
+            credentials: Some(credentials),
+            timeout: Duration::from_secs(10),
+            max_frame_bytes: DURABLE_SERVICE_MAX_FRAME_BYTES,
+        }
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout.max(Duration::from_millis(1));
+        self
+    }
+
+    pub fn with_max_frame_bytes(mut self, max_frame_bytes: usize) -> Self {
+        self.max_frame_bytes = max_frame_bytes.clamp(1, u32::MAX as usize);
+        self
+    }
+
+    pub fn endpoints(&self) -> &[String] {
+        &self.endpoints
     }
 }
 
@@ -126,7 +375,8 @@ impl DurableServiceTransport for MtlsDurableServiceTransport {
         };
         let bytes = serde_json::to_vec(&request)
             .map_err(|_| DurableError::Store("durable service encoding failed".into()))?;
-        if bytes.len() > DURABLE_SERVICE_MAX_FRAME_BYTES {
+        DurableServiceEndpoint::new(self.endpoint.clone(), 0, 0)?;
+        if bytes.len() > self.max_frame_bytes {
             return Err(DurableError::Conflict);
         }
         tokio::time::timeout(self.timeout, async {
@@ -141,8 +391,12 @@ impl DurableServiceTransport for MtlsDurableServiceTransport {
             if tls.get_ref().1.alpn_protocol() != Some(ALPN) {
                 return Err(unknown());
             }
-            write_frame(&mut tls, &bytes).await.map_err(|_| unknown())?;
-            let reply = read_frame(&mut tls).await.map_err(|_| unknown())?;
+            write_frame_with_limit(&mut tls, &bytes, self.max_frame_bytes)
+                .await
+                .map_err(|_| unknown())?;
+            let reply = read_frame_with_limit(&mut tls, self.max_frame_bytes)
+                .await
+                .map_err(|_| unknown())?;
             let response: DurableServiceResponse =
                 serde_json::from_slice(&reply).map_err(|_| unknown())?;
             if response.version != DURABLE_SERVICE_PROTOCOL_VERSION
@@ -154,6 +408,240 @@ impl DurableServiceTransport for MtlsDurableServiceTransport {
         })
         .await
         .map_err(|_| unknown())?
+    }
+}
+
+#[async_trait]
+impl DurableServiceTransport for MtlsDurableServicePoolTransport {
+    async fn call(
+        &self,
+        request: DurableServiceRequest,
+    ) -> Result<DurableServiceResponse, DurableError> {
+        let request_id = request.request_id.clone();
+        let bytes = serde_json::to_vec(&request)
+            .map_err(|_| DurableError::Store("durable service encoding failed".into()))?;
+        if bytes.len() > self.max_frame_bytes {
+            return Err(DurableError::Conflict);
+        }
+        let deadline = Instant::now() + self.timeout;
+        let mut setup_errors = 0usize;
+        let endpoints =
+            discover_static_or_dynamic(&self.endpoints, self.discovery.as_ref()).await?;
+        for endpoint in endpoints {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let tcp = match tokio::time::timeout(remaining, TcpStream::connect(&endpoint.endpoint))
+                .await
+            {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(error)) => {
+                    setup_errors += 1;
+                    if let Some(discovery) = &self.discovery {
+                        discovery
+                            .report(
+                                &endpoint,
+                                DurableServiceEndpointOutcome::SetupFailure {
+                                    reason: format!("durable service TCP setup: {error}"),
+                                },
+                            )
+                            .await;
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    setup_errors += 1;
+                    if let Some(discovery) = &self.discovery {
+                        discovery
+                            .report(
+                                &endpoint,
+                                DurableServiceEndpointOutcome::SetupFailure {
+                                    reason: "durable service TCP setup timeout".into(),
+                                },
+                            )
+                            .await;
+                    }
+                    continue;
+                }
+            };
+            let connector = match &self.credentials {
+                Some(provider) => {
+                    let credentials = provider.current().await?;
+                    client_connector(credentials.roots, credentials.chain, credentials.key)?
+                }
+                None => self.connector.clone().ok_or_else(invalid)?,
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let mut tls =
+                match tokio::time::timeout(remaining, connector.connect(self.name.clone(), tcp))
+                    .await
+                {
+                    Ok(Ok(stream)) if stream.get_ref().1.alpn_protocol() == Some(ALPN) => stream,
+                    Ok(Ok(_stream)) => {
+                        setup_errors += 1;
+                        if let Some(discovery) = &self.discovery {
+                            discovery
+                                .report(
+                                    &endpoint,
+                                    DurableServiceEndpointOutcome::SetupFailure {
+                                        reason: "durable service ALPN mismatch".into(),
+                                    },
+                                )
+                                .await;
+                        }
+                        continue;
+                    }
+                    Ok(Err(error)) => {
+                        setup_errors += 1;
+                        if let Some(discovery) = &self.discovery {
+                            discovery
+                                .report(
+                                    &endpoint,
+                                    DurableServiceEndpointOutcome::SetupFailure {
+                                        reason: format!("durable service TLS setup: {error}"),
+                                    },
+                                )
+                                .await;
+                        }
+                        continue;
+                    }
+                    Err(_) => {
+                        setup_errors += 1;
+                        if let Some(discovery) = &self.discovery {
+                            discovery
+                                .report(
+                                    &endpoint,
+                                    DurableServiceEndpointOutcome::SetupFailure {
+                                        reason: "durable service TLS setup timeout".into(),
+                                    },
+                                )
+                                .await;
+                        }
+                        continue;
+                    }
+                };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let write_result = tokio::time::timeout(
+                remaining,
+                write_frame_with_limit(&mut tls, &bytes, self.max_frame_bytes),
+            )
+            .await;
+            if let Err(reason) = match write_result {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) => Err(format!("durable service TLS write: {error}")),
+                Err(_) => Err("durable service TLS write timeout".into()),
+            } {
+                if let Some(discovery) = &self.discovery {
+                    discovery
+                        .report(
+                            &endpoint,
+                            DurableServiceEndpointOutcome::UnknownAfterConnection {
+                                reason: reason.clone(),
+                            },
+                        )
+                        .await;
+                }
+                return Err(DurableError::Unknown {
+                    operation_id: request_id,
+                    reason,
+                });
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let reply = match tokio::time::timeout(
+                remaining,
+                read_frame_with_limit(&mut tls, self.max_frame_bytes),
+            )
+            .await
+            {
+                Ok(Ok(reply)) => reply,
+                Ok(Err(error)) => {
+                    let reason = format!("durable service TLS read: {error}");
+                    if let Some(discovery) = &self.discovery {
+                        discovery
+                            .report(
+                                &endpoint,
+                                DurableServiceEndpointOutcome::UnknownAfterConnection {
+                                    reason: reason.clone(),
+                                },
+                            )
+                            .await;
+                    }
+                    return Err(DurableError::Unknown {
+                        operation_id: request_id,
+                        reason,
+                    });
+                }
+                Err(_) => {
+                    let reason = "durable service TLS response timeout".to_string();
+                    if let Some(discovery) = &self.discovery {
+                        discovery
+                            .report(
+                                &endpoint,
+                                DurableServiceEndpointOutcome::UnknownAfterConnection {
+                                    reason: reason.clone(),
+                                },
+                            )
+                            .await;
+                    }
+                    return Err(DurableError::Unknown {
+                        operation_id: request_id,
+                        reason,
+                    });
+                }
+            };
+            let response: DurableServiceResponse = match serde_json::from_slice(&reply) {
+                Ok(response) => response,
+                Err(error) => {
+                    let reason = format!("durable service TLS decode: {error}");
+                    if let Some(discovery) = &self.discovery {
+                        discovery
+                            .report(
+                                &endpoint,
+                                DurableServiceEndpointOutcome::UnknownAfterConnection {
+                                    reason: reason.clone(),
+                                },
+                            )
+                            .await;
+                    }
+                    return Err(DurableError::Unknown {
+                        operation_id: request_id,
+                        reason,
+                    });
+                }
+            };
+            if response.version != DURABLE_SERVICE_PROTOCOL_VERSION
+                || response.request_id != request.request_id
+            {
+                let reason = "durable service TLS response identity mismatch".to_string();
+                if let Some(discovery) = &self.discovery {
+                    discovery
+                        .report(
+                            &endpoint,
+                            DurableServiceEndpointOutcome::UnknownAfterConnection {
+                                reason: reason.clone(),
+                            },
+                        )
+                        .await;
+                }
+                return Err(DurableError::Unknown {
+                    operation_id: request_id,
+                    reason,
+                });
+            }
+            if let Some(discovery) = &self.discovery {
+                discovery
+                    .report(&endpoint, DurableServiceEndpointOutcome::Ready)
+                    .await;
+            }
+            return Ok(response);
+        }
+        Err(DurableError::Unknown {
+            operation_id: request_id,
+            reason: format!(
+                "durable service TLS replicas unavailable after {setup_errors} setup failures"
+            ),
+        })
     }
 }
 
@@ -277,8 +765,13 @@ impl MtlsDurableServer {
                     let config = self.current.borrow().clone();
                     let server = self.clone();
                     let timeout = limits.request_timeout;
+                    let max_frame_bytes = limits.max_frame_bytes.clamp(1, u32::MAX as usize);
                     tasks.spawn(async move {
-                        let _ = tokio::time::timeout(timeout, server.exchange(socket, config, timeout)).await;
+                        let _ = tokio::time::timeout(
+                            timeout,
+                            server.exchange(socket, config, timeout, max_frame_bytes),
+                        )
+                        .await;
                     });
                 }
             }
@@ -292,6 +785,7 @@ impl MtlsDurableServer {
         socket: TcpStream,
         config: Arc<MtlsServiceConfig>,
         timeout: Duration,
+        max_frame_bytes: usize,
     ) -> io::Result<()> {
         let tls = config.acceptor.accept(socket).await?;
         let session = tls.get_ref().1;
@@ -307,7 +801,7 @@ impl MtlsDurableServer {
             config,
             server: self.clone(),
         };
-        serve_connection_with_config(tls, Arc::new(peer), timeout).await
+        serve_connection_with_config(tls, Arc::new(peer), timeout, max_frame_bytes).await
     }
 }
 

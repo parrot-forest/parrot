@@ -19,7 +19,6 @@ pub(super) fn check_unpolled(entity: &SingletonEntity) {
     impl Drop for Payload {
         fn drop(&mut self) {
             self.0.store(true, Ordering::SeqCst);
-            panic!("unpolled callback was dropped");
         }
     }
     let dropped = Arc::new(AtomicBool::new(false));

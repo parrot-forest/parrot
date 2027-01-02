@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 use crate::sharding::{
-    ShardInputRecord, ShardInputStore, ShardMigrationSnapshot, ShardMigrationSnapshotStore,
+    ShardInputReceiptState, ShardInputRecord, ShardInputStore, ShardMigrationSnapshot,
+    ShardMigrationSnapshotStore,
 };
 use sqlx::{postgres::PgConnectOptions, PgPool};
 mod handoff;
@@ -513,6 +514,15 @@ async fn host_transactions() -> Result<(), Error> {
             .map_err(|error| Error::Protocol(error.to_string()))?,
         vec![committed.clone()]
     );
+    assert_eq!(
+        input
+            .lookup("family", "rust-input-entity", "staged-operation")
+            .await
+            .map_err(|error| Error::Protocol(error.to_string()))?
+            .as_ref()
+            .map(|receipt| receipt.state),
+        Some(ShardInputReceiptState::Pending)
+    );
     input
         .ack("family", "rust-input-entity", "staged-operation")
         .await
@@ -522,6 +532,15 @@ async fn host_transactions() -> Result<(), Error> {
         .await
         .map_err(|error| Error::Protocol(error.to_string()))?
         .is_empty());
+    assert_eq!(
+        input
+            .lookup("family", "rust-input-entity", "staged-operation")
+            .await
+            .map_err(|error| Error::Protocol(error.to_string()))?
+            .as_ref()
+            .map(|receipt| receipt.state),
+        Some(ShardInputReceiptState::Completed)
+    );
     assert_eq!(
         input
             .append(staged)
