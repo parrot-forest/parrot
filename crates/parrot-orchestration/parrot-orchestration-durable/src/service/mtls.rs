@@ -880,7 +880,7 @@ impl MtlsServiceConfig {
     /// Build a server trust configuration with optional client-certificate
     /// revocation lists. When CRLs are present, revocation status is required
     /// and the CRL `nextUpdate` timestamp is enforced. Rotate the complete
-    /// configuration through [`MtlsDurableServer::replace`] so a stale CRL
+    /// configuration through [`MtlsDurableServer::rotate`] so a stale CRL
     /// cannot remain installed after a generation change.
     pub fn new_with_crls(
         client_roots: RootCertStore,
@@ -1075,6 +1075,11 @@ impl DurableServiceHandler for Peer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use parrot_orchestration_runtime::CancellationHandle;
+    use rcgen::{
+        date_time_ymd, CertificateParams, CertificateRevocationListParams, DnType,
+        ExtendedKeyUsagePurpose, IsCa, Issuer, KeyIdMethod, KeyPair, RevokedCertParams,
+    };
     use std::collections::VecDeque;
 
     const RSA_CERT: &[u8] = include_bytes!("../../tests/fixtures/pem/rsa-cert.pem");
@@ -1264,5 +1269,208 @@ mod tests {
         assert!(
             MtlsServiceConfig::new_with_crls(roots, Vec::new(), vec![certificate], key).is_ok()
         );
+    }
+
+    struct TestIdentity {
+        serial: u64,
+        certificate: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+    }
+
+    struct TestPki {
+        ca: CertificateDer<'static>,
+        issuer: Issuer<'static, KeyPair>,
+    }
+
+    impl TestPki {
+        fn new() -> Self {
+            let mut params = CertificateParams::default();
+            params.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            params
+                .distinguished_name
+                .push(DnType::CommonName, "durable-test-ca");
+            let key = KeyPair::generate().expect("generate test CA key");
+            let certificate = params
+                .self_signed(&key)
+                .expect("self-sign test CA certificate");
+            Self {
+                ca: CertificateDer::from(certificate),
+                issuer: Issuer::new(params, key),
+            }
+        }
+
+        fn identity(
+            &self,
+            name: &str,
+            serial: u64,
+            usage: ExtendedKeyUsagePurpose,
+        ) -> TestIdentity {
+            let mut params = CertificateParams::new(vec![name.to_owned()])
+                .expect("create test certificate parameters");
+            params.serial_number = Some(serial.into());
+            params.distinguished_name.push(DnType::CommonName, name);
+            params.extended_key_usages = vec![usage];
+            let key = KeyPair::generate().expect("generate test identity key");
+            let certificate = params
+                .signed_by(&key, &self.issuer)
+                .expect("sign test identity certificate");
+            TestIdentity {
+                serial,
+                certificate: CertificateDer::from(certificate),
+                key: PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+            }
+        }
+
+        fn crl(&self, serial: u64) -> CertificateRevocationListDer<'static> {
+            let crl = CertificateRevocationListParams {
+                this_update: date_time_ymd(2020, 1, 1),
+                next_update: date_time_ymd(2099, 1, 1),
+                crl_number: 1u64.into(),
+                issuing_distribution_point: None,
+                revoked_certs: vec![RevokedCertParams {
+                    serial_number: serial.into(),
+                    revocation_time: date_time_ymd(2020, 1, 1),
+                    reason_code: None,
+                    invalidity_date: None,
+                }],
+                key_identifier_method: KeyIdMethod::Sha256,
+            }
+            .signed_by(&self.issuer)
+            .expect("sign test CRL");
+            CertificateRevocationListDer::from(crl.der().to_vec())
+        }
+
+        fn roots(&self) -> RootCertStore {
+            let mut roots = RootCertStore::empty();
+            roots.add(self.ca.clone()).expect("add test CA root");
+            roots
+        }
+    }
+
+    struct HealthHandler;
+
+    #[async_trait]
+    impl DurableServiceHandler for HealthHandler {
+        async fn handle(&self, request: DurableServiceRequest) -> DurableServiceResponse {
+            DurableServiceResponse {
+                version: DURABLE_SERVICE_PROTOCOL_VERSION,
+                request_id: request.request_id,
+                result: Ok(DurableServiceValue::Health(DurableServiceHealth {
+                    protocol_version: DURABLE_SERVICE_PROTOCOL_VERSION,
+                    ready: true,
+                })),
+            }
+        }
+    }
+
+    fn health_route(
+        config: MtlsServiceConfig,
+        identity: &TestIdentity,
+        namespace: &DurableNamespace,
+        handler: Arc<dyn DurableServiceHandler>,
+    ) -> MtlsServiceConfig {
+        config
+            .with_route(&identity.certificate, namespace.clone(), handler)
+            .expect("install test mTLS route")
+    }
+
+    fn client_transport(
+        endpoint: String,
+        pki: &TestPki,
+        identity: &TestIdentity,
+    ) -> MtlsDurableServiceTransport {
+        MtlsDurableServiceTransport::new(
+            endpoint,
+            ServerName::try_from("server.test").expect("valid server name"),
+            pki.roots(),
+            vec![identity.certificate.clone()],
+            identity.key.clone_key(),
+        )
+        .expect("build test mTLS client transport")
+    }
+
+    #[tokio::test]
+    async fn revoked_client_certificate_is_rejected_and_crl_rotation_takes_effect() {
+        let pki = TestPki::new();
+        let server = pki.identity("server.test", 200, ExtendedKeyUsagePurpose::ServerAuth);
+        let valid_client = pki.identity(
+            "valid-client.test",
+            201,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        );
+        let revoked_client = pki.identity(
+            "revoked-client.test",
+            202,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        );
+        assert_eq!(revoked_client.serial, 202);
+        let namespace = DurableNamespace::new("app", "runtime", "tenant", "run");
+        let handler: Arc<dyn DurableServiceHandler> = Arc::new(HealthHandler);
+
+        let initial = health_route(
+            MtlsServiceConfig::new(
+                pki.roots(),
+                vec![server.certificate.clone()],
+                server.key.clone_key(),
+            )
+            .expect("build initial mTLS config"),
+            &valid_client,
+            &namespace,
+            handler.clone(),
+        );
+        let initial = health_route(initial, &revoked_client, &namespace, handler.clone());
+        let service = MtlsDurableServer::new(initial);
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test listener");
+        let endpoint = listener
+            .local_addr()
+            .expect("read test listener address")
+            .to_string();
+        let stop = CancellationHandle::new();
+        let serving = tokio::spawn({
+            let service = service.clone();
+            let stop = stop.clone();
+            async move {
+                service
+                    .serve(listener, DurableServiceServerConfig::default(), &stop)
+                    .await
+                    .expect("serve mTLS test service");
+            }
+        });
+
+        let valid_client_api = DurableServiceClient::new(
+            Arc::new(client_transport(endpoint.clone(), &pki, &valid_client)),
+            namespace.clone(),
+        );
+        let revoked_client_api = DurableServiceClient::new(
+            Arc::new(client_transport(endpoint.clone(), &pki, &revoked_client)),
+            namespace.clone(),
+        );
+        assert!(valid_client_api.health().await.is_ok());
+        assert!(revoked_client_api.health().await.is_ok());
+
+        let rotated = health_route(
+            MtlsServiceConfig::new_with_crls(
+                pki.roots(),
+                vec![pki.crl(revoked_client.serial)],
+                vec![server.certificate.clone()],
+                server.key.clone_key(),
+            )
+            .expect("build CRL-enabled mTLS config"),
+            &valid_client,
+            &namespace,
+            handler,
+        );
+        service.rotate(rotated);
+
+        assert!(valid_client_api.health().await.is_ok());
+        assert!(matches!(
+            revoked_client_api.health().await,
+            Err(DurableError::Unknown { .. })
+        ));
+
+        stop.cancel();
+        serving.await.expect("join mTLS test service");
     }
 }
