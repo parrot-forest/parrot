@@ -1322,9 +1322,17 @@ mod tests {
         }
 
         fn crl(&self, serial: u64) -> CertificateRevocationListDer<'static> {
+            self.crl_with_next_update(serial, 2099)
+        }
+
+        fn crl_with_next_update(
+            &self,
+            serial: u64,
+            next_update_year: i32,
+        ) -> CertificateRevocationListDer<'static> {
             let crl = CertificateRevocationListParams {
                 this_update: date_time_ymd(2020, 1, 1),
-                next_update: date_time_ymd(2099, 1, 1),
+                next_update: date_time_ymd(next_update_year, 1, 1),
                 crl_number: 1u64.into(),
                 issuing_distribution_point: None,
                 revoked_certs: vec![RevokedCertParams {
@@ -1467,6 +1475,24 @@ mod tests {
         assert!(valid_client_api.health().await.is_ok());
         assert!(matches!(
             revoked_client_api.health().await,
+            Err(DurableError::Unknown { .. })
+        ));
+
+        let expired_crl = health_route(
+            MtlsServiceConfig::new_with_crls(
+                pki.roots(),
+                vec![pki.crl_with_next_update(valid_client.serial, 2021)],
+                vec![server.certificate.clone()],
+                server.key.clone_key(),
+            )
+            .expect("build expired-CRL mTLS config"),
+            &valid_client,
+            &namespace,
+            Arc::new(HealthHandler),
+        );
+        service.rotate(expired_crl);
+        assert!(matches!(
+            valid_client_api.health().await,
             Err(DurableError::Unknown { .. })
         ));
 
