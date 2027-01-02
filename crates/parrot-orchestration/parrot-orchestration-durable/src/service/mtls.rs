@@ -1218,4 +1218,19 @@ mod tests {
             Err(DurableError::Store(_))
         ));
     }
+
+    #[tokio::test]
+    async fn file_provider_and_monotonic_guard_reject_generation_rollback() {
+        let directory = tempfile::tempdir().unwrap();
+        let file_provider =
+            Arc::new(write_file_provider_fixture(directory.path(), "7", RSA_PKCS8).await);
+        let guarded = MonotonicMtlsDurableServiceCredentialProvider::new(file_provider);
+
+        assert_eq!(guarded.current().await.unwrap().generation, 7);
+        tokio::fs::write(directory.path().join("generation"), "6")
+            .await
+            .unwrap();
+        assert!(matches!(guarded.current().await, Err(DurableError::Fenced)));
+        assert_eq!(guarded.last_generation(), Some(7));
+    }
 }
