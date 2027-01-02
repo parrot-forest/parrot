@@ -432,6 +432,15 @@ end
 $upgrade$;
 "#;
 
+/// Default upper bound for one PostgreSQL timer claim transaction.
+///
+/// The bound protects a worker from claiming an unbounded due set while
+/// retaining the historical behavior. Deployments with a different latency
+/// or recovery budget can override it on [`PostgresAtomicDurableStore`].
+pub const DEFAULT_TIMER_CLAIM_LIMIT: usize = 1_024;
+
+const MAX_TIMER_CLAIM_LIMIT: usize = 65_536;
+
 /// Transactional PostgreSQL durable backend.
 #[derive(Clone)]
 pub struct PostgresAtomicDurableStore {
@@ -443,6 +452,7 @@ pub struct PostgresAtomicDurableStore {
     local_dispatch: bool,
     archive: Option<retention::Binding>,
     window: Option<std::sync::Arc<history::Window>>,
+    timer_claim_limit: usize,
 }
 
 enum ClaimRow {
@@ -465,7 +475,22 @@ impl PostgresAtomicDurableStore {
             local_dispatch: false,
             archive: None,
             window: None,
+            timer_claim_limit: DEFAULT_TIMER_CLAIM_LIMIT,
         }
+    }
+
+    /// Bound the number of due timers claimed by one transaction.
+    ///
+    /// A value of zero is normalized to one. The upper bound is deliberately
+    /// finite so a malformed deployment cannot turn one claim into an
+    /// unbounded transaction or response.
+    pub fn with_timer_claim_limit(mut self, limit: usize) -> Self {
+        self.timer_claim_limit = limit.clamp(1, MAX_TIMER_CLAIM_LIMIT);
+        self
+    }
+
+    pub fn timer_claim_limit(&self) -> usize {
+        self.timer_claim_limit
     }
 
     pub fn pool(&self) -> &PgPool {
@@ -2313,7 +2338,7 @@ impl TimerStore for PostgresAtomicDurableStore {
                   and (claim_id is null or claim_expires_unix_ms <=
                        floor(extract(epoch from clock_timestamp()) * 1000)::bigint)
                 order by due_unix_ms, timer_id
-                for update skip locked limit 1024
+                for update skip locked limit $8
              ), claimed as (
                 update orchestration_timers as t
                 set claim_id = gen_random_uuid()::text, claim_owner = $6,
@@ -2332,6 +2357,7 @@ impl TimerStore for PostgresAtomicDurableStore {
         .bind(&self.namespace.run_id)
         .bind(&owner)
         .bind(ttl)
+        .bind(i64::try_from(self.timer_claim_limit).map_err(|_| DurableError::Conflict)?)
         .fetch_all(&mut *tx)
         .await
         .map_err(sql_error)?;
@@ -2581,6 +2607,24 @@ mod tests {
             event_sequence_i64(u64::MAX, 0),
             Err(DurableError::Conflict)
         ));
+    }
+
+    #[test]
+    fn timer_claim_limit_is_bounded_and_compatible_by_default() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://user:pass@127.0.0.1:1/orchestration")
+            .unwrap();
+        let store = PostgresAtomicDurableStore::new(
+            pool.clone(),
+            DurableNamespace::new("app", "runtime", "tenant", "run"),
+        );
+        assert_eq!(store.timer_claim_limit(), DEFAULT_TIMER_CLAIM_LIMIT);
+        assert_eq!(store.with_timer_claim_limit(0).timer_claim_limit(), 1);
+        assert_eq!(
+            store.with_timer_claim_limit(usize::MAX).timer_claim_limit(),
+            MAX_TIMER_CLAIM_LIMIT
+        );
+        assert_eq!(store.with_timer_claim_limit(17).timer_claim_limit(), 17);
     }
 
     #[tokio::test]
